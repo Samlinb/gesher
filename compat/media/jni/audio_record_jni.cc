@@ -20,6 +20,7 @@
 
 #include "../audio/capture.h"
 #include "../audio/engine.h"
+#include "../audio/record_op.h"
 #include "../audio/record_permission.h"
 #include "../audio/log.h"
 #include "../audio/shared_state.h"
@@ -47,6 +48,7 @@ constexpr int kJavaSuccess = 0;
 constexpr int kJavaError = -1;
 constexpr int kJavaBadValue = -2;
 constexpr int kJavaInvalidOperation = -3;
+constexpr int kJavaPermissionDenied = -4;
 constexpr int kJavaDeadObject = -6;
 
 struct {
@@ -189,7 +191,11 @@ jint JNICALL AR_start(JNIEnv* env, jobject thiz, jint, jint) {
     jniThrow(env, "java/lang/IllegalStateException", nullptr);
     return kJavaError;
   }
-  return s->Start() == kOk ? kJavaSuccess : kJavaInvalidOperation;
+  // AudioPolicyService::startInput's PERMISSION_DENIED: startRecording leaves the
+  // record stopped, as on Android.
+  const int result = s->Start();
+  return result == kOk ? kJavaSuccess
+         : result == kCapturePermissionDenied ? kJavaPermissionDenied : kJavaInvalidOperation;
 }
 
 void TraceRecord(const std::shared_ptr<CaptureStream>& s, const char* point, size_t requested, ssize_t returned) {
@@ -418,10 +424,76 @@ bool MayRecordAudio(JNIEnv* env) {
 }
 
 namespace {
+
+// --- OP_RECORD_AUDIO host (record_op.h): com.gesher.server.RecordingAppOp ---------------
+
+void JNICALL RAO_setMuted(JNIEnv*, jclass, jlong cookie, jboolean muted) {
+  SetRecordingOpMuted(static_cast<int64_t>(cookie), muted == JNI_TRUE);
+}
+
+const JNINativeMethod kRecordingAppOpMethods[] = {
+    {"nativeSetMuted", "(JZ)V", GESHER_NATIVE(RAO_setMuted)},
+};
+
+// A recorder's start may come from any thread (AAudio, OpenSL ES, the capture
+// thread); each is attached as AttachedEnv attaches media threads. Without a VM or
+// the Java policy class there is no authority to record: the start is denied.
+int64_t HostStartRecordingOp(int64_t cookie) {
+  JNIEnv* env = AttachedEnv("gesher-record");
+  if (env == nullptr) return 0;
+  jclass cls = env->FindClass("com/gesher/server/RecordingAppOp");
+  if (cls == nullptr) {
+    env->ExceptionClear();
+    MEDIA_LOGE("AudioRecord: no recording app-op policy; recording is denied");
+    return 0;
+  }
+  int64_t handle = 0;
+  // Registered once, before the first start(), which reports the session's first
+  // state through it.
+  static std::once_flag registration;
+  static bool registered = false;
+  std::call_once(registration, [&] {
+    registered = env->RegisterNatives(cls, kRecordingAppOpMethods, 1) == 0;
+    if (!registered) CheckException(env, "RecordingAppOp natives");
+  });
+  if (registered) {
+    jmethodID start = env->GetStaticMethodID(cls, "start", "(J)Lcom/gesher/server/RecordingAppOp;");
+    if (start == nullptr) {
+      env->ExceptionClear();
+    } else {
+      jobject op = env->CallStaticObjectMethod(cls, start, static_cast<jlong>(cookie));
+      if (CheckException(env, "RecordingAppOp.start")) op = nullptr;
+      if (op != nullptr) {
+        handle = reinterpret_cast<int64_t>(env->NewGlobalRef(op));
+        env->DeleteLocalRef(op);
+      }
+    }
+  }
+  env->DeleteLocalRef(cls);
+  return handle;
+}
+
+void HostFinishRecordingOp(int64_t handle) {
+  JNIEnv* env = AttachedEnv("gesher-record");
+  if (env == nullptr) return;
+  jobject op = reinterpret_cast<jobject>(handle);
+  jclass cls = env->GetObjectClass(op);
+  jmethodID finish = cls != nullptr ? env->GetMethodID(cls, "finish", "()V") : nullptr;
+  if (finish == nullptr) {
+    env->ExceptionClear();
+  } else {
+    env->CallVoidMethod(op, finish);
+    CheckException(env, "RecordingAppOp.finish");
+  }
+  if (cls != nullptr) env->DeleteLocalRef(cls);
+  env->DeleteGlobalRef(op);
+}
+
 // The standalone native launcher has no Java provider. In ART retain the
 // live UID grant decision. Missing Java policy cannot authorize recording.
 [[maybe_unused]] const bool g_record_permission_registered =
-    (SetRecordingPermissionProvider([] { return MayRecordAudio(nullptr); }), true);
+    (SetRecordingPermissionProvider([] { return MayRecordAudio(nullptr); }),
+     SetRecordingOpHost({HostStartRecordingOp, HostFinishRecordingOp}), true);
 }
 
 int RegisterAudioRecord(JNIEnv* env) {
@@ -432,6 +504,7 @@ int RegisterAudioRecord(JNIEnv* env) {
     }
   }
   SetRecordingPermissionProvider([] { return MayRecordAudio(nullptr); });
+  SetRecordingOpHost({HostStartRecordingOp, HostFinishRecordingOp});
   if (!RegisterStandins(env, "android/media/AudioRecord")) return 0;
   jclass cls = env->FindClass("android/media/AudioRecord");
   if (cls == nullptr) {

@@ -5,6 +5,7 @@
 package com.gesher.server;
 
 import android.Manifest;
+import android.app.AppOpsManager;
 import android.app.PendingIntent;
 import android.content.IIntentSender;
 import android.content.Intent;
@@ -30,6 +31,9 @@ import android.os.PackageTagsList;
 import android.os.RemoteException;
 import android.os.SystemClock;
 
+import com.android.internal.app.IAppOpsCallback;
+import com.android.internal.app.IAppOpsService;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -43,6 +47,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * {@code location}: LocationManagerService on Windows (docs/devices.md, ADR 0043). The
@@ -61,6 +66,16 @@ import java.util.concurrent.TimeUnit;
  * interval and distance, maximum updates and duration of a LocationRequest are honoured.
  * Windows is polled at the shortest interval asked for (at least a second). No geocoder
  * (Geocoder.isPresent() is false), no GNSS status or measurements, no geofences.
+ *
+ * <p>AppOps (docs/appops.md "Location delivery"), as Android 16's LocationProviderManager:
+ * a registration is permitted while its permission and its OP_FINE_LOCATION or
+ * OP_COARSE_LOCATION checkOp allow it, so MODE_FOREGROUND (a grant without
+ * ACCESS_BACKGROUND_LOCATION) lets it deliver only while the UID is in the foreground. A
+ * permitted registration of an enabled provider is active: it holds OP_MONITOR_LOCATION,
+ * and OP_MONITOR_HIGH_POWER_LOCATION for a high-power provider at an interval under five
+ * minutes. Each delivered or last location notes the op last; a denied note withholds the
+ * location. Mode and foreground changes re-evaluate existing registrations; an inactive
+ * getCurrentLocation request fails with a null location.
  */
 public final class LocationManagerService extends ILocationManager.Default {
     private static final String TAG = "location";
@@ -76,9 +91,16 @@ public final class LocationManagerService extends ILocationManager.Default {
     private static final int PERMISSION_NONE = 0;
     private static final int PERMISSION_COARSE = 1;
     private static final int PERMISSION_FINE = 2;
+    /** LocationProviderManager.MAX_HIGH_POWER_INTERVAL_MS. */
+    private static final long MAX_HIGH_POWER_INTERVAL_MS = 5 * 60 * 1000;
 
     private final PackageManagerService mPm;
     private final ActivityManagerService mAm;
+    /** The server's AppOpsService (PackageManagerService.appOps()). */
+    private final IAppOpsService mAppOps;
+    /** The client token of the monitor operations this service starts for registrations. */
+    private final IBinder mAppOpsToken = new Binder();
+    private final AtomicBoolean mWatchingAppOps = new AtomicBoolean();
     private final Object mLock = new Object();
     private final Map<String, TestProvider> mTestProviders = new LinkedHashMap<>();
     private final Map<String, Location> mLast = new HashMap<>();
@@ -115,6 +137,7 @@ public final class LocationManagerService extends ILocationManager.Default {
     public LocationManagerService(PackageManagerService pm, ActivityManagerService am) {
         mPm = pm;
         mAm = am;
+        mAppOps = pm.appOps();
         installSettingsState();
         // Windows' answer may take a moment: asked now, off the binder threads.
         mExecutor.execute(() -> {
@@ -442,6 +465,198 @@ public final class LocationManagerService extends ILocationManager.Default {
         return l;
     }
 
+    // --- AppOps (LocationProviderManager, LocationPermissionsHelper, SystemAppOpsHelper) ----
+
+    /** LocationPermissions.asAppOp. */
+    private static int asAppOp(int level) {
+        return level == PERMISSION_FINE ? AppOpsManager.OP_FINE_LOCATION
+                : AppOpsManager.OP_COARSE_LOCATION;
+    }
+
+    /** The platform itself (a system caller without an installed package) has no app ops. */
+    private boolean platform(String packageName) {
+        return packageName == null || mPm.get(packageName) == null;
+    }
+
+    private int uidOf(String packageName) {
+        ApkPackage p = packageName == null ? null : mPm.get(packageName);
+        return p != null ? p.uid() : Binder.getCallingUid();
+    }
+
+    /** SystemAppOpsHelper.checkOpNoThrow; any failure denies. */
+    private int checkOp(int op, int uid, String packageName) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            return mAppOps.checkOperation(op, uid, packageName);
+        } catch (RemoteException | RuntimeException e) {
+            log("checkOp " + AppOpsManager.opToName(op) + " for " + packageName + ": " + e);
+            return AppOpsManager.MODE_ERRORED;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /** SystemAppOpsHelper.noteOpNoThrow, with AppOpsManager's async-note collection. */
+    private int noteOp(int op, int uid, String packageName, String attributionTag, String message) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            boolean collect = mAppOps.shouldCollectNotes(op);
+            return mAppOps.noteOperation(op, uid, packageName, attributionTag, collect,
+                    message != null ? message : "location", false).getOpMode();
+        } catch (RemoteException | RuntimeException e) {
+            log("noteOp " + AppOpsManager.opToName(op) + " for " + packageName + ": " + e);
+            return AppOpsManager.MODE_ERRORED;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /** SystemAppOpsHelper.startOpNoThrow: whether the start was accepted. */
+    private boolean startOp(int op, Registration r) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            boolean collect = mAppOps.shouldCollectNotes(op);
+            return mAppOps.startOperation(mAppOpsToken, op, r.uid, r.packageName, r.attributionTag,
+                    false, collect, r.listenerId != null ? r.listenerId : "location", false,
+                    AppOpsManager.ATTRIBUTION_FLAGS_NONE, AppOpsManager.ATTRIBUTION_CHAIN_ID_NONE)
+                    .getOpMode() == AppOpsManager.MODE_ALLOWED;
+        } catch (RemoteException | RuntimeException e) {
+            log("startOp " + AppOpsManager.opToName(op) + " for " + r.packageName + ": " + e);
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    private void finishOp(int op, Registration r) {
+        long identity = Binder.clearCallingIdentity();
+        try {
+            mAppOps.finishOperation(mAppOpsToken, op, r.uid, r.packageName, r.attributionTag);
+        } catch (RemoteException | RuntimeException e) {
+            log("finishOp " + AppOpsManager.opToName(op) + " for " + r.packageName + ": " + e);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /**
+     * Mode changes, including MODE_FOREGROUND's foreground transitions, re-evaluate the
+     * registrations of the UID (SystemAppOpsHelper watches OP_COARSE_LOCATION with
+     * WATCH_FOREGROUND_CHANGES; permission listeners cover the rest; Gesher's permission
+     * changes reach both location ops as mode changes).
+     */
+    private void watchAppOps() {
+        if (!mWatchingAppOps.compareAndSet(false, true)) return;
+        IAppOpsCallback callback = new IAppOpsCallback.Stub() {
+            @Override
+            public void opChanged(int op, int uid, String packageName, String persistentDeviceId) {
+                try {
+                    mExpirationExecutor.execute(() -> appOpChanged(uid));
+                } catch (java.util.concurrent.RejectedExecutionException shutDown) {
+                }
+            }
+        };
+        long identity = Binder.clearCallingIdentity();
+        try {
+            for (int op : new int[] {AppOpsManager.OP_COARSE_LOCATION,
+                    AppOpsManager.OP_FINE_LOCATION}) {
+                mAppOps.startWatchingModeWithFlags(op, null,
+                        AppOpsManager.WATCH_FOREGROUND_CHANGES, callback);
+            }
+        } catch (RemoteException | RuntimeException e) {
+            log("watching location app ops: " + e);
+            mWatchingAppOps.set(false);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    private void appOpChanged(int uid) {
+        List<Registration> targets = new ArrayList<>();
+        synchronized (mLock) {
+            for (Registration r : mRegistrations) {
+                if (r.uid == uid) targets.add(r);
+            }
+        }
+        for (Registration r : targets) refreshPermission(r);
+    }
+
+    /** LocationPermissionsHelper.hasLocationPermissions for a registration. */
+    private boolean permitted(Registration r) {
+        int granted = grantedLocationLevel(r.packageName, r.systemCaller);
+        if (granted == PERMISSION_NONE) return false;
+        if (platform(r.packageName)) return true;
+        return checkOp(asAppOp(Math.min(r.level, granted)), r.uid, r.packageName)
+                == AppOpsManager.MODE_ALLOWED;
+    }
+
+    /**
+     * Registration.onLocationPermissionsChanged: an unpermitted registration delivers nothing
+     * and is inactive; an unpermitted getCurrentLocation fails at once with null, as
+     * GetCurrentLocationListenerRegistration does when it is or becomes inactive.
+     */
+    private void refreshPermission(Registration r) {
+        boolean changed;
+        boolean failCurrent = false;
+        synchronized (r.opsLock) {
+            boolean permitted = permitted(r);
+            synchronized (mLock) {
+                if (r.retired) return;
+                changed = r.permitted != permitted;
+                r.permitted = permitted;
+            }
+            if (!permitted && r.current != null) failCurrent = true;
+            else updateActive(r);
+        }
+        if (failCurrent) {
+            if (remove(r)) deliverCurrent(r.current, null);
+            return;
+        }
+        if (changed) updatePolling();
+    }
+
+    private boolean highPowerProvider(String provider) {
+        try {
+            ProviderProperties properties = getProviderProperties(provider);
+            return properties != null
+                    && properties.getPowerUsage() == ProviderProperties.POWER_USAGE_HIGH;
+        } catch (IllegalArgumentException gone) {
+            return false;
+        }
+    }
+
+    /**
+     * Registration.onActive/onInactive and onHighPowerUsageChanged: an active registration
+     * (permitted, of an enabled provider, not retired) holds OP_MONITOR_LOCATION, and
+     * OP_MONITOR_HIGH_POWER_LOCATION while its high-power provider is asked more often than
+     * every five minutes. Only accepted starts are finished.
+     */
+    private void updateActive(Registration r) {
+        synchronized (r.opsLock) {
+            boolean active;
+            synchronized (mLock) {
+                active = !r.retired && r.permitted;
+            }
+            active = active && !platform(r.packageName) && exists(r.provider)
+                    && isEnabled(r.provider);
+            boolean high = active && r.request.getIntervalMillis() < MAX_HIGH_POWER_INTERVAL_MS
+                    && highPowerProvider(r.provider);
+            if (!high && r.highPower) {
+                finishOp(AppOpsManager.OP_MONITOR_HIGH_POWER_LOCATION, r);
+                r.highPower = false;
+            }
+            if (active && !r.monitoring) {
+                r.monitoring = startOp(AppOpsManager.OP_MONITOR_LOCATION, r);
+            } else if (!active && r.monitoring) {
+                finishOp(AppOpsManager.OP_MONITOR_LOCATION, r);
+                r.monitoring = false;
+            }
+            if (high && !r.highPower) {
+                r.highPower = startOp(AppOpsManager.OP_MONITOR_HIGH_POWER_LOCATION, r);
+            }
+        }
+    }
+
     // --- last and current locations ------------------------------------------------------
 
     @Override
@@ -456,6 +671,17 @@ public final class LocationManagerService extends ILocationManager.Default {
         Location last;
         synchronized (mLock) {
             last = mLast.get(provider);
+        }
+        // An app whose op is denied gets nothing, and its request must not make Windows
+        // read the position (a real location access with its own indicator). A cached
+        // location it would have received still records the rejection, as the note does.
+        boolean platform = platform(packageName);
+        if (!platform && checkOp(asAppOp(level), uidOf(packageName), packageName)
+                != AppOpsManager.MODE_ALLOWED) {
+            if (last != null) {
+                noteOp(asAppOp(level), uidOf(packageName), packageName, attributionTag, null);
+            }
+            return null;
         }
         if (last == null && !isTest(provider) && !LocationManager.PASSIVE_PROVIDER.equals(provider)) {
             if (WindowsLocation.enabled()) {
@@ -473,6 +699,11 @@ public final class LocationManagerService extends ILocationManager.Default {
                     report(provider, last, false);
                 }
             }
+        }
+        // LocationProviderManager.getLastLocation: lastly, note the app op.
+        if (last != null && !platform && noteOp(asAppOp(level), uidOf(packageName),
+                packageName, attributionTag, null) != AppOpsManager.MODE_ALLOWED) {
+            return null;
         }
         return forPermission(last, level);
     }
@@ -494,13 +725,17 @@ public final class LocationManagerService extends ILocationManager.Default {
         IBinder client = Objects.requireNonNull(callback.asBinder(), "callback binder");
         ICancellationSignal transport = CancellationSignal.createTransport();
         CancellationSignal cancel = CancellationSignal.fromTransport(transport);
-        Registration r = new Registration(provider, request, packageName, level);
+        Registration r = new Registration(provider, request, packageName, attributionTag,
+                listenerId, level);
         r.current = callback;
         r.clientBinder = client;
         r.maxUpdates = 1;
         r.expiresAt = Math.min(r.expiresAt, SystemClock.elapsedRealtime() + 30_000);
         cancel.setOnCancelListener(() -> remove(r));
         if (!add(r)) return transport;
+        // A request that never becomes permitted fails at once (deliverNull).
+        refreshPermission(r);
+        if (r.retired) return transport;
         if (!isEnabled(provider)) {
             r.providerEnabledChanged(false);
             return transport;
@@ -534,8 +769,17 @@ public final class LocationManagerService extends ILocationManager.Default {
         final String provider;
         final LocationRequest request;
         final String packageName;
+        final String attributionTag;
+        final String listenerId;
+        final int uid;
         final int level;
         final boolean systemCaller;
+        /** The permission and location op allow delivery; protected by mLock. */
+        boolean permitted;
+        /** Serializes this registration's AppOps evaluation and its monitor op starts. */
+        final Object opsLock = new Object();
+        /** Accepted OP_MONITOR_LOCATION / OP_MONITOR_HIGH_POWER_LOCATION starts (opsLock). */
+        boolean monitoring, highPower;
         ILocationListener listener;
         PendingIntent pendingIntent;
         ILocationCallback current;
@@ -552,10 +796,14 @@ public final class LocationManagerService extends ILocationManager.Default {
         Location lastDelivered;
         Boolean lastProviderEnabled;
 
-        Registration(String provider, LocationRequest request, String packageName, int level) {
+        Registration(String provider, LocationRequest request, String packageName,
+                String attributionTag, String listenerId, int level) {
             this.provider = provider;
             this.request = request;
             this.packageName = packageName;
+            this.attributionTag = attributionTag;
+            this.listenerId = listenerId;
+            this.uid = uidOf(packageName);
             this.level = level;
             this.systemCaller = (mAm != null ? mAm.callers()
                     : new CallerIdentity(mPm, null)).isSystem();
@@ -574,11 +822,22 @@ public final class LocationManagerService extends ILocationManager.Default {
             remove(this);
         }
 
+        /** Caller holds mLock: the request's interval and distance filters admit this fix. */
+        private boolean admitsLocked(Location location) {
+            if (lastDelivered == null) return true;
+            long minInterval = request.getMinUpdateIntervalMillis();
+            long since = (location.getElapsedRealtimeNanos()
+                    - lastDelivered.getElapsedRealtimeNanos()) / 1_000_000L;
+            if (since < minInterval - Math.min(minInterval / 10, 30_000)) return false;
+            return lastDelivered.distanceTo(location) >= request.getMinUpdateDistanceMeters();
+        }
+
         /** Reserve a delivery before calling client code, including its terminal claim. */
         void deliver(Location location) {
             int granted = grantedLocationLevel(packageName, systemCaller);
             Location l = null;
             boolean finished = false;
+            boolean expired = false;
             synchronized (mLock) {
                 if (retired) return;
                 if (granted == PERMISSION_NONE || SystemClock.elapsedRealtime() >= expiresAt) {
@@ -586,23 +845,37 @@ public final class LocationManagerService extends ILocationManager.Default {
                     // if a late fix gets here before the timer executes.
                     retireLocked(this);
                     finished = true;
-                } else {
-                    if (lastDelivered != null) {
-                        long minInterval = request.getMinUpdateIntervalMillis();
-                        long since = (location.getElapsedRealtimeNanos()
-                                - lastDelivered.getElapsedRealtimeNanos()) / 1_000_000L;
-                        if (since < minInterval - Math.min(minInterval / 10, 30_000)) return;
-                        if (lastDelivered.distanceTo(location) < request.getMinUpdateDistanceMeters()) {
-                            return;
-                        }
-                    }
-                    l = forPermission(location, Math.min(level, granted));
-                    if (!provider.equals(l.getProvider())) l.setProvider(provider);
-                    lastDelivered = new Location(location);
-                    updates++;
-                    if (updates >= maxUpdates) {
+                    expired = true;
+                } else if (!permitted || !admitsLocked(location)) {
+                    // An inactive registration receives nothing until it is permitted again.
+                    return;
+                }
+            }
+            if (!expired) {
+                int level = Math.min(this.level, granted);
+                // acceptLocationChange: lastly, note the app op; AppOps is never called
+                // under the registry lock.
+                boolean noted = platform(packageName) || noteOp(asAppOp(level), uid, packageName,
+                        attributionTag, listenerId) == AppOpsManager.MODE_ALLOWED;
+                synchronized (mLock) {
+                    if (retired) return;
+                    if (!noted) {
+                        // A listener's denied fix is dropped; a current request completes
+                        // with null (GetCurrentLocationListenerRegistration).
+                        if (current == null) return;
                         retireLocked(this);
                         finished = true;
+                    } else {
+                        // A concurrent delivery may have taken this fix's slot meanwhile.
+                        if (!permitted || !admitsLocked(location)) return;
+                        l = forPermission(location, level);
+                        if (!provider.equals(l.getProvider())) l.setProvider(provider);
+                        lastDelivered = new Location(location);
+                        updates++;
+                        if (updates >= maxUpdates) {
+                            retireLocked(this);
+                            finished = true;
+                        }
                     }
                 }
             }
@@ -662,6 +935,7 @@ public final class LocationManagerService extends ILocationManager.Default {
     }
 
     private boolean add(Registration r) {
+        watchAppOps();
         boolean linksDeath = r.listener != null || r.current != null;
         if (linksDeath) {
             try {
@@ -695,8 +969,16 @@ public final class LocationManagerService extends ILocationManager.Default {
         return published;
     }
 
-    /** Release record-owned timer/death registrations outside the registry lock. */
+    /**
+     * Release record-owned timer/death registrations outside the registry lock, and end a
+     * retired registration's monitor operations.
+     */
     private void unlink(Registration r) {
+        releaseLinks(r);
+        updateActive(r);
+    }
+
+    private void releaseLinks(Registration r) {
         boolean linked;
         ScheduledFuture<?> expiration;
         synchronized (mLock) {
@@ -764,10 +1046,12 @@ public final class LocationManagerService extends ILocationManager.Default {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(listener, "listener");
         IBinder client = Objects.requireNonNull(listener.asBinder(), "listener binder");
-        Registration r = new Registration(provider, request, packageName, level);
+        Registration r = new Registration(provider, request, packageName, attributionTag,
+                listenerId, level);
         r.listener = listener;
         r.clientBinder = client;
         if (!add(r)) return;
+        refreshPermission(r);
         log("registerLocationListener " + provider + " for " + packageName + ": interval "
                 + request.getIntervalMillis() + " ms");
         if (!isEnabled(provider)) r.providerEnabledChanged(false);
@@ -802,10 +1086,11 @@ public final class LocationManagerService extends ILocationManager.Default {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(pendingIntent, "pendingIntent");
         IBinder client = Objects.requireNonNull(pendingIntent.getTarget().asBinder(), "pending intent binder");
-        Registration r = new Registration(provider, request, packageName, level);
+        Registration r = new Registration(provider, request, packageName, attributionTag,
+                null, level);
         r.pendingIntent = pendingIntent;
         r.clientBinder = client;
-        add(r);
+        if (add(r)) refreshPermission(r);
         log("registerLocationPendingIntent " + provider + " for " + packageName);
         if (!isEnabled(provider)) r.providerEnabledChanged(false);
     }
@@ -881,7 +1166,8 @@ public final class LocationManagerService extends ILocationManager.Default {
         long interval = Long.MAX_VALUE;
         synchronized (mLock) {
             for (Registration r : mRegistrations) {
-                if (!isReal(r.provider) || mTestProviders.containsKey(r.provider)
+                // Only active registrations make up the provider request.
+                if (!r.permitted || !isReal(r.provider) || mTestProviders.containsKey(r.provider)
                         || LocationManager.PASSIVE_PROVIDER.equals(r.provider)) {
                     continue;
                 }
@@ -908,7 +1194,7 @@ public final class LocationManagerService extends ILocationManager.Default {
         List<String> providers = new ArrayList<>();
         synchronized (mLock) {
             for (Registration r : mRegistrations) {
-                if (!isReal(r.provider) || mTestProviders.containsKey(r.provider)
+                if (!r.permitted || !isReal(r.provider) || mTestProviders.containsKey(r.provider)
                         || LocationManager.PASSIVE_PROVIDER.equals(r.provider)) {
                     continue;
                 }
@@ -1105,7 +1391,10 @@ public final class LocationManagerService extends ILocationManager.Default {
                     if (r.provider.equals(p)) targets.add(r);
                 }
             }
-            for (Registration r : targets) r.providerEnabledChanged(enabled);
+            for (Registration r : targets) {
+                r.providerEnabledChanged(enabled);
+                updateActive(r);
+            }
             // A first observation initializes provider state; it is not a
             // provider transition to broadcast to unrelated receivers.
             if (before == null) continue;

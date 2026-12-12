@@ -244,6 +244,92 @@ untrusted proxy flags, and the proxy receives its own asynchronous note
 (`"proxy " + message`). A rejected proxy note answers for the receiver; a rejected proxy
 start returns the proxy's own result, as on Android.
 
+## Location delivery
+
+`LocationManagerService` follows Android 16's
+[LocationProviderManager](https://android.googlesource.com/platform/frameworks/base/+/45034f0663f960d9ee5fb0a101a4732b71f6e2f4/services/core/java/com/android/server/location/provider/LocationProviderManager.java),
+[LocationPermissionsHelper](https://android.googlesource.com/platform/frameworks/base/+/45034f0663f960d9ee5fb0a101a4732b71f6e2f4/services/core/java/com/android/server/location/injector/LocationPermissionsHelper.java)
+and [SystemAppOpsHelper](https://android.googlesource.com/platform/frameworks/base/+/45034f0663f960d9ee5fb0a101a4732b71f6e2f4/services/core/java/com/android/server/location/injector/SystemAppOpsHelper.java):
+
+- A registration (listener, PendingIntent or `getCurrentLocation`) is permitted while the
+  package holds its location permission and `checkOp` of `OP_FINE_LOCATION` or
+  `OP_COARSE_LOCATION` (by the registration's permission level) is `MODE_ALLOWED`.
+  `MODE_FOREGROUND`, which a grant without `ACCESS_BACKGROUND_LOCATION` produces, is allowed
+  only while the UID holds the foreground location capability; a background UID without
+  background location therefore receives nothing. An unpermitted registration stays
+  registered but is inactive and makes no Windows polling request.
+- A permitted registration of an enabled provider is active: it starts `OP_MONITOR_LOCATION`
+  with the service's client token, and `OP_MONITOR_HIGH_POWER_LOCATION` while its provider's
+  power usage is high and its interval is under five minutes (`MAX_HIGH_POWER_INTERVAL_MS`).
+  Deactivation, provider disablement, replacement, expiry, completion, unregistration and
+  client death finish them. Only accepted starts are finished, so one registration's rejected
+  start never decrements another's nesting.
+- Each delivered location, and a `getLastLocation` result, notes the location op last
+  (`acceptLocationChange`); a denied note withholds that location. A denied note or an
+  inactive `getCurrentLocation` request completes it with `null`, as
+  `GetCurrentLocationListenerRegistration` does. `getLastLocation` checks the op before it
+  asks Windows for a position, so a denied application never causes a real Windows
+  location access; it receives `null`, and a cached location it was denied records the
+  rejection.
+- The service watches `OP_COARSE_LOCATION` and `OP_FINE_LOCATION` with
+  `WATCH_FOREGROUND_CHANGES`. Mode changes, permission changes (which change these runtime
+  modes) and the UID's foreground transitions re-evaluate the UID's existing registrations.
+  AOSP watches only the coarse switch and covers the fine permission with a permission
+  listener; Gesher's permission changes arrive as mode changes of both operations.
+- The platform itself (a system caller without an installed package) has no AppOps record,
+  as AOSP's `isOpAllowedForUid` allows system UIDs.
+
+AppOps calls run without the registry lock, with the server's own identity, and never
+call into the client under it.
+
+## Microphone
+
+Gesher captures in the application's own process (docs/media.md "Recording"), so the
+application process's `RecordingAppOp` takes the place of audioserver's
+`AudioPolicyService::startInput`/`stopInput` (frameworks/av `ServiceUtilities`
+`startRecording`/`finishRecording` through `PermissionChecker`) and its
+`OpRecordAudioMonitor`. Once the media JNI host is installed, every start of a capture
+stream of that process (AudioRecord, AAudio and OpenSL ES input, MediaRecorder's audio)
+opens an `OP_RECORD_AUDIO` session (`compat/media/audio/record_op.h`), and the stream's
+stop, device failure or release finishes it:
+
+- Without `RECORD_AUDIO`, or with `MODE_ERRORED`, the start is a hard denial:
+  `AudioRecord.startRecording` leaves the record stopped (`PERMISSION_DENIED` from
+  `native_start`), `AAudioStream_requestStart` returns `AAUDIO_ERROR_INTERNAL`
+  (`AAudioConvert_androidToAAudioResult(PERMISSION_DENIED)`), `MediaRecorder.start` fails,
+  and an OpenSL ES recorder delivers no data while `SetRecordState` succeeds, as wilhelm
+  ignores `AudioRecord::start()`'s status.
+- `MODE_IGNORED`, or `MODE_FOREGROUND` while the UID is in the background, is a soft denial:
+  the recorder runs and captures silence, as audioserver silences the client, and the op is
+  not active.
+- The session watches `OP_RECORD_AUDIO` with `WATCH_FOREGROUND_CHANGES`. A mode or foreground
+  change mutes or unmutes the live recorder. As `AudioPolicyService::setAppState_l` starts
+  recording on unsilencing and finishes it on silencing, the op is active exactly while the
+  recorder delivers real input: AppOpsService pauses and resumes an accepted start, and a
+  session whose start was a soft denial starts the op once it is allowed. Active-op
+  observers see these transitions.
+- The process's death ends the op through its client token and the UID process-death rule.
+
+Muting replaces the captured samples with silence after resampling; positions, timestamps
+and buffer accounting continue as for real input. The media JNI (`audio_record_jni.cc`)
+installs the gate when it is loaded, so it applies in every `dalvikvm` process, the
+capture-test runtime included. There a start is denied when the process has no Java VM,
+no `RecordingAppOp` class, no AppOps service or no package: without that policy nothing
+authorizes recording. Binaries without the media JNI (`media_probe`, the native host
+fixtures) have no gate and start streams without a session. The session carries no
+attribution tag: the native layers do not see the `AttributionSource`.
+
+Known gap: audioserver's `updateUidStates_l` also silences clients of idle or background
+UIDs whatever their op mode. Gesher silences only through the op's mode. For an ordinary
+application this is the same, because a `RECORD_AUDIO` grant without
+`RECORD_BACKGROUND_AUDIO` (a role/internal permission) is `MODE_FOREGROUND`, which is
+evaluated against the UID's foreground microphone capability. A UID whose
+`OP_RECORD_AUDIO` is `MODE_ALLOWED` (a `RECORD_BACKGROUND_AUDIO` holder) keeps recording
+real input in the background, where Android would still silence it outside its assistant
+and call exceptions.
+
+## Foreground state
+
 Foreground state comes from authenticated task/process records and selected
 foreground-service types, including while-in-use eligibility at service start.
 A background process does not receive capabilities merely because an activity
@@ -294,16 +380,42 @@ history and noted/active/mode observers, an app-op permission's `MODE_DEFAULT`
 resolution through PermissionChecker, trusted/untrusted/self-blame/trusted-chain proxy
 flags, proxy result identities, a proxied `MODE_DEFAULT`, proxy client death, and UID
 process death with server-held, nested and chained starts.
+The follow-up sections extend `uidProcessDeath` with a peer UID that has a live process of
+its own, a second live process of the dying UID that keeps its operations until it dies too,
+and a top UID whose death ends its operations without the foreground settle interval;
+`proxyAttribution` checks that an untrusted application passing `ATTRIBUTION_FLAG_TRUSTED`
+with a chain ID stays an untrusted proxy. `microphone` runs `RecordingAppOp` against the
+real service: a background `MODE_FOREGROUND` start muted and inactive, foreground unmuting
+and op start, `MODE_IGNORED` muting and pausing, resumption, nested recorders, watch
+release, active-op callbacks, and hard denials without `RECORD_AUDIO` or with
+`MODE_ERRORED` (the latter through an explicit service boundary, since runtime operation
+modes derive from permissions and cannot be set to `MODE_ERRORED`). `locationDelivery` runs
+the production `LocationManagerService` registration and delivery code with test providers:
+background registrations without background location receive nothing and hold no monitor
+op, last and current locations are withheld, foreground re-evaluation activates the
+existing registration with both monitor ops and noted deliveries, the AOSP settle interval
+deactivates it again, `ACCESS_BACKGROUND_LOCATION` and compatibility revocation change it
+through mode callbacks, and unregistration finishes the monitor ops.
 
 The Windows `framework-fixes` track runs the fixture through generated AppOps and
 PermissionChecker Binder Parcel transports. Its required success marker includes
-`629 checks; binder=true`. `tools/test_appops.py` runs the same service contracts on a host JDK
+`670 checks; binder=true`. `tools/test_appops.py` runs the same service contracts on a host JDK
 with the existing declared JNI identity/clock boundary. Its host-only setup also
 supplies the pinned permission definitions, including their background and
 restriction metadata, when framework assets are
 unavailable, bypasses unrelated ICU initialization and disables the cross-process
 cache nonce. An isolated broadcast transport boundary keeps package lifecycle tests local.
 It does not replace permission decisions or operation methods.
+
+`LocationRegistrationContractTest` keeps its registration-lifetime scope with an explicit
+allow-everything AppOps boundary that also asserts no AppOps call happens under the registry
+lock. The native `record-op` case of `tools/test_capture_failures.py` (and the
+`media3` track) runs `record_op.cc` with the real capture stream and a controlled source:
+no session without a host, a denied start, silent capture while muted and the real input
+after unmuting, and session release on stop, restart, release and device failure. The
+Java-to-native glue in `audio_record_jni.cc` (RegisterNatives, global references, thread
+attachment) runs only in ART on Windows; these host suites do not exercise it, nor a real
+microphone or Windows location fix.
 
 The current regressions also cover missing app-op permission mappings, actual
 accessor/intermediary/receiver observer roles, trusted and datasource chains,

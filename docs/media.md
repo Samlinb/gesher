@@ -501,6 +501,7 @@ up is not established.
 |---|---|
 | The capture engine: the actual default WASAPI capture endpoint, with initialization/start errors and terminal device-loss propagation; synthetic sources exist only in an isolated test build | `compat/media/audio/capture.{h,cc}`, `capture_wasapi.cc` |
 | AudioRecord's natives (setup refused without RECORD_AUDIO; reads, markers, periods, timestamps, the routed input) | `compat/media/jni/audio_record_jni.cc`; the permission: `AudioService.recordAudioAllowed` |
+| OP_RECORD_AUDIO from each recorder start to its stop, failure or release: denied starts, muted (silent) capture while the op is not allowed (docs/appops.md "Microphone") | `compat/media/audio/record_op.{h,cc}`, the access gate in `capture.{h,cc}`; the policy: `RecordingAppOp` |
 | The input device in AudioManager.getDevices (AUDIO_DEVICE_IN_BUILTIN_MIC, id 3) when there is one | `audio_system_jni.cc` |
 | AAudio input streams, OpenSL ES audio recorders | `compat/media/ndk/aaudio.cc`, `opensles.cc` |
 | Encoders: H.264 and AAC through Media Foundation's encoder MFTs, Opus through libopus, libavc's H.264 encoder where Media Foundation has none (`GESHER_VIDEO_ENCODERS=soft`) | `compat/media/encode` |

@@ -189,6 +189,23 @@ public final class LocationRegistrationContractTest {
         }
     }
 
+    /** Allows every operation; AppOps is never called under the registry lock. */
+    private static final class AllowingAppOps extends com.android.internal.app.IAppOpsService.Default {
+        final Object registryLock;
+        AllowingAppOps(Object registryLock) { this.registryLock = registryLock; }
+        private void outsideLock() { check(!Thread.holdsLock(registryLock), "AppOps called under the registry lock"); }
+        @Override public int checkOperation(int op, int uid, String name) { outsideLock(); return android.app.AppOpsManager.MODE_ALLOWED; }
+        @Override public android.app.SyncNotedAppOp noteOperation(int op, int uid, String name, String tag, boolean collect,
+                String message, boolean collectMessage) {
+            outsideLock(); return new android.app.SyncNotedAppOp(android.app.AppOpsManager.MODE_ALLOWED, op, tag, name);
+        }
+        @Override public android.app.SyncNotedAppOp startOperation(IBinder token, int op, int uid, String name, String tag,
+                boolean startDefault, boolean collect, String message, boolean collectMessage, int flags, int chain) {
+            outsideLock(); return new android.app.SyncNotedAppOp(android.app.AppOpsManager.MODE_ALLOWED, op, tag, name);
+        }
+        @Override public void finishOperation(IBinder token, int op, int uid, String name, String tag) { outsideLock(); }
+    }
+
     private static final class Harness implements AutoCloseable {
         final LocationManagerService service;
         final Object lock = new Object();
@@ -219,6 +236,13 @@ public final class LocationRegistrationContractTest {
             set(pm, "mPermissions", policy);
             service = (LocationManagerService)UNSAFE.allocateInstance(LocationManagerService.class);
             set(service, "mPm", pm); set(service, "mLock", lock); set(service, "mExecutor", executor);
+            // AppOps is a declared boundary in this registration-lifetime suite: every op is
+            // allowed. AppOpsContractTest runs location delivery against the real AppOps service.
+            try {
+                set(service, "mAppOps", new AllowingAppOps(lock));
+                set(service, "mAppOpsToken", new Binder());
+                set(service, "mWatchingAppOps", new java.util.concurrent.atomic.AtomicBoolean());
+            } catch (NoSuchFieldException baseline) { }
             // The baseline shares the poll executor; the repaired service owns a
             // separate expiry executor. Both use the same deterministic seam here.
             try { set(service, "mExpirationExecutor", executor); }
