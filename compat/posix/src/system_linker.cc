@@ -385,8 +385,18 @@ const std::wstring& File() {
     if (root_kind == PathKind::kFile) {
       auto path = system + L"\\" + image::kRuntimeLeaf;
       if (path.rfind(L"\\\\?\\", 0) != 0) {
-        if (path.rfind(L"\\\\", 0) == 0) path = L"\\\\?\\UNC\\" + path.substr(2);
-        else if (path.size() > 3 && path[1] == L':' && path[2] == L'\\') path = L"\\\\?\\" + path;
+        // $ANDROID_ROOT is a guest path ("/ProgramData/..." on the runtime's
+        // drive). MapPath leaves it as it is while it fits MAX_PATH, and the
+        // leaf can take it past: resolve it to its full extended-length name.
+        DWORD n = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        std::wstring full(n, L'\0');
+        if (n != 0) n = GetFullPathNameW(path.c_str(), n, full.data(), nullptr);
+        if (n == 0 || n >= full.size()) {
+          Unavailable("view-path", GetLastError());
+          return;
+        }
+        full.resize(n);
+        path = full.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
       }
       HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
