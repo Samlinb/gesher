@@ -85,6 +85,10 @@ Check 'devices: camera autofocus is reported only where the driver focuses, with
   DevRun "$Dir/dalvikvm.exe" ($dvmDev + '-cp', (NoDrive "$Dir/services-tests.dex"),
     'gesher.services.CameraAutofocusContractTest') 90
 } @('CameraAutofocusContractTest: device flags, rear-only autofocus feature, AF modes, legacy focus modes and Android AF state transitions passed')
+Check 'devices: camera session capabilities come from the device''s own rates and sizes, and admission matches them (C01)' {
+  DevRun "$Dir/dalvikvm.exe" ($dvmDev + '-cp', (NoDrive "$Dir/services-tests.dex"),
+    'gesher.services.CameraSessionCapabilityContractTest') 120
+} @('CameraSessionCapabilityContractTest: device rates, advertised sizes, frame durations and FPS ranges, ', ' mandatory combinations admitted, unadvertised outputs refused passed')
 $d = 'devices: location: '
 
 # The location checks of devices.apk's LocationSteps (both modes).
@@ -172,11 +176,13 @@ function CameraEmptyCheck([string] $Mode, [string] $Out, [int] $Code) {
 # GESHER_CAMERA_TEST's camera, below the camera service: Camera2 end to end.
 function CameraTestCheck([string] $Mode, [string] $Out, [int] $Code) {
   $before = $script:failed
-  DevCheck "devices: camera ($Mode): GESHER_CAMERA_TEST's camera through Camera2: characteristics, openCamera, a session, repeating preview into a YUV ImageReader, a JPEG still capture, close" $Out @(
+  DevCheck "devices: camera ($Mode): GESHER_CAMERA_TEST's camera through Camera2: characteristics (its media types' rate), openCamera, the support query over every mandatory combination, a session, repeating preview into a YUV ImageReader, a JPEG still capture, close" $Out @(
     ,@("${cm}1 cameras: 0",
       "${cm}camcorderProfile 0 hasHigh=true, hasLow=true, hasVga=true, has1080p=false, hasMissing=false, high=640x480, low=320x240, get1080p=RuntimeException, getAll=640x480 codec=2, getAll1080p=null",
       "${cm}0 facing 1, level 4, YUV_420_888 [640x480, 320x240], JPEG [640x480, 320x240]",
-      "${cm}openCamera opened 0", "${cm}createCaptureSession configured",
+      "${cm}0 min frame durations 640x480 33333334, 320x240 33333334, AE target FPS ranges [[15, 30], [30, 30]], physical camera ids []",
+      "${cm}openCamera opened 0", "${cm}mandatory stream combinations all supported: true (",
+      "four YUV outputs supported: false", "${cm}createCaptureSession configured",
       "${cm}repeating preview: first frame preview 640x480 format 35, 3 planes, Y(10,100)=110, timestamp>0 true",
       "${cm}preview frames keep coming: true, results true",
       "${cm}still capture: capture completed, sensor timestamp>0 true, JPEG quality 90; still JPEG 320x240, starts FFD8 true, decodes to 320x240",

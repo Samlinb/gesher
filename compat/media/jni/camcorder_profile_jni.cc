@@ -26,6 +26,7 @@ struct CamcorderRefs {
   jmethodID audio_profile_ctor = nullptr;
   jclass camera_service_cls = nullptr;
   jmethodID camera_sizes_method = nullptr;
+  jmethodID camera_rates_method = nullptr;  // camcorderProfileFrameRates, optional
 };
 
 std::mutex gInitMutex;
@@ -96,6 +97,12 @@ void EnsureInit(JNIEnv* env) {
       env->ExceptionClear();
       gRefs.camera_sizes_method = nullptr;
     }
+    gRefs.camera_rates_method = env->GetStaticMethodID(gRefs.camera_service_cls,
+                                                       "camcorderProfileFrameRates", "(I)[I");
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      gRefs.camera_rates_method = nullptr;
+    }
   }
 
   gRefs.initialized = true;
@@ -126,6 +133,22 @@ std::vector<CameraSize> QueryCameraSizes(JNIEnv* env, jint camera_id) {
     }
   }
   env->DeleteLocalRef(arr);
+  // Each size's real frame rate, when the camera service reports them.
+  if (!sizes.empty() && gRefs.camera_rates_method != nullptr) {
+    jintArray rates = static_cast<jintArray>(env->CallStaticObjectMethod(
+        gRefs.camera_service_cls, gRefs.camera_rates_method, camera_id));
+    if (!CheckException(env, "CameraService.camcorderProfileFrameRates") && rates != nullptr) {
+      const jsize n = env->GetArrayLength(rates);
+      if (static_cast<size_t>(n) == sizes.size()) {
+        std::vector<jint> raw(static_cast<size_t>(n));
+        env->GetIntArrayRegion(rates, 0, n, raw.data());
+        if (!CheckException(env, "CamcorderProfile.GetIntArrayRegion")) {
+          for (size_t i = 0; i < sizes.size(); ++i) sizes[i].max_fps = raw[i] > 0 ? raw[i] : 0;
+        }
+      }
+    }
+    if (rates != nullptr) env->DeleteLocalRef(rates);
+  }
   return sizes;
 }
 

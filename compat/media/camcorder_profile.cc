@@ -125,7 +125,8 @@ bool ResolveCamcorderProfile(const std::vector<CameraSize>& sizes,
   spec.file_format = kOutputFormatMpeg4;
   spec.video_codec = kVideoEncoderH264;
   spec.video_bitrate = VideoBitrateForSize(chosen.width, chosen.height);
-  spec.video_frame_rate = kDefaultFrameRate;
+  // The camera's real rate at this size: a profile never asks for more than it delivers.
+  spec.video_frame_rate = chosen.max_fps > 0 ? chosen.max_fps : kDefaultFrameRate;
   spec.video_width = chosen.width;
   spec.video_height = chosen.height;
   spec.video_profile = kAvcProfileBaseline;

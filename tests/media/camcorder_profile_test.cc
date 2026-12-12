@@ -128,6 +128,24 @@ void TestNoAacEncoderReportsNoAudio() {
         spec.audio_channels == 0 && spec.audio_profile == 0);
 }
 
+void TestRealFrameRatePerSize() {
+  // A webcam whose 1080p runs at 5 fps: its profiles report the rates it delivers.
+  const std::vector<CameraSize> sizes = {{1920, 1080, 5}, {1280, 720, 30}, {640, 480, 60},
+                                         {320, 240, 0}};
+  CamcorderProfileSpec spec;
+  CHECK(ResolveCamcorderProfile(sizes, kHigh, true, &spec));
+  CHECK(spec.video_width == 1920 && spec.video_frame_rate == 5);
+  CHECK(ResolveCamcorderProfile(sizes, k1080p, true, &spec));
+  CHECK(spec.video_frame_rate == 5);
+  CHECK(ResolveCamcorderProfile(sizes, k720p, true, &spec));
+  CHECK(spec.video_frame_rate == 30);
+  CHECK(ResolveCamcorderProfile(sizes, kVga, true, &spec));
+  CHECK(spec.video_frame_rate == 60);
+  // A size without a known rate keeps the recorder's 30 fps target.
+  CHECK(ResolveCamcorderProfile(sizes, kLow, true, &spec));
+  CHECK(spec.video_width == 320 && spec.video_frame_rate == 30);
+}
+
 void TestNullOutForHasProfile() {
   const std::vector<CameraSize> sizes = {{640, 480}, {320, 240}};
   CHECK(ResolveCamcorderProfile(sizes, kHigh, true, nullptr));
@@ -144,6 +162,7 @@ int main() {
   TestUnsupportedQualitiesRejected();
   Test480pPrefersNtscWidth();
   TestNoAacEncoderReportsNoAudio();
+  TestRealFrameRatePerSize();
   TestNullOutForHasProfile();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d test failure(s)\n", gFailures);
