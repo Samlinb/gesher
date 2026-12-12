@@ -73,7 +73,7 @@ in place would still leave old relocations and data visible to a subsequent
 
 The lifetime implementation releases explicit public and ART references,
 tracks `DT_NEEDED` and resolved relocation relationships, and retires ordinary
-closed groups. A running program-header callback delays unmapping. Committed
-TLS, caller reservations and process-owned callbacks remain resident until
-their own retirement conditions are implemented. ART class-loader collection
+closed groups. A running program-header callback delays unmapping. A library
+with committed TLS is unloaded too, its TLS module retired before its pages
+go; caller reservations and process-owned callbacks remain resident. ART class-loader collection
 requires separate end-to-end evidence. N06 remains open.

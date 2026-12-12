@@ -3024,8 +3024,8 @@ void RunFinalizers(Library* library) {
 // stays registered, initialized from the loader-owned copy of its image
 // (tls_image_copy), and its unresolved-import stubs and placeholders stay
 // allocated (a few pages; code elsewhere could still hold their addresses).
-// An ordinary object retired by its last dlclose has no TLS and gives them
-// back with its pages (ReclaimRetiredImage).
+// An ordinary object retired by its last dlclose gives back its TLS, stubs
+// and placeholders with its pages (ReclaimRetiredImage).
 void RetireLocked(Library* library) {
   library->retired = true;  // first: ForEachLoaded's snapshots check it
   // No cache keyed by one of its code addresses may serve what is mapped
@@ -3052,13 +3052,38 @@ void RetireLocked(Library* library) {
   library->caller_ranges.clear();
 }
 
+// Gives back a retired ordinary object's TLS, as bionic's unload frees its
+// TLS module: no thread copies its image now, its static range is cleared in
+// every thread and free for a later module, and dynamic copies are freed. A
+// reload is a new module, initialized from the new image in every thread,
+// including threads that were alive across the unload. Before the unmap: the
+// image is read by threads set up while the module is registered. False if
+// the module is still registered (its image must then stay mapped).
+bool RetireTls(Library* library) {
+  if (!library->tls.present) return true;
+  if (library->is_aarch64) {
+    if (!library->tls.is_static || !library->tls.ready) return true;
+    if (!gesher::arm64::TlsRetire(library->tls.tp_offset, library->tls.total_size)) return false;
+    library->tls.ready = false;
+    return true;
+  }
+  return library->tls.module_id == 0 || TlsRetireModule(&library->tls);
+}
+
 // Unmaps a retired ordinary object once nothing reads its pages: no
 // dl_iterate_phdr callback is running for it and no lifetime pin (a
-// thread_local destructor its own finalizer registered) remains.
+// thread_local destructor its own finalizer registered, which may still use
+// its TLS) remains. Its TLS goes first (RetireTls).
 void ReclaimRetiredImage(Library* library) {
   if (!library->reclaim_when_idle || library->in_callback.load() != 0 ||
       library->lifetime_pins != 0) return;
   library->reclaim_when_idle = false;
+  if (!RetireTls(library)) {
+    // New threads still copy its TLS image: keep the pages, and say so.
+    std::fprintf(stderr, "gesher dl: %s: its TLS could not be retired; it stays mapped\n",
+                 library->name.c_str());
+    return;
+  }
   if (munmap(library->base, library->map_size) != 0) {
     // The pages are still there. Keep the record that describes them, so
     // nothing takes the range for free, and say so.
@@ -3108,9 +3133,9 @@ const char* RootReason(const Library* lib) {
   if (lib->open_references != 0) return "open references";
   if (lib->lifetime_pins != 0) return "pinned by a runtime callback";
   if (lib->keep_resident) return lib->resident_reason != nullptr ? lib->resident_reason : "nodelete";
-  // Committed TLS registration and reservations currently require stable
-  // backing. A close releases the explicit handle without reclaiming them.
-  if (lib->tls.present) return "TLS (an object with PT_TLS is not unloaded yet)";
+  // A reservation stays the caller's to unmap (ForgetReservedMappings), with
+  // its TLS initialized from tls_image_copy. An ordinary object's TLS goes
+  // with it (RetireTls).
   if (lib->mapped_by_caller) return "reserved mapping (android_dlopen_ext)";
   return nullptr;
 }
@@ -3168,7 +3193,7 @@ void TraceCollection(const std::map<Library*, KeptBy>& live,
 }
 
 // Unloads every load group that nothing keeps: no open reference, lifetime
-// pin or resident flag of its own, no TLS or reservation, and no live object
+// pin or resident flag of its own, no reservation, and no live object
 // whose DT_NEEDED or relocations reach it (a member of a group that is in use
 // keeps its group, as bionic counts references on the group's root). Their
 // finalizers run in reverse order of initialization, all before any of them

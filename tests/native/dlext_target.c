@@ -26,6 +26,10 @@
 //   GESHER_DLEXT_ATFORK     with GESHER_DLEXT_LIFECYCLE: its constructor also
 //                           registers pthread_atfork handlers (with its
 //                           __dso_handle, through the NDK's crtbegin_so).
+//   GESHER_DLEXT_TLS_RELOAD with GESHER_DLEXT_LIFECYCLE: also an initialized
+//                           thread-local (PT_TLS, `= 7`) to read and write: a
+//                           reload after the last dlclose has fresh TLS in
+//                           every thread (issue #738's Unity engine reload).
 
 #if defined(GESHER_DLEXT_TLS_FAIL)
 extern __thread int gesher_dlext_missing_tls;
@@ -89,6 +93,12 @@ __attribute__((destructor)) static void LifecycleFini(void) {
 int gesher_dlext_constructed(void) { return g_constructed; }
 void gesher_dlext_scratch_set(int value) { g_scratch = value; }
 int gesher_dlext_scratch_get(void) { return g_scratch; }
+#endif
+
+#if defined(GESHER_DLEXT_TLS_RELOAD)
+__thread int gesher_dlext_tls_x = 7;
+int gesher_dlext_tls_x_get(void) { return gesher_dlext_tls_x; }
+void gesher_dlext_tls_x_set(int value) { gesher_dlext_tls_x = value; }
 #endif
 
 #if defined(GESHER_DLEXT_USER)

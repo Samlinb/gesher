@@ -43,6 +43,9 @@ done
 # The same, also registering pthread_atfork handlers: they must not keep it.
 "$cc" $flags -DGESHER_DLEXT_LIFECYCLE -DGESHER_DLEXT_ATFORK -Wl,-soname,libdlext_atfork.so \
   -o "$out/libdlext_atfork.so" "$src/dlext_target.c"
+# The same with an initialized thread-local: unloaded and reloaded with fresh TLS.
+"$cc" $flags -DGESHER_DLEXT_LIFECYCLE -DGESHER_DLEXT_TLS_RELOAD -Wl,-soname,libdlext_tlsreload.so \
+  -o "$out/libdlext_tlsreload.so" "$src/dlext_target.c"
 # Registers a thread_local destructor with its __dso_handle.
 "$cc" $flags -DGESHER_DLEXT_THREAD_DTOR -Wl,-soname,libdlext_tdtor.so \
   -o "$out/libdlext_tdtor.so" "$src/dlext_target.c"

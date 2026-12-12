@@ -32,7 +32,10 @@
 //     keep a library loaded, RTLD_NODELETE does; a dlopen racing another
 //     thread's last dlclose of the same library waits for it and succeeds;
 //     pthread_atfork handlers a library registered do not keep it loaded
-//     (its __cxa_finalize unregisters them, as in bionic).
+//     (its __cxa_finalize unregisters them, as in bionic); a library with
+//     thread-locals (PT_TLS) is unloaded too, and its reload
+//     reads the initial values again, also in a thread that was alive across
+//     the unload, over 200 load/unload cycles.
 //
 // The libraries it loads (tests/native/dlext_target.c) are in the search
 // directory the driver passes: gesher_set_search_dir() (elf_load_test) or
@@ -230,6 +233,7 @@ struct phdr_query {
   const char* name;
   uintptr_t addr;
   int found;
+  size_t tls_modid;  // dlpi_tls_modid
   // Page ranges [start, end) of its PT_LOAD segments, in address order.
   uintptr_t seg[8][2];
   int segs;
@@ -242,6 +246,7 @@ static int find_phdr(struct dl_phdr_info* info, size_t size, void* data) {
   if (ln < lq || strcmp(n + ln - lq, q->name) != 0 || (ln > lq && n[ln - lq - 1] != '/')) return 0;
   q->addr = info->dlpi_addr;
   q->found = 1;
+  q->tls_modid = info->dlpi_tls_modid;
   for (int i = 0; i < info->dlpi_phnum && q->segs < 8; ++i) {
     const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
     if (ph->p_type != PT_LOAD) continue;
@@ -377,6 +382,53 @@ static void* IterateThread(void* arg) {
     dl_iterate_phdr(ReadPhdrs, t);
     __atomic_add_fetch(&t->iterations, 1, __ATOMIC_SEQ_CST);
   }
+  return NULL;
+}
+
+// A thread alive across the unload and reload of a library with thread-locals:
+// it writes the loaded copy's thread-local, then reads the reloaded one's.
+struct tls_thread {
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int phase;      // the main thread's step: 1 loaded, 2 reloaded, 3 done
+  int done;       // the steps this thread finished
+  int (*get)(void);
+  void (*set)(int);
+  int before, after;
+};
+static void tls_thread_wait(struct tls_thread* t, int phase) {
+  pthread_mutex_lock(&t->mu);
+  while (t->phase < phase) pthread_cond_wait(&t->cv, &t->mu);
+  pthread_mutex_unlock(&t->mu);
+}
+static void tls_thread_step(struct tls_thread* t, int phase) {
+  pthread_mutex_lock(&t->mu);
+  t->phase = phase;
+  pthread_cond_broadcast(&t->cv);
+  pthread_mutex_unlock(&t->mu);
+}
+static void tls_thread_done(struct tls_thread* t, int step) {
+  pthread_mutex_lock(&t->mu);
+  t->done = step;
+  pthread_cond_broadcast(&t->cv);
+  pthread_mutex_unlock(&t->mu);
+}
+static void tls_thread_wait_done(struct tls_thread* t, int step) {
+  pthread_mutex_lock(&t->mu);
+  while (t->done < step) pthread_cond_wait(&t->cv, &t->mu);
+  pthread_mutex_unlock(&t->mu);
+}
+static int NoTlsLibrary(void) { return -1; }
+static void* TlsThread(void* arg) {
+  struct tls_thread* t = (struct tls_thread*)arg;
+  tls_thread_wait(t, 1);
+  t->before = t->get();  // the loaded copy's initial value in this thread
+  t->set(42);
+  tls_thread_done(t, 1);
+  tls_thread_wait(t, 2);
+  t->after = t->get();   // the reloaded copy's
+  tls_thread_done(t, 2);
+  tls_thread_wait(t, 3);
   return NULL;
 }
 
@@ -1043,6 +1095,83 @@ static int run(void) {
     check("  every copy loaded was finalized once, and none remains",
           constructions() - c0 >= 1 && constructions() - c0 == finalizations() - f0 &&
               !query("libdlext_race.so").found);
+  }
+
+  // --- a library with thread-locals unloads; a reload has fresh TLS -------
+  {
+    char path[600];
+    path_of(path, sizeof(path), "libdlext_tlsreload.so");
+    const int c0 = constructions(), f0 = finalizations();
+    struct tls_thread t;
+    memset(&t, 0, sizeof(t));
+    pthread_mutex_init(&t.mu, NULL);
+    pthread_cond_init(&t.cv, NULL);
+    pthread_t thread;
+    if (!setup("a thread that lives across the unload",
+               pthread_create(&thread, NULL, TlsThread, &t) == 0)) {
+      return failures;
+    }
+    void* h = dlopen(path, RTLD_NOW);
+    struct lifecycle l;
+    t.get = h ? (int (*)(void))dlsym(h, "gesher_dlext_tls_x_get") : NULL;
+    t.set = h ? (void (*)(int))dlsym(h, "gesher_dlext_tls_x_set") : NULL;
+    if (!setup("libdlext_tlsreload.so loads, with its thread-local accessors",
+               lifecycle_of(h, &l) && t.get != NULL && t.set != NULL)) {
+      tls_thread_step(&t, 3);
+      pthread_join(thread, NULL);
+      return failures;
+    }
+#if defined(__x86_64__)  // arm64 guest TLS has offsets, not module ids
+    const struct phdr_query loaded = query("libdlext_tlsreload.so");
+    check("  dl_iterate_phdr gives its TLS module id", loaded.found && loaded.tls_modid != 0);
+#endif
+    check("its thread-local starts at its initializer (7)", t.get() == 7);
+    t.set(42);
+    tls_thread_step(&t, 1);
+    tls_thread_wait_done(&t, 1);
+    check("  another thread reads 7 too, and writes 42 there",
+          t.before == 7 && t.get() == 42);
+    check("the last dlclose of a library with PT_TLS runs its finalizer and unloads it",
+          dlclose(h) == 0 && finalizations() - f0 == 1 &&
+              !query("libdlext_tlsreload.so").found &&
+              dlopen(path, RTLD_NOW | RTLD_NOLOAD) == NULL);
+    h = dlopen(path, RTLD_NOW);
+    t.get = h ? (int (*)(void))dlsym(h, "gesher_dlext_tls_x_get") : NULL;
+    check("dlopen after it loads a fresh copy: its constructor ran again",
+          lifecycle_of(h, &l) && t.get != NULL && l.constructed() == 1 &&
+              constructions() - c0 == 2);
+#if defined(__x86_64__)
+    const struct phdr_query reloaded = query("libdlext_tlsreload.so");
+    check("  with a new TLS module id", reloaded.found && reloaded.tls_modid != 0 &&
+          reloaded.tls_modid != loaded.tls_modid);
+#endif
+    check("  its thread-local, 42 before the dlclose, reads 7 again",
+          t.get != NULL && t.get() == 7);
+    if (t.get == NULL) t.get = NoTlsLibrary;  // the thread still calls it
+    tls_thread_step(&t, 2);
+    tls_thread_wait_done(&t, 2);
+    check("  and reads 7 in a thread that was alive across the unload", t.after == 7);
+    tls_thread_step(&t, 3);
+    pthread_join(thread, NULL);
+    check("  whose last dlclose unloads it again",
+          h != NULL && dlclose(h) == 0 && finalizations() - f0 == 2 &&
+              !query("libdlext_tlsreload.so").found);
+    int cycles = 0, fresh = 0;
+    for (int i = 0; i < 200; ++i) {
+      void* c = dlopen(path, RTLD_NOW);
+      int (*get)(void) = c ? (int (*)(void))dlsym(c, "gesher_dlext_tls_x_get") : NULL;
+      void (*set)(int) = c ? (void (*)(int))dlsym(c, "gesher_dlext_tls_x_set") : NULL;
+      if (get == NULL || set == NULL) break;
+      fresh += get() == 7;
+      set(42);
+      if (dlclose(c) != 0) break;
+      ++cycles;
+    }
+    char line[200];
+    snprintf(line, sizeof(line),
+             "200 load/unload cycles of the TLS library: each one fresh (%d of %d)", fresh, cycles);
+    check(line, cycles == 200 && fresh == 200 && constructions() - c0 == 202 &&
+          finalizations() - f0 == 202 && !query("libdlext_tlsreload.so").found);
   }
 
   if (failures == 0) {

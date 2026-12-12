@@ -5,12 +5,15 @@
 #include "tls.h"
 
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -573,5 +576,84 @@ int main() {
     REQUIRE(reads > 0);
   }
   Pass("published cache survives concurrent rollback, publication and thread teardown");
+  // Unload: a published module's library goes (TlsRetireModule), and a reload
+  // is a new module with fresh TLS in every thread, also one alive across it.
+  {
+    alignas(64) const std::array<uint8_t, 16> initial{7};
+    REQUIRE(!elf::TlsRetireModule(nullptr));
+    auto loaded = Module(initial.data(), 4, 64);
+    REQUIRE(elf::TlsAssignModule(&loaded) && loaded.is_static);
+    REQUIRE(!elf::TlsRetireModule(&loaded));  // unpublished: rollback is for that
+    elf::TlsPublishModule(&loaded);
+    auto dynamic_loaded = Module(initial.data(), 4, 64, 2 * kPage);
+    REQUIRE(elf::TlsAssignModule(&dynamic_loaded) && !dynamic_loaded.is_static);
+    elf::TlsPublishModule(&dynamic_loaded);
+    const size_t static_id = loaded.module_id, dynamic_id = dynamic_loaded.module_id;
+    const int64_t static_offset = loaded.tp_offset;
+    const size_t dynamic_before = DynamicCount();
+    Address(loaded)[0] = 42;
+    Address(dynamic_loaded)[0] = 42;
+    existing.Run([&] { Address(loaded)[0] = 42; Address(dynamic_loaded)[0] = 42; });
+    REQUIRE(DynamicCount() == dynamic_before + 2);
+    const size_t committed = CommittedBytes();
+    std::thread unloader([&] {
+      REQUIRE(elf::TlsRetireModule(&loaded));
+      REQUIRE(elf::TlsRetireModule(&dynamic_loaded));
+    });
+    unloader.join();
+    REQUIRE(loaded.module_id == 0 && !loaded.ready && !loaded.is_static);
+    REQUIRE(!elf::TlsRetireModule(&loaded) && !elf::TlsRetireModule(&dynamic_loaded));
+    REQUIRE(DynamicCount() == dynamic_before);
+    Pass("retirement by any thread frees every thread's dynamic copy");
+    {
+      Worker late;  // a thread set up after the unload does not copy the old image
+      late.Run([&] { CheckImage(stable); });
+    }
+    // This thread cached both addresses; a lookup of a retired id must stop
+    // the process rather than return its old storage.
+    for (size_t retired_id : {static_id, dynamic_id}) {
+      std::fflush(nullptr);
+      const pid_t child = fork();
+      REQUIRE(child >= 0);
+      if (child == 0) {
+        std::fprintf(stderr, "(expected) ");
+        elf::TlsGetAddr(retired_id, 0);
+        _exit(0);
+      }
+      int status = 0;
+      REQUIRE(waitpid(child, &status, 0) == child);
+      REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+    Pass("__tls_get_addr of a retired module aborts, also with a cached address");
+    auto reloaded = Module(initial.data(), 4, 64);
+    REQUIRE(elf::TlsAssignModule(&reloaded) && reloaded.is_static);
+    REQUIRE(reloaded.module_id > dynamic_id && reloaded.tp_offset == static_offset);
+    elf::TlsPublishModule(&reloaded);
+    auto dynamic_reloaded = Module(initial.data(), 4, 64, 2 * kPage);
+    REQUIRE(elf::TlsAssignModule(&dynamic_reloaded));
+    elf::TlsPublishModule(&dynamic_reloaded);
+    CheckImage(reloaded);
+    CheckImage(dynamic_reloaded);
+    existing.Run([&] { CheckImage(reloaded); CheckImage(dynamic_reloaded); });
+    REQUIRE(CommittedBytes() == committed);
+    Pass("a reload reuses the static range and every live thread reads its initial image");
+    for (int cycle = 0; cycle < 200; ++cycle) {
+      REQUIRE(elf::TlsRetireModule(&reloaded) && elf::TlsRetireModule(&dynamic_reloaded));
+      REQUIRE(elf::TlsAssignModule(&reloaded) && reloaded.tp_offset == static_offset);
+      REQUIRE(elf::TlsAssignModule(&dynamic_reloaded));
+      elf::TlsPublishModule(&reloaded);
+      elf::TlsPublishModule(&dynamic_reloaded);
+      REQUIRE(Address(reloaded)[0] == 7 && Address(dynamic_reloaded)[0] == 7);
+      Address(reloaded)[0] = Address(dynamic_reloaded)[0] = 42;
+      existing.Run([&] {
+        REQUIRE(Address(reloaded)[0] == 7 && Address(dynamic_reloaded)[0] == 7);
+        Address(reloaded)[0] = Address(dynamic_reloaded)[0] = 42;
+      });
+      REQUIRE(DynamicCount() == dynamic_before + 2 && CommittedBytes() == committed);
+    }
+    REQUIRE(elf::TlsRetireModule(&reloaded) && elf::TlsRetireModule(&dynamic_reloaded));
+    REQUIRE(DynamicCount() == dynamic_before);
+    Pass("200 unload/reload cycles keep dynamic copies and committed pages flat");
+  }
   std::puts("ELF TLS rollback host contracts passed (complete production tls.cc; simulated Win32 boundary)");
 }

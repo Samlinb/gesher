@@ -944,6 +944,7 @@ int main() {
   deny_tls_decommit = true;
   fixture::TestTlsInteriorReuse();
   fixture::TestTlsPreparation();
+  fixture::TestTlsRetire();
   deny_tls_decommit = false;
   fixture::TestPreparedAttach();
   fixture::TestUnmappedGuestCode();

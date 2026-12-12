@@ -35,10 +35,11 @@
 extern "C" {
 #endif
 
-// Version 4 adds pending-load rollback/private TLS preparation and retains
-// version 3's tagged va_list.
+// Version 5 adds tls_retire (a published module's TLS goes with its unloaded
+// library); version 4 added pending-load rollback/private TLS preparation and
+// retains version 3's tagged va_list.
 // Neither an old host/new DLL nor a new host/old DLL is compatible.
-#define GESHER_ARM64_API_VERSION 4
+#define GESHER_ARM64_API_VERSION 5
 
 // What the host gives the translator.
 struct gesher_arm64_host {
@@ -111,6 +112,13 @@ struct gesher_arm64_api {
   // Prepare a relocated pending image for its owner only, without committing
   // its lifetime. Nonzero on success; an identical repeat preserves writes.
   int (*tls_prepare)(int64_t offset, const void* image, size_t image_size, size_t total_size);
+  // Retire a published module whose library is being unloaded (its last
+  // dlclose), before its image is unmapped: its range is zeroed in every live
+  // thread's block, threads attached later no longer copy its image, and the
+  // range is free for a later tls_register (whose publication initializes
+  // every thread, including those alive across the unload). Any thread may
+  // retire it. Nonzero only if that published module was removed.
+  int (*tls_retire)(int64_t offset, size_t total_size);
 };
 
 // The DLL's one export.

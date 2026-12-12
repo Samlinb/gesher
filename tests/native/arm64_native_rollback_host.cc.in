@@ -260,6 +260,45 @@ void TestTlsPreparation() {
   g_tls_blocks.clear();
   std::puts("PASS native ARM64 rollback: private TLS preparation preserves IFUNC writes while publication initializes foreign blocks");
 }
+// A published module's library is unloaded (tls_retire): every live block is
+// cleared, only that module is retired, and a reload given its range starts
+// from the new image in every block. Any thread may retire it.
+void TestTlsRetire() {
+  REQUIRE(g_tls_blocks.empty());
+  std::array<uint8_t, kTlsBlockSize> live{};
+  std::array<uint8_t, kTlsBlockSize> peer{};
+  g_tls_blocks = {{live.data(), GetCurrentThreadId()}, {peer.data(), GetCurrentThreadId() + 1000}};
+  static const uint8_t image[] = {7, 0, 0, 0};
+  static const uint8_t above[] = {0x5c};
+  const int64_t library = NativeTlsRegister(48, 16);
+  REQUIRE(library >= 0);
+  REQUIRE(!NativeTlsRetire(library, 48));  // unpublished: rollback is for that
+  NativeTlsPublish(library, image, sizeof(image), 48);
+  const int64_t kept = NativeTlsRegister(16, 1);
+  NativeTlsPublish(kept, above, sizeof(above), 16);
+  const size_t extent = g_tls_offset, images = g_tls_images.size();
+  live[library] = peer[library] = 42;
+  live[library + 47] = peer[library + 47] = 0xee;
+  REQUIRE(!NativeTlsRetire(library, 47) && !NativeTlsRetire(library + 1, 48));
+  std::thread other([&] { REQUIRE(NativeTlsRetire(library, 48)); });
+  other.join();
+  REQUIRE(!NativeTlsRetire(library, 48));
+  for (size_t i = 0; i < 48; ++i) REQUIRE(live[library + i] == 0 && peer[library + i] == 0);
+  REQUIRE(live[kept] == 0x5c && peer[kept] == 0x5c && g_tls_offset == extent);
+  for (int cycle = 0; cycle < 200; ++cycle) {
+    const int64_t again = NativeTlsRegister(48, 16);
+    REQUIRE(again == library);
+    NativeTlsPublish(again, image, sizeof(image), 48);
+    REQUIRE(live[again] == 7 && peer[again] == 7);
+    live[again] = peer[again] = 42;
+    REQUIRE(NativeTlsRetire(again, 48));
+  }
+  REQUIRE(g_tls_images.size() == images - 1 && g_tls_offset == extent);  // the last cycle retired it
+  REQUIRE(NativeTlsRetire(kept, 16) && g_tls_images.size() == images - 2);
+  REQUIRE(NativeTlsRetire(library, 48) == 0);
+  g_tls_blocks.clear();
+  std::puts("PASS native ARM64 rollback: retirement clears every live block and 200 reloads reuse the range from a fresh image");
+}
 }  // namespace fixture
 
 int main() {
@@ -267,5 +306,6 @@ int main() {
   fixture::TestTls();
   fixture::TestTlsInteriorReuse();
   fixture::TestTlsPreparation();
+  fixture::TestTlsRetire();
   std::puts("Native ARM64 rollback host contracts passed (exact production methods; explicit Win32/live-block seams)");
 }

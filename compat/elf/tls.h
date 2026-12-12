@@ -15,7 +15,9 @@
 // threads exist is copied into every live thread's block when it is published.
 // A module that does not fit is dynamic-only: __tls_get_addr gives each
 // thread its own copy on first use, and initial-exec access to it is refused
-// at load time. See docs/decisions/0014-native-libs-fs-base.md.
+// at load time. A module retired by its object's unload frees its static
+// range and dynamic copies; its id is never reused (TlsRetireModule).
+// See docs/decisions/0014-native-libs-fs-base.md.
 #pragma once
 
 #include <stddef.h>
@@ -62,6 +64,18 @@ void TlsPublishModule(TlsModule* m);
 // Call before destroying the module or unmapping its initialization image.
 bool TlsRollbackModule(TlsModule* m);
 
+// Retires a published module whose object is being unloaded (its last
+// dlclose), before its initialization image is unmapped: threads set up later
+// no longer copy it, its static range is cleared in every live thread's block
+// and becomes free for a later module, and every thread's dynamic copy is
+// freed. Any thread may retire it. Threads drop their cached addresses for it
+// on their next __tls_get_addr; a module id is never reissued, so a reload is
+// a new module with fresh TLS in every thread. __tls_get_addr with a retired
+// id aborts the process with a diagnostic instead of returning freed memory.
+// Resets the assignment fields, as rollback does. Returns false (without
+// changes) for an unassigned, unpublished or unknown module.
+bool TlsRetireModule(TlsModule* m);
+
 // The thread-pointer offset for R_X86_64_TPOFF64 against `m`.
 int64_t TlsTpOffset(const TlsModule& m);
 
@@ -72,8 +86,9 @@ bool TlsSetupThread();
 
 // __tls_get_addr: the address of module `module_id`'s variable at `offset` in
 // the current thread (setting the thread up if needed). An unpublished module
-// is visible only to its assigning loader thread. The bionic shim exports this
-// to loaded code.
+// is visible only to its assigning loader thread; a retired one (TlsRetireModule)
+// ends the process with a diagnostic. The bionic shim exports this to loaded
+// code.
 void* TlsGetAddr(size_t module_id, size_t offset);
 
 // The TEB offset (0x1480 + 8 * index) of the TlsAlloc slot holding the thread

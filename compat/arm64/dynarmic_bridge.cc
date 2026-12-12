@@ -204,6 +204,24 @@ int NativeTlsRollback(int64_t offset, size_t total_size) {
   return 1;
 }
 
+// A published module whose library is being unloaded (any thread): zeroed in
+// every live block, then its range is free for a later module.
+int NativeTlsRetire(int64_t offset, size_t total_size) {
+  std::lock_guard<std::mutex> lock(g_tls_mutex);
+  auto module = std::find_if(g_tls_images.begin(), g_tls_images.end(),
+      [=](const TlsImage& entry) { return entry.offset == offset && entry.total_size == total_size; });
+  if (module == g_tls_images.end() || !module->published) return 0;
+  for (const TlsBlock& block : g_tls_blocks) {
+    std::memset(block.base + offset, 0, module->reserved_size);
+  }
+  g_tls_images.erase(module);
+  g_tls_offset = kTcbSize;
+  for (const TlsImage& entry : g_tls_images) {
+    g_tls_offset = std::max(g_tls_offset, static_cast<size_t>(entry.offset) + entry.reserved_size);
+  }
+  return 1;
+}
+
 void* g_tlsdesc_static = nullptr;
 
 void* NativeTlsDescStatic(void) {
@@ -270,6 +288,7 @@ gesher_arm64_api g_native_api = {
     NativeTlsRollback,
     NativeUnbindHostFunction,
     NativeTlsPrepare,
+    NativeTlsRetire,
 };
 
 }  // namespace
