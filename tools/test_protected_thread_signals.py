@@ -53,7 +53,7 @@ def generate(directory: Path) -> Path:
              ("BionicSigaction", "BionicSiginfo", "BionicStack", "ThreadState", "State")]
     state = [function(signal, name) for name in (
         "State& S()", "void CALLBACK RetireThread(", "ThreadState* CreateThreadState(",
-        "ThreadState* LiveThreadLocked(", "ThreadState* Self()")]
+        "ThreadState* LiveThreadLocked(", "ThreadState* SelfLocked()", "ThreadState* Self()")]
     delivery = [function(signal, name) for name in (
         "uint64_t Bit(", "bool Valid(", "void Pop(", "bool DefaultIgnores(",
         "bool DefaultStops(", "bool ActionSupported(", "bool ClaimActionLocked(",
