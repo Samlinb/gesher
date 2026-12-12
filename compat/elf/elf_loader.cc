@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -181,6 +182,11 @@ struct Library {
   Library* load_group_root = nullptr;
   std::vector<Library*> relocation_dependencies;
   bool is_aarch64 = false;   // EM_AARCH64: translated guest code (ADR 0047)
+  // An image the platform built in memory (AddPlatformImage): found only by
+  // arm64 objects' imports and by address, never by name or LookupGlobal.
+  bool platform_image = false;
+  // Its entry in the debug map (DebugMap), while it is listed there.
+  struct link_map* debug_entry = nullptr;
   bool relocation_global = false;  // DF_1_GLOBAL or the main executable
   bool symbolic_lookup = false;    // DT_SYMBOLIC or DF_SYMBOLIC
   // Loaded from a range of a file (LoadFileRange: a library stored in an
@@ -423,6 +429,7 @@ std::vector<Library*>& RelocationGlobals() {
   return libraries;
 }
 SymbolResolver g_resolver;
+SymbolLister g_lister;
 uint64_t g_load_count = 0;  // under g_mutex
 uint64_t g_init_order = 0;   // under g_mutex
 uint64_t g_unload_count = 0; // under g_mutex
@@ -665,8 +672,92 @@ void* SymbolAddress(const Library* lib, const Elf64_Sym* sym) {
   return addr;
 }
 
+// --- The debug map (DebugMap) ------------------------------------------------
+// bionic's struct r_debug (link.h, LP64). All writes are under g_mutex; an
+// entry is filled in before it is linked, so a reader that walks the list
+// without the lock (as on bionic) sees complete entries.
+struct DebugMapHead {
+  int32_t r_version;
+  struct link_map* r_map;
+  uintptr_t r_brk;
+  int32_t r_state;  // RT_CONSISTENT, RT_ADD, RT_DELETE
+  uintptr_t r_ldbase;
+};
+static_assert(offsetof(DebugMapHead, r_map) == 8 && offsetof(DebugMapHead, r_brk) == 16 &&
+              offsetof(DebugMapHead, r_state) == 24 && offsetof(DebugMapHead, r_ldbase) == 32);
+constexpr int32_t kRtConsistent = 0, kRtAdd = 1, kRtDelete = 2;
+DebugMapHead g_debug_map = {1, nullptr, 0, kRtConsistent, 0};
+// Entries taken out of the list, for reuse: a reader still on one when it is
+// unlinked reads a valid entry (bionic frees it). Their names stay too.
+std::vector<struct link_map*> g_debug_free;
+std::set<std::string> g_debug_names;
+
+const void* DynamicSection(const Library* lib) {
+  for (uint16_t i = 0; i < lib->phnum; ++i) {
+    if (lib->phdr[i].p_type == PT_DYNAMIC) return lib->load_bias + lib->phdr[i].p_vaddr;
+  }
+  return nullptr;
+}
+
+// Allocates what listing `lib` takes (an entry and its name), so that
+// DebugMapAddLocked itself does not allocate: it runs where a load has no
+// recoverable step left.
+void DebugMapReserveLocked(const Library* lib) {
+  if (!lib->is_aarch64 || lib->phdr == nullptr) return;
+  g_debug_names.insert(lib->path);
+  g_debug_free.push_back(new struct link_map());
+}
+
+// Lists an arm64 object, at the head (`first`) or the tail.
+void DebugMapAddLocked(Library* lib, bool first) {
+  if (!lib->is_aarch64 || lib->debug_entry != nullptr || lib->phdr == nullptr) return;
+  struct link_map* entry;
+  if (g_debug_free.empty()) {
+    entry = new struct link_map();
+  } else {
+    entry = g_debug_free.back();
+    g_debug_free.pop_back();
+  }
+  entry->l_addr = reinterpret_cast<ElfW(Addr)>(lib->load_bias);
+  entry->l_name = const_cast<char*>(g_debug_names.insert(lib->path).first->c_str());
+  entry->l_ld = static_cast<ElfW(Dyn)*>(const_cast<void*>(DynamicSection(lib)));
+  g_debug_map.r_state = kRtAdd;
+  if (first || g_debug_map.r_map == nullptr) {
+    entry->l_prev = nullptr;
+    entry->l_next = g_debug_map.r_map;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (entry->l_next != nullptr) entry->l_next->l_prev = entry;
+    g_debug_map.r_map = entry;
+  } else {
+    struct link_map* tail = g_debug_map.r_map;
+    while (tail->l_next != nullptr) tail = tail->l_next;
+    entry->l_next = nullptr;
+    entry->l_prev = tail;
+    std::atomic_thread_fence(std::memory_order_release);
+    tail->l_next = entry;
+  }
+  g_debug_map.r_state = kRtConsistent;
+  lib->debug_entry = entry;
+}
+
+void DebugMapRemoveLocked(Library* lib) {
+  struct link_map* entry = lib->debug_entry;
+  if (entry == nullptr) return;
+  g_debug_map.r_state = kRtDelete;
+  if (entry->l_prev != nullptr) {
+    entry->l_prev->l_next = entry->l_next;
+  } else {
+    g_debug_map.r_map = entry->l_next;
+  }
+  if (entry->l_next != nullptr) entry->l_next->l_prev = entry->l_prev;
+  g_debug_map.r_state = kRtConsistent;
+  lib->debug_entry = nullptr;
+  g_debug_free.push_back(entry);
+}
+
 Library* FindLocked(const std::string& name) {
   for (Library* lib : Loaded()) {
+    if (lib->platform_image) continue;
     if (lib->soname == name || lib->name == name) return lib;
   }
   return nullptr;
@@ -675,6 +766,7 @@ Library* FindLocked(const std::string& name) {
 Library* FindSoname(const std::vector<Library*>& libraries, const std::string& name) {
   if (name.empty()) return nullptr;
   for (Library* lib : libraries) {
+    if (lib->platform_image) continue;
     if (lib->soname == name) return lib;
   }
   return nullptr;
@@ -696,6 +788,7 @@ void* LookupGlobalLocked(const char* name, const Library** out_lib, const Elf64_
   for (Library* lib : Loaded()) {
     if (lib->is_closed) continue;
     if (arch >= 0 && lib->is_aarch64 != (arch == 1)) continue;
+    if (arch < 0 && lib->platform_image) continue;
     const Elf64_Sym* sym = FindDefinedSymbol(lib, name, gh, sh);
     if (sym != nullptr && ELF64_ST_BIND(sym->st_info) != STB_LOCAL) {
       if (out_lib) *out_lib = lib;
@@ -2212,6 +2305,7 @@ class LoadTransaction {
     // Reserve before publication: there is no remaining recoverable operation
     // after TLS images become available to existing/new threads.
     Loaded().reserve(Loaded().size() + nodes_.size());
+    for (const auto& node : nodes_) DebugMapReserveLocked(node->library.get());
     auto& global_group = RelocationGlobals();
     global_group.reserve(global_group.size() + pending_globals_.size());
     for (const auto& node : nodes_) {
@@ -2236,6 +2330,7 @@ class LoadTransaction {
       lib->file_phnum = 0;
       Loaded().push_back(lib);
       ++g_load_count;
+      DebugMapAddLocked(lib, false);
       // An object in a caller's reservation is one munmap and MAP_FIXED look
       // for before its constructors run: a fork from another thread while
       // they run (LoaderMutex::AppCode) copies the complete tables.
@@ -2592,6 +2687,119 @@ void SetBionicResolver(SymbolResolver resolver) {
   g_resolver = std::move(resolver);
 }
 
+void SetBionicSymbolLister(SymbolLister lister) {
+  std::lock_guard<LoaderMutex> lock(g_mutex);
+  g_lister = std::move(lister);
+}
+
+void ForEachBionicSymbol(const std::function<void(const char* name, void* address)>& fn) {
+  SymbolLister lister;
+  {
+    std::lock_guard<LoaderMutex> lock(g_mutex);
+    lister = g_lister;
+  }
+  if (lister) lister(fn);
+}
+
+bool AddPlatformImage(const void* base, size_t size, const char* path, bool first) {
+  const auto* image = static_cast<const uint8_t*>(base);
+  if (image == nullptr || path == nullptr || size < sizeof(Elf64_Ehdr)) return false;
+  const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(image);
+  if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 || ehdr->e_type != ET_DYN ||
+      ehdr->e_machine != EM_AARCH64 || ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+      ehdr->e_phoff > size || ehdr->e_phnum > (size - ehdr->e_phoff) / sizeof(Elf64_Phdr)) {
+    return false;
+  }
+  auto lib = std::make_unique<Library>();
+  lib->name = lib->path = path;
+  lib->base = lib->load_bias = const_cast<uint8_t*>(image);
+  lib->map_size = size;
+  lib->phdr = reinterpret_cast<const Elf64_Phdr*>(image + ehdr->e_phoff);
+  lib->phnum = ehdr->e_phnum;
+  lib->is_aarch64 = true;
+  lib->platform_image = true;
+  lib->keep_resident = true;
+  lib->init_done = true;
+  auto inside = [size](uint64_t offset, uint64_t length) {
+    return offset <= size && length <= size - offset;
+  };
+  const Elf64_Dyn* dynamic = nullptr;
+  size_t dynamic_count = 0;
+  for (uint16_t i = 0; i < lib->phnum; ++i) {
+    const Elf64_Phdr& p = lib->phdr[i];
+    if (p.p_type != PT_DYNAMIC) continue;
+    if (!inside(p.p_vaddr, p.p_memsz) || p.p_vaddr % alignof(Elf64_Dyn) != 0) return false;
+    dynamic = reinterpret_cast<const Elf64_Dyn*>(image + p.p_vaddr);
+    dynamic_count = p.p_memsz / sizeof(Elf64_Dyn);
+  }
+  uint64_t soname = 0, hash = 0, symtab = 0, strtab = 0, strsz = 0;
+  bool has_soname = false;
+  for (size_t i = 0; i < dynamic_count && dynamic[i].d_tag != DT_NULL; ++i) {
+    const uint64_t v = dynamic[i].d_un.d_val;
+    switch (dynamic[i].d_tag) {
+      case DT_SONAME: soname = v; has_soname = true; break;
+      case DT_HASH: hash = v; break;
+      case DT_SYMTAB: symtab = v; break;
+      case DT_STRTAB: strtab = v; break;
+      case DT_STRSZ: strsz = v; break;
+      default: break;
+    }
+  }
+  if (hash != 0) {
+    if (symtab == 0 || strtab == 0 || strsz == 0 || !inside(strtab, strsz) ||
+        image[strtab + strsz - 1] != '\0' || !inside(hash, 2 * sizeof(uint32_t)) ||
+        hash % alignof(uint32_t) != 0 || symtab % alignof(Elf64_Sym) != 0) {
+      return false;
+    }
+    const auto* words = reinterpret_cast<const uint32_t*>(image + hash);
+    const uint64_t nbucket = words[0], nchain = words[1];
+    if (nbucket == 0 || !inside(hash, (2 + nbucket + nchain) * sizeof(uint32_t)) ||
+        !inside(symtab, nchain * sizeof(Elf64_Sym))) {
+      return false;
+    }
+    for (uint64_t i = 0; i < nbucket + nchain; ++i) {
+      if (words[2 + i] >= nchain) return false;
+    }
+    lib->symtab = reinterpret_cast<const Elf64_Sym*>(image + symtab);
+    lib->strtab = reinterpret_cast<const char*>(image + strtab);
+    lib->strtab_size = strsz;
+    for (uint64_t i = 1; i < nchain; ++i) {
+      if (lib->symtab[i].st_name >= strsz) return false;
+    }
+    lib->has_sysv_hash = true;
+    lib->sysv_nbucket = static_cast<uint32_t>(nbucket);
+    lib->sysv_nchain = static_cast<uint32_t>(nchain);
+    lib->sysv_buckets = words + 2;
+    lib->sysv_chain = words + 2 + nbucket;
+  }
+  if (has_soname && lib->strtab != nullptr && soname < strsz) {
+    lib->soname = lib->strtab + soname;
+  } else {
+    const char* slash = std::strrchr(path, '/');
+    lib->soname = slash != nullptr ? slash + 1 : path;
+  }
+  std::lock_guard<LoaderMutex> lock(g_mutex);
+  auto& loaded = Loaded();
+  // Platform images stay ahead of loaded objects (Android maps the program
+  // and libc before any library); `first` puts this one ahead of the others.
+  auto at = loaded.begin();
+  if (!first) {
+    while (at != loaded.end() && (*at)->platform_image) ++at;
+  }
+  loaded.insert(at, lib.get());
+  ++g_load_count;
+  DebugMapAddLocked(lib.get(), first);
+  lib.release();
+  return true;
+}
+
+void* DebugMap() { return &g_debug_map; }
+
+void SetDebugMapBreak(uintptr_t r_brk) {
+  std::lock_guard<LoaderMutex> lock(g_mutex);
+  g_debug_map.r_brk = r_brk;
+}
+
 // Gesher's ELF loader under Android's name, /system/bin/linker64
 // (compat/posix/src/system_linker.cc, ADR 0096): an ELF64 file whose PT_NOTE
 // holds a "Gesher" note of type 1. It is this process's dynamic linker, not a
@@ -2828,6 +3036,7 @@ void RetireLocked(Library* library) {
   ++g_unload_count;
   auto& loaded = Loaded();
   loaded.erase(std::remove(loaded.begin(), loaded.end(), library), loaded.end());
+  DebugMapRemoveLocked(library);
   auto& global_group = RelocationGlobals();
   global_group.erase(std::remove(global_group.begin(), global_group.end(), library), global_group.end());
   if (library->guest_code_registered) {

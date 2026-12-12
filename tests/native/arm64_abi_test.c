@@ -34,6 +34,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <malloc.h>
 #include <math.h>
 #include <netdb.h>
@@ -384,6 +385,145 @@ static void test_vdso(void) {
   }
   if (maps != NULL) fclose(maps);
   check("/proc/self/maps names the vDSO [vdso]", named);
+}
+
+// --- libc.so and the debug map ----------------------------------------------------------
+// The way code on a device finds libc's functions without dlsym (Appdome's
+// loader, #683): AT_PHDR from /proc/self/auxv, the program's PT_DYNAMIC,
+// DT_DEBUG's r_debug, the link_map list, libc's dynamic section (addresses
+// relative to its base) and its SysV hash. Then an inline hook on a function
+// found there takes effect for ordinary calls and dlsym's pointer.
+struct libc_r_debug {
+  int r_version;
+  struct link_map* r_map;
+  uintptr_t r_brk;
+  int r_state;
+  uintptr_t r_ldbase;
+};
+
+static uint64_t auxv_value(uint64_t type) {
+  int fd = open("/proc/self/auxv", O_RDONLY);
+  uint64_t pair[2], value = 0;
+  while (fd >= 0 && read(fd, pair, sizeof(pair)) == (ssize_t)sizeof(pair) && pair[0] != AT_NULL) {
+    if (pair[0] == type) value = pair[1];
+  }
+  if (fd >= 0) close(fd);
+  return value;
+}
+
+static const Elf64_Sym* libc_symbol(const struct link_map* m, const char* name) {
+  const uint32_t* hash = NULL;
+  const Elf64_Sym* symtab = NULL;
+  const char* strtab = NULL;
+  for (const Elf64_Dyn* d = m->l_ld; d->d_tag != DT_NULL; ++d) {
+    if (d->d_tag == DT_HASH) hash = (const uint32_t*)(m->l_addr + d->d_un.d_ptr);
+    if (d->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym*)(m->l_addr + d->d_un.d_ptr);
+    if (d->d_tag == DT_STRTAB) strtab = (const char*)(m->l_addr + d->d_un.d_ptr);
+  }
+  if (hash == NULL || symtab == NULL || strtab == NULL) return NULL;
+  const uint32_t nbucket = hash[0];
+  const uint32_t* chain = &hash[2 + nbucket];
+  for (uint32_t i = hash[2 + vdso_elf_hash(name) % nbucket]; i != STN_UNDEF; i = chain[i]) {
+    if (strcmp(strtab + symtab[i].st_name, name) == 0 && symtab[i].st_shndx != SHN_UNDEF) {
+      return &symtab[i];
+    }
+  }
+  return NULL;
+}
+
+static pid_t hooked_getpid(void) { return -4242; }  // no process has it
+
+static void test_libc_image(void) {
+  const Elf64_Phdr* phdr = (const Elf64_Phdr*)(uintptr_t)auxv_value(AT_PHDR);
+  const uint64_t phnum = auxv_value(AT_PHNUM);
+  check("/proc/self/auxv: AT_PHDR, AT_PHENT and AT_PHNUM",
+        phdr != NULL && phnum > 0 && auxv_value(AT_PHENT) == sizeof(Elf64_Phdr));
+  if (phdr == NULL) return;
+  check("getauxval(AT_PHDR/AT_PHENT/AT_PHNUM) agrees with /proc/self/auxv",
+        getauxval(AT_PHDR) == (unsigned long)(uintptr_t)phdr && getauxval(AT_PHNUM) == phnum &&
+            getauxval(AT_PHENT) == sizeof(Elf64_Phdr));
+  uintptr_t bias = 0;
+  const Elf64_Dyn* dynamic = NULL;
+  for (uint64_t i = 0; i < phnum; ++i) {
+    if (phdr[i].p_type == PT_PHDR) bias = (uintptr_t)phdr - phdr[i].p_vaddr;
+  }
+  for (uint64_t i = 0; i < phnum; ++i) {
+    if (phdr[i].p_type == PT_DYNAMIC) dynamic = (const Elf64_Dyn*)(bias + phdr[i].p_vaddr);
+  }
+  const struct libc_r_debug* r = NULL;
+  for (const Elf64_Dyn* d = dynamic; d != NULL && d->d_tag != DT_NULL; ++d) {
+    if (d->d_tag == DT_DEBUG) r = (const struct libc_r_debug*)d->d_un.d_ptr;
+  }
+  check("the program's DT_DEBUG gives r_debug", r != NULL && r->r_version == 1 && r->r_state == 0);
+  if (r == NULL) return;
+  Dl_info self;
+  int have_self = dladdr((void*)&test_libc_image, &self);
+  const struct link_map* libc = NULL;
+  int listed_self = 0, program_first = 0;
+  Dl_info program;
+  program_first = r->r_map != NULL && dladdr(r->r_map->l_ld, &program) &&
+                  program.dli_fbase == (void*)bias;
+  for (const struct link_map* m = r->r_map; m != NULL; m = m->l_next) {
+    const char* slash = strrchr(m->l_name, '/');
+    if (slash != NULL && strcmp(slash, "/libc.so") == 0) libc = m;
+    if (have_self && strcmp(m->l_name, self.dli_fname) == 0) listed_self = 1;
+  }
+  check("r_map lists the program first, libc.so and this library",
+        program_first && libc != NULL && listed_self);
+  if (libc == NULL) return;
+  Dl_info info;
+  check("dladdr of libc's dynamic section: libc.so at its ELF header",
+        dladdr(libc->l_ld, &info) && strcmp(info.dli_fname, libc->l_name) == 0 &&
+            info.dli_fbase == (void*)libc->l_addr &&
+            memcmp((const void*)libc->l_addr, ELFMAG, SELFMAG) == 0);
+  const Elf64_Sym* sym = libc_symbol(libc, "getpid");
+  void* entry = sym != NULL ? (void*)(libc->l_addr + sym->st_value) : NULL;
+  check("libc.so's hash finds getpid; dlsym and this library's import give the same entry",
+        entry != NULL && dlsym(RTLD_DEFAULT, "getpid") == entry && (void*)&getpid == entry);
+  if (entry == NULL) return;
+  check("libc.so exports functions only: __fe_dfl_env is data",
+        libc_symbol(libc, "__fe_dfl_env") == NULL && libc_symbol(libc, "__gesher_fork") == NULL);
+  check("dladdr names libc.so's getpid",
+        dladdr(entry, &info) && info.dli_sname != NULL && strcmp(info.dli_sname, "getpid") == 0 &&
+            strcmp(info.dli_fname, "/apex/com.android.runtime/lib64/bionic/libc.so") == 0);
+  FILE* maps = fopen("/proc/self/maps", "r");
+  char line[512];
+  int named = 0;
+  while (maps != NULL && fgets(line, sizeof(line), maps) != NULL) {
+    unsigned long start = 0, end = 0;
+    if (sscanf(line, "%lx-%lx", &start, &end) == 2 && (uintptr_t)entry >= start &&
+        (uintptr_t)entry < end && line[strcspn(line, " ") + 1] == 'r' &&
+        strstr(line, "/apex/com.android.runtime/lib64/bionic/libc.so") != NULL) {
+      named = 1;
+    }
+  }
+  if (maps != NULL) fclose(maps);
+  check("/proc/self/maps: libc.so's code under its path", named);
+
+  // An inline hook, as a hooking library writes one: the first 16 bytes
+  // become a branch to the replacement, then the original comes back.
+  const pid_t pid = getpid();
+  long page = sysconf(_SC_PAGESIZE);
+  uintptr_t first = (uintptr_t)entry & ~(uintptr_t)(page - 1);
+  uint8_t saved[16];
+  memcpy(saved, entry, sizeof(saved));
+  int ok = mprotect((void*)first, page, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+  if (ok) {
+    uint32_t hook[4] = {0x58000050, 0xd61f0200, 0, 0};  // ldr x16, #8; br x16; .quad
+    uint64_t target = (uint64_t)(uintptr_t)&hooked_getpid;
+    memcpy(&hook[2], &target, sizeof(target));
+    memcpy(entry, hook, sizeof(hook));
+    __builtin___clear_cache((char*)entry, (char*)entry + 16);
+  }
+  pid_t (*by_dlsym)(void) = (pid_t(*)(void))dlsym(RTLD_DEFAULT, "getpid");
+  check("an inline hook on libc.so's getpid takes calls and dlsym's pointer",
+        ok && getpid() == -4242 && by_dlsym() == -4242);
+  if (ok) {
+    memcpy(entry, saved, sizeof(saved));
+    __builtin___clear_cache((char*)entry, (char*)entry + 16);
+    ok = mprotect((void*)first, page, PROT_READ | PROT_EXEC) == 0;
+  }
+  check("the restored getpid is the real one again", ok && getpid() == pid && pid > 0);
 }
 
 #include "raw_descriptor_syscall_contract.inc"
@@ -919,9 +1059,14 @@ static long positioned_svc6(long nr, long a0, long a1, long a2, long a3, long a4
 
 // --- a host function pointer called directly ---------------------------------------------------
 static void test_host_pointer(void) {
+  // A libc function's pointer is its libc.so entry (test_libc_image); a host
+  // function outside libc (here arm64_elf_test's fixture, registered as the
+  // GL and NDK libraries register theirs) is the host function itself.
+  size_t (*host)(const char*) = (size_t(*)(const char*))dlsym(RTLD_DEFAULT, "gesher_test_host_strlen");
+  check("dlsym(RTLD_DEFAULT, \"gesher_test_host_strlen\")", host != NULL);
+  check("calling the host pointer from guest code", host != NULL && host("hello, host") == 11);
   size_t (*fn)(const char*) = (size_t(*)(const char*))dlsym(RTLD_DEFAULT, "strlen");
-  check("dlsym(RTLD_DEFAULT, \"strlen\")", fn != NULL);
-  check("calling the host pointer from guest code", fn != NULL && fn("hello, host") == 11);
+  check("dlsym(RTLD_DEFAULT, \"strlen\")", fn != NULL && fn("hello, host") == 11);
   int (*st)(const char*, struct stat*) = (int (*)(const char*, struct stat*))dlsym(RTLD_DEFAULT, "stat");
   struct stat s;
   check("dlsym(\"stat\") gives the guest-layout stat",
@@ -1402,6 +1547,7 @@ int gesher_selftest(const char* dir) {
   test_stat_epoll(dir != NULL ? dir : ".");
   test_syscall_auxv();
   test_vdso();
+  test_libc_image();
   test_raw_file_syscalls();
   test_atomics();
   test_lse_atomics();

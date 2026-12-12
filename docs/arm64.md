@@ -205,6 +205,64 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
     symbols. Without a vDSO the size was 0, and the loader went on with a
     failed `mmap`.
 
+- **libc.so and the debug map** (`compat/arm64/arm64_libc.cc`, #683): on a
+  device libc.so is arm64 code. Code finds a libc function in its symbol
+  table and may patch the function's first instructions (an inline hook:
+  Appdome, ShadowHook, Dobby, frida-gum). Gesher's libc is host code, so
+  until now arm64 code found nothing to patch. When the translator loads, the
+  arm64 runtime maps an arm64 `libc.so` image built in memory.
+  - **What the image has:** an ET_DYN object linked at 0, with one PT_LOAD
+    and a PT_DYNAMIC, DT_SONAME `libc.so`, a SysV hash and a dynamic symbol
+    for each function of the shim's core table (libc, libdl, libm, liblog and
+    libc++'s runtime; not the libraries other parts of the shim add, such as
+    GL). Each symbol is a 32-byte thunk, long enough for an inline hook:
+    - a copy of the translator's trampoline for the host function
+      (`SVC #n; RET`; the translator dispatches by the number alone);
+    - or, for a function the translator defines as guest code (`setjmp`,
+      `longjmp`, `mallinfo`), `LDR X16, #8; BR X16` to it.
+    Data symbols (`environ`, `__fe_dfl_env`, ...) and Gesher's own
+    `__gesher_*` entry points are not in it. libc.so also carries libm's,
+    libdl's, liblog's and libc++'s runtime functions, which the shim
+    implements together: `dladdr` names libc.so for them, and a hooker that
+    looks one up in `libm.so` by name does not find it there.
+  - **Who gets the thunks:** arm64 objects' imports bind to them (the image
+    is listed before every loaded arm64 object, and is searched after the
+    importer's own dependencies, as before the shim was). arm64 `dlsym` of a
+    libc function returns the thunk. A hook placed on a thunk therefore sees
+    calls made through relocations, `dlsym` and the image's own symbol table.
+    x86_64 code never binds to the image: `LookupGlobal`, name lookups and
+    x86_64 relocations skip it. `dl_iterate_phdr` and `dladdr` list it for
+    every caller, as they list arm64 libraries.
+  - **Where it shows up:** `dl_iterate_phdr` and `dladdr` report it as
+    `/apex/com.android.runtime/lib64/bionic/libc.so`, and `/proc/self/maps`
+    names its pages by that path (with their offset in the image). The data
+    it describes (headers, hash, symbols) is read-only. A guest `mprotect`
+    can make its pages writable, and writes to them retranslate as for any
+    guest code.
+  - **The main program and the debug map:** bionic's dynamic linker keeps
+    an `r_debug` whose `r_map` lists every loaded object. Code finds it from
+    `AT_PHDR` through the program's `PT_DYNAMIC` and `DT_DEBUG`. The arm64
+    runtime maps one page of program headers (an ELF header, PT_PHDR, a
+    PT_LOAD and a PT_DYNAMIC with DT_DEBUG). `/proc/self/auxv` and arm64
+    code's `getauxval` give it as AT_PHDR, AT_PHENT and AT_PHNUM in arm64
+    processes, and `dladdr` reports it under the executable's path
+    (AT_EXECFN). The loader keeps the list:
+    the program, libc.so, then each arm64 library in load order. Entries are
+    added when a library is published and removed when it is unloaded, under
+    the loader lock. Readers walk the list without a lock, as on bionic. An
+    unlinked entry is kept for reuse, never freed, so a reader still on it
+    reads valid memory. Each entry is allocated before the load is
+    published. `r_brk` is a `RET` in the program page. No debugger
+    attaches to it, so the loader does not call it.
+  - **Limits:** the image has no symbol versions, GNU hash or section
+    headers, and no file on disk at its path, so a reader that opens the
+    file finds nothing. In an ELF-runner program (`gesher-exec --elf`), the
+    debug map and `/proc/self/auxv` describe the program page, not the arm64
+    executable itself, whose own DT_DEBUG stays 0. The program's
+    `getauxval(AT_PHDR)` still gives its own headers. As for every arm64
+    library, `/proc/self/maps` shows the image's code without `x`: the host
+    pages are not executable, and the translator runs them.
+
 - **Instruction cache**: a guest's `IC IVAU` lines (CTR_EL0's IminLine,
   64 bytes) collect into a per-thread range that goes to every live Jit at
   the next `ISB` (`hook_isb`; `__builtin___clear_cache` ends with one), or

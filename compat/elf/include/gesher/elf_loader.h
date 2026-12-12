@@ -34,6 +34,13 @@ using SymbolResolver = std::function<void*(const char* name)>;
 // objects load.
 void SetBionicResolver(SymbolResolver resolver);
 
+// Lists every symbol the bionic resolver defines: `fn(name, address)` for each
+// (compat/bionic installs it with the resolver). For the arm64 libc.so image
+// (compat/arm64/arm64_libc.h), which gives each libc function an arm64 entry.
+using SymbolLister = std::function<void(const std::function<void(const char*, void*)>& fn)>;
+void SetBionicSymbolLister(SymbolLister lister);
+void ForEachBionicSymbol(const std::function<void(const char* name, void* address)>& fn);
+
 // Options for a load.
 struct LoadOptions {
   // Default directories for a DT_NEEDED soname, after the requester's RUNPATH.
@@ -205,6 +212,28 @@ struct AddressInfo {
   void* symbol_addr = nullptr;
 };
 bool FindAddress(const void* addr, AddressInfo* info);
+
+// --- Images the platform builds, and the debug map (docs/arm64.md) -----------
+// Adds an arm64 ELF image built in memory (the arm64 libc.so and the main
+// program's headers, compat/arm64/arm64_libc.h): an ET_DYN object linked at 0
+// whose dynamic section lies in [base, base + size). From then on it is an
+// arm64 object like a loaded one, never unloaded: dl_iterate_phdr and dladdr
+// report it as `path`, the debug map lists it, and arm64 objects' imports
+// bind to its symbols. It is never searched for x86-64 code or by
+// LookupGlobal. `first`: list it before every loaded object (libc is loaded
+// first on Android). Returns false if the image is malformed.
+bool AddPlatformImage(const void* base, size_t size, const char* path, bool first);
+
+// The debug map bionic's dynamic linker keeps for debuggers and for code
+// that walks the loaded objects without dl_iterate_phdr: an r_debug (link.h)
+// whose r_map lists every arm64 object (the platform images, then each
+// loaded arm64 library in load order), each link_map giving its load bias,
+// path and dynamic section. Kept up to date on every load and unload under
+// the loader lock; readers walk it without one, as with bionic's. Returns the
+// r_debug (stable for the process lifetime).
+void* DebugMap();
+// The debug map's r_brk: the function its writer calls after each change.
+void SetDebugMapBreak(uintptr_t r_brk);
 
 // Called (System V ABI, from loaded code) when the object calls a function
 // that no loaded object or the shim defines. The loader binds such imports to

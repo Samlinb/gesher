@@ -490,7 +490,25 @@ namespace {
 std::atomic<bool> g_arm64_guest{false};
 std::atomic<uint64_t> g_arm64_hwcap{0}, g_arm64_hwcap2{0};
 std::atomic<const void*> g_arm64_vdso{nullptr};
+// The main program's headers (AT_PHDR, AT_PHNUM) and the libc.so image
+// (compat/arm64/arm64_libc.h): set once, before g_arm64_images.
+const void* g_arm64_phdr = nullptr;
+uint64_t g_arm64_phnum = 0;
+const char* g_arm64_libc = nullptr;
+size_t g_arm64_libc_size = 0;
+const char* g_arm64_libc_path = nullptr;
+std::atomic<bool> g_arm64_images{false};
 }  // namespace
+
+extern "C" void gesher_auxv_set_arm64_images(const void* phdr, uint64_t phnum, const void* libc,
+                                             size_t libc_size, const char* libc_path) {
+  g_arm64_phdr = phdr;
+  g_arm64_phnum = phnum;
+  g_arm64_libc = static_cast<const char*>(libc);
+  g_arm64_libc_size = libc_size;
+  g_arm64_libc_path = libc_path;
+  g_arm64_images.store(true, std::memory_order_release);
+}
 
 extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso) {
   g_arm64_hwcap.store(hwcap, std::memory_order_relaxed);
@@ -588,6 +606,16 @@ std::string Auxv() {
   if (const void* vdso = gesher_auxv_sysinfo_ehdr()) {
     const uint64_t entry[2] = {33, reinterpret_cast<uint64_t>(vdso)};
     content.append(reinterpret_cast<const char*>(entry), sizeof(entry));
+  }
+  // The main program's headers (arm64 code walks them to DT_DEBUG and the
+  // debug map), before the rest as Linux orders them.
+  if (arm64 && g_arm64_images.load(std::memory_order_acquire) && g_arm64_phdr != nullptr) {
+    const uint64_t entries[3][2] = {
+        {3, reinterpret_cast<uint64_t>(g_arm64_phdr)},  // AT_PHDR
+        {4, 56},                                         // AT_PHENT: sizeof(Elf64_Phdr)
+        {5, g_arm64_phnum},                              // AT_PHNUM
+    };
+    content.append(reinterpret_cast<const char*>(entries), sizeof(entries));
   }
   content.append(reinterpret_cast<const char*>(pairs), sizeof(pairs));
   return content;
@@ -714,6 +742,9 @@ std::vector<Vma> Vmas(bool inodes) {
   ULONG_PTR stack_low = 0, stack_high = 0;
   GetCurrentThreadStackLimits(&stack_low, &stack_high);
   const char* vdso = static_cast<const char*>(gesher_auxv_sysinfo_ehdr());
+  const bool images = g_arm64_images.load(std::memory_order_acquire);
+  const char* libc = images ? g_arm64_libc : nullptr;
+  const size_t libc_size = images ? g_arm64_libc_size : 0;
   HANDLE default_heap = GetProcessHeap();
   MEMORY_BASIC_INFORMATION heap_info = {};
   if (default_heap != nullptr) {
@@ -743,6 +774,11 @@ std::vector<Vma> Vmas(bool inodes) {
       }
     } else if (base == vdso) {
       name = "[vdso]";
+    } else if (libc != nullptr && base >= libc && base < libc + libc_size) {
+      // The arm64 libc.so image, by its bionic path, at its offset in the
+      // image as a file mapping's (a guest mprotect may split it).
+      name = g_arm64_libc_path;
+      offset = static_cast<unsigned long long>(base - libc);
     } else if (reinterpret_cast<ULONG_PTR>(base) >= stack_low &&
                reinterpret_cast<ULONG_PTR>(base) < stack_high) {
       name = "[stack]";
