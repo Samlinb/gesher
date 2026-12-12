@@ -217,7 +217,8 @@ if ($modes.Contains('jit')) {
 $jniLib = Join-Path $Dir 'jni_test.so'
 if (Test-Path $jniLib) {
   # A native fault must retain its PC even when the Windows unwinder cannot
-  # produce a backtrace. Each case deliberately ends its own disposable VM.
+  # produce a backtrace. Each case deliberately ends its own disposable VM,
+  # which a fault nobody takes ends with status 128 + 11, as on Linux.
   foreach ($faultMode in 'native', 'host') {
     $fatalEnv = @{ 'GESHER_TRACE_ELF_MAPPINGS' = '0' }
     if ($faultMode -eq 'native') { $fatalEnv['GESHER_TRACE_ELF_MAPPINGS'] = '1' }
@@ -247,7 +248,7 @@ if (Test-Path $jniLib) {
     }
     $expectedFault = $r.Out -match 'Fatal signal 11 \(SIGSEGV\), code 1 \(SEGV_MAPERR\) fault addr (?:0x)?0*308\b'
     $startupError = $r.Out -match 'Exception in thread|UnsatisfiedLinkError|Could not find main class|JNI DETECTED ERROR IN APPLICATION'
-    if (!$r.TimedOut -and $r.Exit -eq 1 -and !$startupError -and
+    if (!$r.TimedOut -and $r.Exit -eq 139 -and !$startupError -and
         $r.Out.Contains("FatalContext entering $faultMode") -and
         $expectedFault -and $registers -and $module -and $elfMapped -and
         !$r.Out.Contains('Unknown architecture/word size/OS')) {

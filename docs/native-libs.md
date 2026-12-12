@@ -947,9 +947,22 @@ see "After that" for what is left._
     unregisters its `pthread_atfork` handlers (the NDK's `pthread_atfork`
     passes the dso), as bionic's `__unregister_atfork`, waiting for a fork
     that is running handlers; a fork after the unload runs none of them;
-  - `PT_TLS`: a library with thread-locals is not unloaded yet (its TLS
-    module stays registered), and a library in a caller's reservation (see
-    `android_dlopen_ext` above).
+  - a library in a caller's reservation (see `android_dlopen_ext` above),
+    whose TLS module stays registered with it.
+  A library with thread-locals (`PT_TLS`) is unloaded like any other, as in
+  bionic: once no pin is left (a pending `thread_local` destructor may still
+  use its TLS), its TLS module is retired before its pages go. On x86-64
+  (`compat/elf/tls.cc`) its static range is cleared in every thread and free
+  for a later module, every thread's dynamic copy is freed, threads set up
+  later no longer copy its image, and other threads drop their cached
+  addresses on their next `__tls_get_addr`; module ids are never reused, so a
+  reload is a new module (a new `dlpi_tls_modid`) with its initial values in
+  every thread, also in a thread that was alive across the unload. A
+  `__tls_get_addr` with a retired module's id ends the process with a
+  message instead of returning freed storage. On arm64 the translator's
+  `tls_retire` (API version 5) clears the range in every guest thread's
+  block and frees it; the reload's publication writes its image into every
+  thread.
   A `dl_iterate_phdr` callback running for a library keeps its pages mapped
   until it returns. A `dlopen` from a finalizer of a library being unloaded
   does not return that library; a `dlopen` from another thread is serialized
@@ -957,15 +970,20 @@ see "After that" for what is left._
   forked child, libraries another thread was finalizing at the fork stay
   loaded and are never finalized again. Each `dlclose` with
   `GESHER_TRACE_DL` set names the libraries it unloads or keeps and why
-  (open references, a pin, nodelete, TLS, a reserved mapping, `DT_NEEDED`,
+  (open references, a pin, nodelete, a reserved mapping, `DT_NEEDED`,
   relocation-dependent), and each `dlopen` its flags. Full ART class-loader
-  unloading does not exist (ART never closes its handles), and libraries
-  with `PT_TLS` are not retired yet. Tested by `tests/native/dlext_test.c`
-  (x86-64 and arm64-v8a: reload, `RTLD_GLOBAL`, `RTLD_NODELETE`,
-  `RTLD_NOLOAD`, an open racing a close), `tools/test_elf_finalizers.py`
-  (the production collection, pins, the open's wait and the forked child)
-  and `tools/test_jni_stub_retirement.py`; `tests/native/elf-close-lifecycle`
-  is the standalone Android/Linux oracle.
+  unloading does not exist (ART never closes its handles). Tested by
+  `tests/native/dlext_test.c` (x86-64 and arm64-v8a: reload, `RTLD_GLOBAL`,
+  `RTLD_NODELETE`, `RTLD_NOLOAD`, an open racing a close, a `PT_TLS` library
+  reloaded with fresh thread-locals in the main thread and in one alive
+  across the unload, 200 TLS load/unload cycles), `tools/test_elf_finalizers.py`
+  (the production collection, pins, the open's wait, the forked child and TLS
+  retirement before the unmap), `tools/test_elf_tls_rollback.py` (x86-64
+  retirement, stale caches, reuse and 200 cycles),
+  `tools/test_arm64_tls_lifecycle.py` and `tools/test_arm64_*_rollback.py`
+  (the translator's and native bridge's `tls_retire`) and
+  `tools/test_jni_stub_retirement.py`; `tests/native/elf-close-lifecycle` is
+  the standalone Android/Linux oracle.
 - **libc++**: every import of the NDK's `libc++_shared.so` now resolves.
   Locales other than C/UTF-8 do not exist (collation and `strftime_l` are the
   C locale's). Symbolic links: `symlink` fails with `EPERM` and `readlink`
@@ -1065,7 +1083,9 @@ see "After that" for what is left._
   touched.
 - `__system_property_get` returns "" for everything; `__android_log_*` writes
   `P/tag: text` to stderr.
-- Closing a library does not unmap it or release its TLS offset.
+- Closing a library (its last reference) unmaps it and releases its TLS
+  (see the dlclose entry above); a library in a caller's reservation keeps
+  both until the caller unmaps the reservation.
 
 ### After that (not started)
 

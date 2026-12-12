@@ -188,6 +188,13 @@ informational CI line.
   are freed at thread exit (an FLS callback). `__tls_get_addr` caches each
   module's base per thread, so the general-dynamic path takes no lock after
   the first call.
+- **Unload.** When a library's last `dlclose` unloads it, its module is
+  retired before the image is unmapped: its static range is cleared in every
+  block and can be given to a later module, dynamic copies are freed, and a
+  retirement counter makes each thread drop cached bases of retired modules
+  on its next `__tls_get_addr` (one atomic load on the cached path). Module
+  ids are never reused, so a stale id cannot name a newer module; using one
+  ends the process with a message.
 
 ### Consequences of the revision
 - No dependence on an undocumented kernel behaviour; everything used (`%gs`

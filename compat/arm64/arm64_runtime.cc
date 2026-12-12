@@ -305,6 +305,10 @@ bool TlsRollback(int64_t offset, size_t total_size) {
   return g_api && g_api->tls_rollback(offset, total_size) != 0;
 }
 
+bool TlsRetire(int64_t offset, size_t total_size) {
+  return g_api && g_api->tls_retire(offset, total_size) != 0;
+}
+
 void AddVaListFunction(const void* fn, int index) {
   if (g_api) g_api->add_va_list_function(fn, index);
 }

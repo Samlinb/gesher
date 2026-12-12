@@ -1,0 +1,61 @@
+diff --git a/runtime/runtime_linux.cc b/runtime/runtime_linux.cc
+--- a/runtime/runtime_linux.cc
++++ b/runtime/runtime_linux.cc
+@@ -23,8 +23,24 @@
+ #include "base/memory_tool.h"
+ #include "runtime_common.h"
+ 
++#if defined(GESHER) && defined(_WIN32)
++extern "C" void gesher_set_fault_reporter(void (*reporter)(int, siginfo_t*, void*));
++#endif
++
+ namespace art HIDDEN {
+ 
++#if defined(GESHER) && defined(_WIN32)
++// The report only: gesher-base ends the process afterwards, with the
++// signal's exit status, as the kernel would after debuggerd.
++static void ReportUnexpectedFault(int signal_number, siginfo_t* info, void* raw_context) {
++  HandleUnexpectedSignalCommon(signal_number,
++                               info,
++                               raw_context,
++                               /* handle_timeout_signal= */ true,
++                               /* dump_on_stderr= */ true);
++}
++#endif
++
+ void HandleUnexpectedSignalLinux(int signal_number, siginfo_t* info, void* raw_context) {
+   // Linux is mainly used for host testing. Under those conditions, react to the timeout signal,
+   // and dump to stderr to avoid missing output on double-faults.
+@@ -74,10 +90,32 @@ void Runtime::InitPlatformSignalHandlers() {
+     // (Temporarily) try and let ASAN print abort stacks, as our code sometimes fails. b/31098551
+     return;
+   }
++#if defined(GESHER) && defined(_WIN32)
++  // Gesher: on Android the application's own handlers for synchronous faults
++  // (crash reporters, runtimes with implicit checks of their own) run after
++  // ART's fault handlers, and only a fault nobody takes reaches debuggerd's
++  // report. A fatal handler in front of them here would end the process
++  // before they ran. The faults keep gesher-base's action, so a fault ART's
++  // fault manager declines goes on to the loaded code's handlers; this report
++  // is gesher-base's last step for a fault nobody took
++  // (compat/posix/include/gesher/fault_hook.h), which then ends the process
++  // with the signal's status.
++  constexpr int kFaults[] = {SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
++  struct sigaction kept[sizeof(kFaults) / sizeof(kFaults[0])];
++  for (size_t i = 0; i < sizeof(kFaults) / sizeof(kFaults[0]); ++i) {
++    sigaction(kFaults[i], nullptr, &kept[i]);
++  }
++#endif
+   // On the host, we don't have debuggerd to dump a stack for us when something unexpected happens.
+   InitPlatformSignalHandlersCommon(HandleUnexpectedSignalLinux,
+                                    nullptr,
+                                    /* handle_timeout_signal= */ true);
++#if defined(GESHER) && defined(_WIN32)
++  for (size_t i = 0; i < sizeof(kFaults) / sizeof(kFaults[0]); ++i) {
++    sigaction(kFaults[i], &kept[i], nullptr);
++  }
++  gesher_set_fault_reporter(ReportUnexpectedFault);
++#endif
+ }
+ 
+ }  // namespace art

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -48,10 +49,13 @@ struct Arena {
   std::unordered_map<size_t, uint8_t*> module_base;
   // Only the owning thread reads or writes this cache. Published modules cannot
   // be rolled back and their IDs are never reused, so no registry lock is
-  // needed on an already cached access. Future successful-unload support must
-  // establish its own invalidation contract before retiring these addresses.
+  // needed on an already cached access. An unload (TlsRetireModule) cannot
+  // reach another thread's cache: it advances g_retire_generation, and the
+  // owner drops entries of retired modules on its next lookup (DropRetired).
   std::unordered_map<size_t, uint8_t*> published_base;
-  std::vector<void*> dynamic;         // dynamic copies to free
+  uint64_t retire_generation = 0;     // owner only: published_base checked as of
+  // Dynamic copies to free, by module id. Guarded by g_mutex.
+  std::vector<std::pair<size_t, void*>> dynamic;
   Arena* retired_next = nullptr;      // in g_retired_arenas
 };
 
@@ -66,6 +70,12 @@ size_t g_static_size = 0;           // highest live extent below TP
 size_t g_next_module_id = 1;
 std::unordered_map<size_t, ModuleRecord> g_modules;  // only live assigned modules
 std::vector<Arena*> g_arenas;       // every live thread's block
+// Ids of modules retired by an unload (one bit per id issued): __tls_get_addr
+// with one of them is a use of an unloaded library's TLS, not a pending one.
+std::vector<bool> g_retired_ids;
+// Advanced by every retirement (written under g_mutex); a thread whose cache
+// was checked at an older value drops retired entries before using it.
+std::atomic<uint64_t> g_retire_generation{0};
 
 INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 DWORD g_slot_index = TLS_OUT_OF_INDEXES;
@@ -73,7 +83,7 @@ uint32_t g_slot_offset = 0;
 DWORD g_fls = FLS_OUT_OF_INDEXES;  // per-thread Arena*, freed at thread exit
 
 void FreeArena(Arena* a) {
-  for (void* p : a->dynamic) _aligned_free(p);
+  for (const auto& copy : a->dynamic) _aligned_free(copy.second);
   VirtualFree(a->reservation, 0, MEM_RELEASE);
   delete a;
 }
@@ -189,6 +199,8 @@ Arena* BuildArena() {
   void** tcb = reinterpret_cast<void**>(a->tp);
   tcb[kSlotSelf] = reinterpret_cast<void*>(a->tp);
   tcb[kSlotStackGuard] = NtCurrentTeb();
+  a->retire_generation = g_retire_generation.load(std::memory_order_relaxed);
+  // Only live modules: a retired one's image may be unmapped already.
   for (const auto& entry : g_modules) {
     const TlsModule* m = entry.second.module;
     if (m->is_static && (m->ready || (entry.second.prepared &&
@@ -201,6 +213,61 @@ Arena* BuildArena() {
   FreeRetiredArenasLocked();
   g_arenas.push_back(a);
   return a;
+}
+
+// Frees what every thread holds of `entry`'s module - its dynamic copies, its
+// static range (cleared, as a page can also hold a surviving module) - and
+// removes it, reclaiming static space below all survivors. Cached addresses
+// are the caller's to drop. Under g_mutex.
+void RemoveModuleLocked(std::unordered_map<size_t, ModuleRecord>::iterator entry) {
+  TlsModule* m = entry->second.module;
+  for (Arena* a : g_arenas) {
+    if (m->is_static) {
+      if (m->total_size != 0) {
+        std::memset(reinterpret_cast<void*>(a->tp + m->tp_offset), 0, m->total_size);
+      }
+      continue;
+    }
+    auto copy = std::find_if(a->dynamic.begin(), a->dynamic.end(),
+                             [m](const auto& c) { return c.first == m->module_id; });
+    if (copy != a->dynamic.end()) {
+      _aligned_free(copy->second);
+      a->dynamic.erase(copy);
+    }
+  }
+  g_modules.erase(entry);
+  m->module_id = 0;
+  m->tp_offset = 0;
+  m->is_static = false;
+  // An IFUNC may have committed a newer, independent library during this load.
+  // Reclaim only space below all survivors, never a saved global checkpoint.
+  g_static_size = 0;
+  for (const auto& live : g_modules) {
+    const TlsModule* other = live.second.module;
+    if (other->is_static) {
+      g_static_size = std::max(g_static_size, static_cast<size_t>(-other->tp_offset));
+    }
+  }
+  TrimCommittedTail();
+}
+
+// The owner's cache, after a retirement: drop the modules that are gone. A
+// retired id is never reissued, so a kept entry is still the module it names.
+void DropRetired(Arena* a, uint64_t generation) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  std::erase_if(a->published_base, [](const auto& cached) {
+    return g_modules.count(cached.first) == 0;
+  });
+  a->retire_generation = generation;
+}
+
+[[noreturn]] void RetiredModuleUsed(size_t module_id) {
+  std::fprintf(stderr,
+               "gesher tls: __tls_get_addr(module %zu, ...): that module's library was unloaded "
+               "(its last dlclose); a thread-local of an unloaded library was used\n",
+               module_id);
+  std::fflush(stderr);
+  std::abort();
 }
 
 Arena* CurrentArena() {
@@ -380,32 +447,27 @@ bool TlsRollbackModule(TlsModule* m) {
   for (Arena* a : g_arenas) {
     auto cached = a->module_base.find(m->module_id);
     if (cached != a->module_base.end()) {
-      if (!m->is_static) {
-        auto dynamic = std::find(a->dynamic.begin(), a->dynamic.end(), cached->second);
-        if (dynamic != a->dynamic.end()) a->dynamic.erase(dynamic);
-        _aligned_free(cached->second);
-      }
       a->module_base.erase(cached);
     }
-    if (m->is_static && m->total_size != 0) {
-      // A page can also contain a surviving module; clear only this allocation.
-      std::memset(reinterpret_cast<void*>(a->tp + m->tp_offset), 0, m->total_size);
-    }
   }
-  g_modules.erase(entry);
-  m->module_id = 0;
-  m->tp_offset = 0;
-  m->is_static = false;
-  // An IFUNC may have committed a newer, independent library during this load.
-  // Reclaim only space below all survivors, never a saved global checkpoint.
-  g_static_size = 0;
-  for (const auto& live : g_modules) {
-    const TlsModule* other = live.second.module;
-    if (other->is_static) {
-      g_static_size = std::max(g_static_size, static_cast<size_t>(-other->tp_offset));
-    }
-  }
-  TrimCommittedTail();
+  RemoveModuleLocked(entry);
+  return true;
+}
+
+bool TlsRetireModule(TlsModule* m) {
+  if (m == nullptr || !m->present) return false;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  auto entry = g_modules.find(m->module_id);
+  if (entry == g_modules.end() || entry->second.module != m || !m->ready) return false;
+  // A published module's cached addresses are in the owners' published_base
+  // (or still in module_base, before their first lookup since publication).
+  for (Arena* a : g_arenas) a->module_base.erase(m->module_id);
+  const size_t id = m->module_id;
+  if (g_retired_ids.size() <= id) g_retired_ids.resize(id + 1);
+  g_retired_ids[id] = true;
+  RemoveModuleLocked(entry);
+  m->ready = false;
+  g_retire_generation.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -430,11 +492,16 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
     if (!TlsSetupThread()) return nullptr;
     a = CurrentArena();
   }
+  const uint64_t generation = g_retire_generation.load(std::memory_order_acquire);
+  if (a->retire_generation != generation) DropRetired(a, generation);
   const auto published = a->published_base.find(module_id);
   if (published != a->published_base.end()) return published->second + offset;
   std::lock_guard<std::mutex> lock(g_mutex);
   auto entry = g_modules.find(module_id);
-  if (entry == g_modules.end()) return nullptr;
+  if (entry == g_modules.end()) {
+    if (module_id < g_retired_ids.size() && g_retired_ids[module_id]) RetiredModuleUsed(module_id);
+    return nullptr;
+  }
   const TlsModule* m = entry->second.module;
   // Provisional cached addresses still require the owner check: an IFUNC can
   // resolve pending TLS, but another thread cannot observe that transaction.
@@ -458,7 +525,7 @@ void* TlsGetAddr(size_t module_id, size_t offset) {
     base = static_cast<uint8_t*>(_aligned_malloc(m->total_size ? m->total_size : 1, align));
     if (base == nullptr) return nullptr;
     CopyImage(base, m);
-    a->dynamic.push_back(base);
+    a->dynamic.emplace_back(module_id, base);
   }
   if (m->ready) a->published_base.emplace(module_id, base);
   else a->module_base.emplace(module_id, base);

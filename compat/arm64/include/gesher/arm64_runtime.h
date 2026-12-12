@@ -54,6 +54,10 @@ void TlsPublish(int64_t offset, const void* image, size_t image_size, size_t tot
 // Discards only an unpublished reservation owned by this loader thread. Clear
 // the caller's reservation flag on success: its offset can be reused later.
 bool TlsRollback(int64_t offset, size_t total_size);
+// Retires a published module whose library is being unloaded, before its image
+// is unmapped: zeroed in every thread, no longer copied to new threads, its
+// range free for a later module. False if no such module was removed.
+bool TlsRetire(int64_t offset, size_t total_size);
 
 // Marks host function `fn` as taking a va_list at argument `index`, so the
 // guest's AAPCS64 va_list is converted when it calls it (the shim's vsnprintf,

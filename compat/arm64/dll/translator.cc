@@ -759,6 +759,31 @@ int ApiTlsRollback(int64_t offset, size_t total_size) {
   return 1;
 }
 
+// A published module whose library is being unloaded (any thread). Zeroed in
+// every attached block, so a later module given this range starts from its
+// own image only; threads attached later no longer read the (soon unmapped)
+// image. Pooled blocks clear up to g_tls_clear_size on reuse, as after a
+// rollback.
+int ApiTlsRetire(int64_t offset, size_t total_size) {
+  std::lock_guard<std::mutex> lock(g_tls_mutex);
+  auto entry = std::find_if(g_tls_images.begin(), g_tls_images.end(),
+      [offset](const TlsImage& ti) { return ti.offset == offset; });
+  if (entry == g_tls_images.end() || !entry->published || entry->total_size != total_size)
+    return 0;
+  // Every attached block has the live extent committed (CommitTlsBlocks).
+  for (const TlsBlock& block : g_tls_blocks) {
+    std::memset(block.base + offset, 0, std::max(total_size, size_t{1}));
+  }
+  g_tls_images.erase(entry);
+  g_tls_offset = kTcbSize;
+  for (const TlsImage& live : g_tls_images) {
+    g_tls_offset = std::max(g_tls_offset, static_cast<size_t>(live.offset) +
+                                            std::max(live.total_size, size_t{1}));
+  }
+  for (TlsBlock& emptied : g_tls_blocks) TrimTlsBlock(emptied, g_tls_offset);
+  return 1;
+}
+
 // --- the exclusive monitor and its processor ids ------------------------------
 // Every live Jit (one per guest thread and nesting depth) has its own processor
 // id. They used to be a counter modulo 64: an app with more guest threads than
@@ -3237,6 +3262,7 @@ gesher_arm64_api g_api = {
     ApiTlsRollback,
     ApiUnbindHostFunction,
     ApiTlsPrepare,
+    ApiTlsRetire,
 };
 
 }  // namespace

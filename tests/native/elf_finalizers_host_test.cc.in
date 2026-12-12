@@ -33,7 +33,38 @@ uint64_t Call(const void* function, const uint64_t* arguments, size_t count) {
 void RemoveCode(const void*, size_t) { ++removed_code; }
 }
 static std::vector<void*> unmapped;
+// TLS retirement (tls.h, the translator's tls_retire): what was retired, and
+// how many images had been released when it last happened.
+static std::vector<std::pair<int64_t, size_t>> guest_tls_retired;
+static size_t x86_tls_retired;
+static size_t tls_retired_at = SIZE_MAX;
+static bool fail_tls_retire;
+namespace gesher::arm64 {
+bool TlsRetire(int64_t offset, size_t total_size) {
+  if (fail_tls_retire) return false;
+  guest_tls_retired.emplace_back(offset, total_size);
+  tls_retired_at = unmapped.size();
+  return true;
+}
+}
 namespace gesher::elf {
+// The TlsModule fields the production unload reads.
+struct TlsModule {
+  bool present = false;
+  size_t module_id = 0;
+  int64_t tp_offset = 0;
+  size_t total_size = 0;
+  bool is_static = false;
+  bool ready = false;
+};
+bool TlsRetireModule(TlsModule* m) {
+  if (fail_tls_retire || m->module_id == 0 || !m->ready) return false;
+  m->module_id = 0;
+  m->ready = false;
+  ++x86_tls_retired;
+  tls_retired_at = unmapped.size();
+  return true;
+}
 // The fields the production close, retirement and reclamation code reads, with
 // the loader's own types. Nothing here is mapped: `base` only names the image.
 struct Library {
@@ -53,7 +84,7 @@ struct Library {
   bool keep_resident = false;
   const char* resident_reason = nullptr;
   bool mapped_by_caller = false;
-  struct { bool present = false; } tls;
+  TlsModule tls;
   Library* load_group_root = nullptr;
   std::vector<Library*> dependencies;
   std::vector<Library*> relocation_dependencies;
@@ -270,18 +301,19 @@ int main() {
 
   // What keeps a library resident after its last handle is closed.
   order = 0;
-  Library pinned, resident, thread_local_storage, reserved;
+  Library pinned, resident, reserved;
   Publish(pinned, callbacks, 2, Three);
   pinned.lifetime_pins = 1;  // a pending thread_local destructor
   Publish(resident, callbacks, 2, Three);
   resident.keep_resident = true;  // a process-lifetime callback registration
-  Publish(thread_local_storage, callbacks, 2, Three);
-  thread_local_storage.tls.present = true;
   Publish(reserved, callbacks, 2, Three);
   reserved.mapped_by_caller = true;  // the caller owns the address range
-  for (Library* library : {&pinned, &resident, &thread_local_storage, &reserved}) {
+  reserved.tls.present = true;       // its TLS stays registered with it
+  reserved.tls.module_id = 3;
+  reserved.tls.ready = true;
+  for (Library* library : {&pinned, &resident, &reserved}) {
     Check(Close(library) && order == 0 && Listed(library) && !library->retired,
-          "a pinned, resident, TLS or reserved library outlives its last handle");
+          "a pinned, resident or reserved library outlives its last handle");
     Check(!Close(library), "and has no handle left to close");
   }
 
@@ -303,6 +335,40 @@ int main() {
   Check(concurrent_calls.load() == 1 && accepted.load() == 1,
         "concurrent closes release one reference and claim finalizers once");
   Check(gesher::elf::g_unload_count == 10, "every unloaded library is counted once");
+  Check(reserved.tls.module_id == 3 && x86_tls_retired == 0 && guest_tls_retired.empty(),
+        "a reserved library keeps its TLS module");
+
+  // A library with thread-locals is unloaded like any other (bionic): its TLS
+  // goes first, then its image, which threads set up until then copy.
+  Library x86_tls, guest_tls, kept_tls;
+  Publish(x86_tls, nullptr, 0, nullptr);
+  x86_tls.tls.present = x86_tls.tls.ready = x86_tls.tls.is_static = true;
+  x86_tls.tls.module_id = 7;
+  x86_tls.tls.tp_offset = -64;
+  x86_tls.tls.total_size = 64;
+  size_t before_tls = unmapped.size();
+  Check(Close(&x86_tls) && x86_tls.retired && !Listed(&x86_tls) && x86_tls_retired == 1 &&
+            x86_tls.tls.module_id == 0 && tls_retired_at == before_tls &&
+            unmapped.size() == before_tls + 1 && unmapped.back() == x86_tls.image,
+        "an x86-64 library with TLS is unloaded, its TLS module retired before its image");
+  Publish(guest_tls, nullptr, 0, nullptr, true);
+  guest_tls.tls.present = guest_tls.tls.ready = guest_tls.tls.is_static = true;
+  guest_tls.tls.tp_offset = 128;
+  guest_tls.tls.total_size = 32;
+  before_tls = unmapped.size();
+  Check(Close(&guest_tls) && guest_tls.retired && !guest_tls.tls.ready &&
+            guest_tls_retired == (std::vector<std::pair<int64_t, size_t>>{{128, 32}}) &&
+            tls_retired_at == before_tls && unmapped.back() == guest_tls.image,
+        "an ARM64 library gives its static TLS back to the translator before its image");
+  Publish(kept_tls, nullptr, 0, nullptr);
+  kept_tls.tls.present = kept_tls.tls.ready = true;
+  kept_tls.tls.module_id = 9;
+  before_tls = unmapped.size();
+  fail_tls_retire = true;
+  Check(Close(&kept_tls) && kept_tls.retired && !Listed(&kept_tls) &&
+            unmapped.size() == before_tls && kept_tls.base == kept_tls.image,
+        "a library whose TLS stays registered keeps its image mapped");
+  fail_tls_retire = false;
 
   // The image of the library an iteration callback was reading goes when the
   // callback ends, which is when production asks again.
@@ -340,15 +406,19 @@ int main() {
   order = 0;
   Library late_pin;
   Publish(late_pin, nullptr, 0, PinsItself);
+  late_pin.tls.present = late_pin.tls.ready = true;  // the destructor's thread-local
+  late_pin.tls.module_id = 11;
   self_pinning = &late_pin;
   const size_t before_late_pin = unmapped.size();
   Check(Close(&late_pin) && order == 1 && late_pin.retired && !Listed(&late_pin),
         "a library that pins itself in its finalizer is still finalized and retired");
   Check(unmapped.size() == before_late_pin && late_pin.base != nullptr && late_pin.lifetime_pins == 1,
         "but its code stays mapped for the pinned destructor");
+  Check(late_pin.tls.module_id == 11, "and its TLS stays registered for that destructor");
   gesher::elf::ReleaseLifetimePin(&late_pin);
-  Check(order == 1 && unmapped.back() == late_pin.image && late_pin.base == nullptr,
-        "and is released, without a second finalization, when the pin goes");
+  Check(order == 1 && unmapped.back() == late_pin.image && late_pin.base == nullptr &&
+            late_pin.tls.module_id == 0,
+        "and is released, TLS first, without a second finalization, when the pin goes");
 
   // An image that cannot be unmapped stays described by its record.
   Library stuck;
