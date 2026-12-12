@@ -16,6 +16,9 @@ on:
       - .github/workflows/arm64-fpcr.yml
       - .github/workflows/arm64-fpsr-oracle.yml
   workflow_dispatch:
+permissions:
+  contents: read
+  actions: read  # native2.yml and arm64.yml, called below, need it
 jobs:
   reference:
     runs-on: ubuntu-24.04

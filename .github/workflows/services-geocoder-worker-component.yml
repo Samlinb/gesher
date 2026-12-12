@@ -5,6 +5,8 @@ on:
   push:
     branches: [wip/services3-cancel-current, wip/services-real-winrt]
     paths: [.github/workflows/services-geocoder-worker-component.yml]
+permissions:
+  contents: read
 jobs:
   controlled-worker:
     strategy:
