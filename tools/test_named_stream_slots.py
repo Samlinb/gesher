@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Exercise production named-stream registration and slot-cache transitions.
+
+The host fixture substitutes native address lookup and broker replies. It
+executes the exact StreamSlots body, including concurrent publication, but
+does not qualify Windows AF_UNIX connect completion or descriptor transport.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
+    parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--source-ref", help="Run the fixture against historical winsock.cc bytes")
+    args = parser.parse_args()
+    path = "compat/posix/src/winsock.cc"
+    source = (subprocess.check_output(["git", "show", args.source_ref + ":" + path], cwd=ROOT).decode()
+              if args.source_ref else (ROOT / path).read_text())
+    first, after = "bool StreamSlots(", "\nstatic ptrdiff_t SendOwnedBody("
+    if source.count(first) != 1 or source.count(after) != 1:
+        raise ValueError("ambiguous stream-slots boundary")
+    body = source[source.index(first):source.index(after)]
+    template = (ROOT / "tests/native/named_stream_slots_host.cc.in").read_text()
+    if template.count("@STREAM_SLOTS@") != 1:
+        raise ValueError("ambiguous stream-slots fixture boundary")
+    template = template.replace("@STREAM_SLOTS@", body)
+    print("STREAM_SLOTS SHA256 " + hashlib.sha256(body.encode()).hexdigest(), flush=True)
+    with tempfile.TemporaryDirectory(prefix="gesher-named-stream-slots-") as temporary:
+        folder = Path(temporary)
+        generated, executable = folder / "test.cc", folder / "test"
+        generated.write_text(template)
+        command = shlex.split(args.cxx) + ["-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"]
+        if args.sanitize:
+            command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        subprocess.run(command + [str(generated), "-o", str(executable)], check=True, timeout=120)
+        env = os.environ.copy()
+        if args.sanitize:
+            env["UBSAN_OPTIONS"] = "halt_on_error=1:" + env.get("UBSAN_OPTIONS", "")
+        subprocess.run([str(executable)], check=True, env=env, timeout=15)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -41,7 +41,7 @@ namespace binder_wire {
 
 constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
 // Both endpoints must change together; an old endpoint rejects the hello.
-constexpr uint32_t kVersion = 9;  // receiver-owned installed storage capabilities
+constexpr uint32_t kVersion = 10;  // receiver-owned installed storage capabilities; named socket transfer bit, peer-pid metadata from bit 8
 
 // One entry for every FD object, in object-offset order. The file HANDLE still
 // occupies pad_binder on the wire; this side table carries the exact shared
@@ -91,9 +91,12 @@ enum Op : uint32_t {
   kFinishBuffer = 6,
 
   // The descriptor broker (ADR 0088 section 3): SCM_RIGHTS on Gesher's AF_UNIX
-  // socketpairs. A process opens one connection for it; the broker knows the
+  // sockets. A process opens one connection for it; the broker knows the
   // caller by the pipe's client process id, not by anything it claims.
-  // -> {magic, kRightsVersion}; <- {status}
+  // -> {magic, kRightsVersion}; <- {status, length (u32), length bytes: the
+  //    prefix of hidden names for named connections (kRightsNamed), an ASCII
+  //    path ending in the broker's own file name prefix; none when the broker
+  //    has none}
   kHelloRights = 7,
   // Hands descriptors to the broker, which duplicates their handles into itself.
   // -> {queue (u64): 0, or a stream connection's key; position (u64): with a
@@ -102,7 +105,7 @@ enum Op : uint32_t {
   //     with it (a stream group's chunk, kRightsBound); limit (u64): the
   //     sender's RLIMIT_NOFILE, its quota of descriptors in flight; socket
   //     (u64): with a queue, the sender's handle of the connection's sending
-  //     end, which the broker checks against the queue's ports; count (u32);
+  //     end, which the broker checks against the queue's slots; count (u32);
   //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32), gate (u64)}}
   // <- {status, token (2 x u64)}. With a queue, the group also waits in that
   // connection's queue (kRightsTake), in order. -ETOOMANYREFS once more than
@@ -198,36 +201,59 @@ enum Op : uint32_t {
   // the queue fail with -EPIPE.
   // -> {queue, socket (u64)}; <- the kRightsTake reply
   kRightsRetire = 14,
+  // The slots of the ends of a named (filesystem) AF_UNIX stream connection;
+  // `socket` is the caller's handle of one end. A Gesher client binds a hidden
+  // name (the hello's prefix and kHiddenNameDigits) before it connects, so
+  // that both ends name the connection: the client end as its
+  // own name, the server end as its peer's. The first call for a connection
+  // allocates both slots (from kNamedSlotBase; their positions at 0), later
+  // calls from either end get the same. -EOPNOTSUPP if `socket` is not an end
+  // of such a connection; -EPIPE once the connection is gone (its hidden name
+  // was removed) or that end retired; -ENOBUFS when no slots are free.
+  // -> {socket (u64)}; <- {status, local slot (u32), peer slot (u32)}
+  kRightsNamed = 15,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 10;  // exact pipe synchronization capabilities
+constexpr uint32_t kRightsVersion = 11;  // exact pipe synchronization capabilities; named connections, 32-bit slots
+
+// Each end of a stream connection has a slot: a socketpair end its local
+// loopback port (below kNamedSlotBase), an end of a named connection the slot
+// the broker allocated for it (kRightsNamed). A stream queue's key is the
+// receiving end's slot << 32 | the sending end's slot.
+constexpr uint32_t kNamedSlotBase = 65536;
+constexpr uint32_t kNamedSlots = 131072;  // two per named connection
+constexpr uint32_t kRightsSlots = kNamedSlotBase + kNamedSlots;
+// A hidden name is the hello's prefix and this many lowercase hexadecimal
+// digits (random); all of it fits sun_path (108 bytes).
+constexpr uint32_t kHiddenNameDigits = 24;
 
 // The broker's doorbell for stream queues: a shared section named
-// kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one
-// per receiving loopback port (a queue's key >> 16): 0 when no group waits for
-// that port, else 1 + the lowest position of the groups that wait. Only the
-// broker writes it; a read asks the broker only once it has read past such a
+// kRightsDoorbellPrefix + device, of kRightsSlots uint64 values, one per
+// receiving slot (a queue's key >> 32): 0 when no group waits for that slot,
+// else 1 + the lowest position of the groups that wait. Only the broker
+// writes it; a read asks the broker only once it has read past such a
 // position.
-// Both sections are named for the rights version (v8), so that a process of
+// Both sections are named for the rights version (v9), so that a process of
 // another version never reads this broker's doorbell or positions as its own.
-constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v8-";
-constexpr uint32_t kRightsDoorbellSlots = 65536;
+constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v9-";
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
-// kRightsDoorbellSlots StreamPositions, one per stream pair end, by its local
-// loopback port: the bytes written into the connection from that end, and
-// the bytes read from it there. Every process that holds the end keeps them,
-// so they survive the end's moves between processes (Binder, SCM_RIGHTS,
-// exec); socketpair starts both ends at 0, and the broker keeps the section
-// while it runs. A stream group's position is its sender's `sent` before the
+// kRightsSlots StreamPositions, one per stream connection end, by its slot:
+// the bytes written into the connection from that end, and the bytes read
+// from it there. Every process that holds the end keeps them, so they
+// survive the end's moves between processes (Binder, SCM_RIGHTS, exec);
+// socketpair starts both ends at 0, the broker a named connection's when it
+// allocates their slots, and the broker keeps the section while it runs. A
+// stream group's position is its sender's `sent` before the
 // bytes sent with it, and the read whose `received` passes that position
 // takes it: Linux delivers descriptors with the first byte sent with them,
 // never before. `retired` is set by the last holder of the end as it closes
 // (kRightsRetire), and cleared with the positions when a new pair reuses the
-// port; the broker refuses deposits for a retired end's queue.
-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v8-";
+// port (or the broker allocates a named slot); the broker refuses deposits
+// for a retired end's queue.
+constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v9-";
 struct StreamPositions {
   uint64_t sent;
   uint64_t received;

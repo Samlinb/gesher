@@ -479,6 +479,29 @@ uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
     case 16: return kHwcap;                                // AT_HWCAP
     case 26: return 0;                                     // AT_HWCAP2
     case 15: return reinterpret_cast<uint64_t>(kPlatform);  // AT_PLATFORM
+    case 3:                                                // AT_PHDR
+    case 4:                                                // AT_PHENT
+    case 5: {                                              // AT_PHNUM
+      // The host's answer first: an ELF-runner program's own headers
+      // (compat/elf/exec). Else the main program's (arm64_runtime.cc), as
+      // /proc/self/auxv gives them: one page that starts with its ELF header.
+      if (g_getauxval != nullptr) {
+        int* error = HostErrno();
+        const int saved = error != nullptr ? *error : 0;
+        auto host_getauxval = reinterpret_cast<uint64_t(GESHER_SYSV*)(uint64_t)>(g_getauxval);
+        if (uint64_t value = host_getauxval(type)) return value;
+        if (error != nullptr) *error = saved;  // not ENOENT when the page answers
+      }
+      const auto* phdr = static_cast<const uint8_t*>(Host("__gesher_arm64_phdr"));
+      if (phdr == nullptr) break;
+      if (type == 3) return reinterpret_cast<uint64_t>(phdr);
+      if (type == 4) return 56;  // sizeof(Elf64_Phdr)
+      const auto* ehdr =
+          reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(phdr) & ~uintptr_t{0xfff});
+      uint16_t phnum = 0;
+      std::memcpy(&phnum, ehdr + 56, sizeof(phnum));  // e_phnum
+      return phnum;
+    }
     case 33: {                                             // AT_SYSINFO_EHDR
       // The vDSO is the translator's (arm64_runtime.cc), not the host's: x86_64
       // code in the process keeps the shim's answer.
@@ -488,10 +511,11 @@ uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
       return 0;
     }
     default:
-      return g_getauxval != nullptr
-                 ? reinterpret_cast<uint64_t(GESHER_SYSV*)(uint64_t)>(g_getauxval)(type)
-                 : 0;
+      break;
   }
+  return g_getauxval != nullptr
+             ? reinterpret_cast<uint64_t(GESHER_SYSV*)(uint64_t)>(g_getauxval)(type)
+             : 0;
 }
 
 // --- syscall(2) ------------------------------------------------------------------
@@ -999,16 +1023,36 @@ int64_t GESHER_SYSV GuestSyscall(int64_t nr, int64_t a0, int64_t a1, int64_t a2,
 // (libEGL.so, libOpenSLES.so, ...) by name or /system/lib64 path, and its own
 // symbols behind a library's handle or RTLD_DEFAULT (compat/bionic,
 // ADR 0057). Only the names this file defines differently for the guest are
-// answered here first. The host function pointers the shim returns are called
-// by the guest directly (the translator's host-pointer path).
+// answered here first. A libc function comes back as its entry in the arm64
+// libc.so image (compat/arm64/arm64_libc.h), as arm64 code finds it on a
+// device and as the image's symbol table and the code's own relocations give
+// it, so an inline hook placed there sees calls made through any of them.
+// Other host function pointers the shim returns are called by the guest
+// directly (the translator's host-pointer path).
 void* g_dlsym = nullptr;
+
+void* LibcThunk(const char* name) {
+  std::string reserved = "__gesher_arm64_libc:";
+  reserved += name;
+  return Host(reserved.c_str());
+}
 
 void* GESHER_SYSV GuestDlsym(void* handle, const char* name) {
   if (name == nullptr) return nullptr;
-  if (void* g = GuestSymbol(name)) return g;
-  return g_dlsym != nullptr
-             ? reinterpret_cast<void*(GESHER_SYSV*)(void*, const char*)>(g_dlsym)(handle, name)
-             : nullptr;
+  if (void* g = GuestSymbol(name)) {
+    void* thunk = LibcThunk(name);
+    return thunk != nullptr ? thunk : g;
+  }
+  void* p = g_dlsym != nullptr
+                ? reinterpret_cast<void*(GESHER_SYSV*)(void*, const char*)>(g_dlsym)(handle, name)
+                : nullptr;
+  // The shim's own function (not one a loaded library defines): libc's entry.
+  // A name libc has is the shim's, so Host() answers it without a search.
+  if (p != nullptr) {
+    void* thunk = LibcThunk(name);
+    if (thunk != nullptr && p == Host(name)) return thunk;
+  }
+  return p;
 }
 
 // --- setjmp / longjmp (guest code) -------------------------------------------------

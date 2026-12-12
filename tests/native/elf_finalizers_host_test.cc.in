@@ -42,6 +42,7 @@ struct Library {
   bool is_closing = false;
   std::atomic<bool> retired{false};
   bool is_aarch64 = false;
+  bool platform_image = false;
   Finalizer* fini_array = nullptr;
   size_t fini_array_count = 0;
   Finalizer fini_func = nullptr;
@@ -107,6 +108,9 @@ static uint64_t g_collections_finished;
 static bool trace_dl;
 static bool TraceDl() { return trace_dl; }
 static void ReleaseUnresolvedImports(Library*) {}
+// Retirement takes the library out of the debug map (DebugMap): recorded.
+static std::vector<Library*> debug_map_removed;
+static void DebugMapRemoveLocked(Library* library) { debug_map_removed.push_back(library); }
 // The image's pages: record the release instead of unmapping test storage.
 static bool fail_unmap;
 static int munmap(void* address, size_t) {

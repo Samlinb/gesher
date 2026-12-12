@@ -1706,6 +1706,11 @@ void RegisterLibc(SymbolTable& t) {
 }
 
 namespace {
+// The core table's entries (libc, libdl, libm, liblog, libc++'s runtime: what
+// Table() registers itself), before other libraries add theirs (GL, NDK
+// media, ...): the arm64 libc.so image's functions (SetBionicSymbolLister below).
+std::vector<std::pair<std::string, void*>>* g_core_symbols = nullptr;
+
 SymbolTable& Table() {
   static SymbolTable* t = [] {
     auto* table = new SymbolTable();
@@ -1723,6 +1728,7 @@ SymbolTable& Table() {
     RegisterSyscall(*table);
     RegisterPtrace(*table);
     RegisterProcess(*table);  // last: it wraps entries already there
+    g_core_symbols = new std::vector<std::pair<std::string, void*>>(table->begin(), table->end());
     return table;
   }();
   return *t;
@@ -1743,6 +1749,14 @@ void InstallBionicShim() {
     // The arm64 stand-in libart.so's imports, only while it loads (ADR 0086).
     if (void* p = ResolveArtShimImport(name)) return p;
     return LookupBionicSymbol(name);
+  });
+  gesher::elf::SetBionicSymbolLister([](const std::function<void(const char*, void*)>& fn) {
+    Table();  // builds g_core_symbols
+    // Each name's current definition: a host program may replace one at
+    // startup (the ELF runner's _exit and getauxval).
+    for (const auto& entry : *g_core_symbols) {
+      fn(entry.first.c_str(), LookupBionicSymbol(entry.first.c_str()));
+    }
   });
   gesher::elf::SetUnresolvedHandler(ReportUnresolved);
   gesher::elf::SetRawSyscallHandler(RawSyscallX64);

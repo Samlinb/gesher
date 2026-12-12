@@ -30,7 +30,7 @@ UnixCredentials LocalCredentials() {
   self.gid = getgid();
   return self;
 }
-bool StreamPorts(Socket, SocketDescription&, uint16_t*, uint16_t*) { return errno = EOPNOTSUPP, false; }
+bool StreamSlots(Socket, SocketDescription&, uint32_t*, uint32_t*) { return errno = EOPNOTSUPP, false; }
 // These real host socketpair ends have no Windows broker relay. Fail loudly if
 // the fixture ever attempts to exercise that unavailable transport boundary.
 bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) {
@@ -49,7 +49,7 @@ bool DepositRights(const std::vector<int>&, uint64_t, uint64_t, uint64_t, uint64
   return errno = EOPNOTSUPP, false;
 }
 void CancelRights(const ws::RightsToken&) {}
-uint64_t StreamPosition(uint16_t, bool) { return 0; }
+uint64_t StreamPosition(uint32_t, bool) { return 0; }
 }
 
 namespace socket_contract {

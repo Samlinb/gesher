@@ -163,6 +163,57 @@ bool IsUnixPairEnd(const ws::SocketDescription& description) {
          description.unix_seqpacket_pair.load();
 }
 
+// An end whose SO_LINGER Gesher keeps in its description (unix_linger), never
+// on the native socket: Linux records it, and an AF_UNIX close neither
+// lingers nor resets. On the native socket it would make the close of any
+// one handle of the end (another process's, the descriptor broker's) linger
+// or reset the connection for every holder.
+bool RecordsLinger(const ws::SocketDescription& description) {
+  return IsUnixPairEnd(description) || description.unix_named_stream.load();
+}
+
+// SCM_RIGHTS on a named AF_UNIX stream connection (ADR 0088, N43): before a
+// client connects to a pathname, Gesher binds it to a hidden name of its own
+// (the broker's prefix and random digits), unless the application bound it
+// already. The connection then has a name at both ends (the client's own
+// name, the server's peer name) by which the broker gives both ends their
+// slots (kRightsNamed). Linux's client stays unnamed: Gesher reports the
+// hidden name as an unnamed address. False if no hidden name was bound.
+bool BindHiddenName(const SocketFd& state, const ws::Address& address, ws::Address* hidden) {
+  if (address.family != ws::Family::kUnix || address.data_len == 0 || address.data[0] == 0) return false;
+  const ws::SocketDescription& d = *state.description;
+  if (d.provider != ws::Provider::kOther || d.unix_named_stream.load() || IsUnixPairEnd(d)) return false;
+  const int saved = errno;
+  int type = 0;
+  ws::Address self;
+  const bool unbound = ws::GetSockName(state.socket, &self) < 0 || self.family != ws::Family::kUnix ||
+                       self.data_len == 0 || self.data[0] == 0;
+  const bool bound = ws::GetOption(state.socket, ws::Option::kType, &type) == 0 &&
+                     static_cast<ws::Type>(type) == ws::Type::kStream &&
+                     unbound && gesher::UnixRightsAvailable() && gesher::NewHiddenName(hidden) &&
+                     ws::Bind(state.socket, *hidden) == 0;
+  errno = saved;
+  return bound;
+}
+
+// An end of a named connection whose client bound a hidden name: a SO_LINGER
+// set natively before (on the socket, or the listener it was accepted from)
+// moves into its description (RecordsLinger); once connected, its slots,
+// so that its positions count from the first byte.
+void StartNamedStream(const SocketFd& state, bool connected = true) {
+  const int saved = errno;
+  ws::SocketDescription& d = *state.description;
+  d.unix_named_stream.store(true);
+  bool on = false;
+  int seconds = 0;
+  if (ws::GetLinger(state.socket, &on, &seconds) == 0 && on && ws::SetLinger(state.socket, false, 0) == 0) {
+    d.unix_linger.store(seconds < 0 ? 1 : seconds == INT_MAX ? INT_MAX : seconds + 1);
+  }
+  uint32_t local, peer;
+  if (connected) ws::StreamSlots(state.socket, d, &local, &peer);
+  errno = saved;
+}
+
 }  // namespace
 
 // Android's INTERNET permission (<gesher/inet.h>): -1 until first asked, then 0 or 1.
@@ -281,8 +332,21 @@ int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserve
     auto& o = *static_cast<Observation*>(raw);
     o.observer(o.socket, -2, 0, o.context);  // immutable private pre-native dependency
   };
+  ws::Address hidden;
+  const bool named = BindHiddenName(state, address, &hidden);
   const int result = ws::ConnectLegacy(state.socket, address, state.description, observer ? before : nullptr, &observation);
   const int saved = errno;
+  if (named) {
+    // Connected (or connecting): a named stream end, its slots asked now or
+    // on its first use. Refused: the hidden name goes.
+    if (result == 0) {
+      StartNamedStream(state);
+    } else if (saved == EINPROGRESS || saved == EALREADY || saved == EINTR) {
+      StartNamedStream(state, false);
+    } else {
+      gesher::RemoveHiddenName(hidden);
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(state.description->error_mutex);
     state.description->legacy_connect_active = false;
@@ -503,15 +567,15 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
       end.description->unix_seqpacket_pair.store(seqpacket);
       // A stream pair's ends start at stream position 0 (binder_wire.h): their
       // loopback ports are this connection's while it lives.
-      uint16_t local, peer;
+      uint32_t local, peer;
       const int saved = errno;
       if (protected_pair) {
         if (ws::AttachLocalRelay(end.socket, end.description, false) < 0) {
           const int error = errno; close(fd_a); close(fd_b); return errno = error, -1;
         }
       } else if (ws_type == ws::Type::kStream && !seqpacket &&
-          ws::StreamPorts(end.socket, *end.description, &local, &peer)) {
-        gesher::StartStream(local);
+          ws::StreamSlots(end.socket, *end.description, &local, &peer)) {
+        gesher::StartStream(static_cast<uint16_t>(local));
       }
       errno = saved;
     }
@@ -567,6 +631,10 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
   if (s == ws::kInvalidSocket) return -1;
   // A connection taken off the listener, for edge-triggered epoll (epoll_progress.cc).
   state.description->edge_consumed.fetch_add(1, std::memory_order_relaxed);
+  // A Gesher client's hidden name (BindHiddenName): a named stream end whose
+  // peer is unnamed, as on Linux.
+  const bool named = gesher::IsHiddenUnixName(peer);
+  if (named) peer = {ws::Family::kUnix};
   FromAddress(peer, addr, len);
   const int accepted = RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
   if (accepted >= 0 && retained) {
@@ -580,6 +648,10 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
         const int error = errno; close(accepted); return errno = error, -1;
       }
     }
+  }
+  SocketFd named_end;
+  if (named && accepted >= 0 && gesher::LookupSocket(accepted, &named_end)) {
+    StartNamedStream(named_end);
   }
   return accepted;
 }
@@ -602,7 +674,9 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
   ws::Address address;
   if (ws::GetSockName(state.socket, &address, state.description) < 0) return -1;
-  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
+  // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback
+  // transport; a client's hidden name (BindHiddenName) is no name either.
+  if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -613,7 +687,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
   ws::Address address;
   if (ws::GetPeerName(state.socket, &address, state.description) < 0) return -1;
-  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
+  if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -712,11 +786,12 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
                         (ws::HasDatagramRelay(state.description) && state.description->unix_stream_pair.load())) &&
                         state.description->pass_credentials.load();
   }
-  ws::Address from;
+  ws::Address from = {};
   // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
   const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
                             state.description->unix_stream_pair.load() ||
                             state.description->unix_seqpacket_pair.load();
+  const bool named_stream = state.description->unix_named_stream.load();
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -725,7 +800,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (packet_info != nullptr) *packet_info = {};
   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
-                       addr != nullptr && !unnamed_pair ? &from : nullptr, state.description,
+                       addr != nullptr && !unnamed_pair && !named_stream ? &from : nullptr, state.description,
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
@@ -742,7 +817,19 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
     socklen_t actual = sizeof(local), capacity = 0;
     // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
     // N44): a zero name length, the caller's bytes left untouched.
-    if (unnamed_pair) actual = 0;
+    // A client's hidden name (BindHiddenName) is no name either.
+    bool unnamed_source = unnamed_pair;
+    if (named_stream) {
+      // WSARecvFrom ignores its address output on streams. Ask the connected
+      // endpoint instead; never interpret that untouched native buffer.
+      // EOF has no message and therefore no source address. Failure to query
+      // a peer after receiving must not replace the payload result or errno.
+      const int saved = errno;
+      unnamed_source = n == 0 || ws::GetPeerName(state.socket, &from) < 0 ||
+                       gesher::IsHiddenUnixName(from);
+      errno = saved;
+    }
+    if (unnamed_source || (!named_stream && gesher::IsHiddenUnixName(from))) actual = 0;
     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;
@@ -773,7 +860,8 @@ void ReleaseCanceledBuffers(void* raw) {
 // Ancillary data a message may carry (ADR 0088). SCM_CREDENTIALS is accepted on
 // an AF_UNIX datagram pair when it names this process, as Linux allows an
 // unprivileged sender (any other credentials are EPERM); every datagram's
-// header carries them anyway. SCM_RIGHTS on an AF_UNIX socketpair gives its
+// header carries them anyway. SCM_RIGHTS on an AF_UNIX socketpair, or on a
+// named stream connection whose client bound a hidden name, gives its
 // descriptors in `rights` (at most SCM_MAX_FD, 253, as on Linux). Anything
 // else rejects the complete message before its payload is sent, so the peer
 // never sees a message without the control data it was sent with.
@@ -795,7 +883,8 @@ bool AcceptSendControl(int fd, const msghdr& message, std::vector<int>* rights) 
     }
     if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS) {
       if (!state.description->unix_datagram_pair.load() &&
-          !state.description->unix_stream_pair.load()) {
+          !state.description->unix_stream_pair.load() &&
+          !state.description->unix_named_stream.load()) {
         return errno = EOPNOTSUPP, false;
       }
       if (!gesher::UnixRightsAvailable()) return errno = EOPNOTSUPP, false;
@@ -853,7 +942,8 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
   // SCM_RIGHTS: the descriptors go to the broker first. A datagram carries the
   // group's token; on a stream pair the group waits in the connection's queue
   // before its bytes are written, at the position where they begin, so the
-  // read that returns their first byte takes it (RecvOwned).
+  // read that returns their first byte takes it (RecvOwned); so on a named
+  // stream connection.
   // As on Linux, a stream message without bytes carries no descriptors.
   // A sender with more than its RLIMIT_NOFILE descriptors in flight gets
   // ETOOMANYREFS, as on Linux (the broker counts them per sending process).
@@ -868,9 +958,9 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
     if (state.description->unix_datagram_pair.load() || ws::HasDatagramRelay(state.description)) {
       if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
     } else if (total != 0) {
-      uint16_t own, peer;
-      if (!ws::StreamPorts(state.socket, *state.description, &own, &peer) ||
-          !gesher::DepositRights(rights, static_cast<uint64_t>(peer) << 16 | own,
+      uint32_t own, peer;
+      if (!ws::StreamSlots(state.socket, *state.description, &own, &peer) ||
+          !gesher::DepositRights(rights, ws::StreamQueue(peer, own),
                                  gesher::StreamPosition(own, true), total, files.rlim_cur,
                                  state.socket, &token)) {
         return -1;
@@ -1326,12 +1416,12 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
       bool on = l.l_onoff != 0; int seconds = l.l_linger;
       return ws::RetainedLinger(true, &on, &seconds, state.description);
     }
-    // An AF_UNIX pair end (N43): Linux records SO_LINGER, and an AF_UNIX
-    // close never lingers or resets on it. Kept in the description, not on
-    // the loopback socket: there it would make the close of any one handle
-    // of the end (another process's, the descriptor broker's) linger or
-    // reset the connection for every holder.
-    if (IsUnixPairEnd(*state.description)) {
+    // An AF_UNIX pair end or named stream end (N43): Linux records SO_LINGER,
+    // and an AF_UNIX close never lingers or resets on it (RecordsLinger). Kept
+    // in the description, not on the loopback socket: there it would make the
+    // close of any one handle of the end (another process's, the descriptor
+    // broker's) linger or reset the connection for every holder.
+    if (RecordsLinger(*state.description)) {
       state.description->unix_linger.store(
           l.l_onoff == 0 ? 0 : l.l_linger < 0 ? 1 : l.l_linger == INT_MAX ? INT_MAX : l.l_linger + 1);
       return 0;
@@ -1488,7 +1578,7 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     int seconds;
     if (ws::HasDatagramRelay(state.description)) {
       if (ws::RetainedLinger(false, &on, &seconds, state.description) < 0) return -1;
-    } else if (IsUnixPairEnd(*state.description)) {
+    } else if (RecordsLinger(*state.description)) {
       const int stored = state.description->unix_linger.load();
       on = stored != 0;
       seconds = stored != 0 ? stored - 1 : 0;
@@ -1535,9 +1625,10 @@ constexpr uint32_t kTransferPeerCredentials = 0x10;
 constexpr uint32_t kTransferUnixStream = 0x20;
 constexpr uint32_t kTransferPacketInfo = 0x40;  // IP_PKTINFO
 constexpr uint64_t kTransferBrokeredDatagram = uint64_t{1} << 63;
-// The pid fills bits 7..31: pid / 4 < 2^25, pids below 2^27.
-constexpr int kTransferPidShift = 7;
-static_assert((uint64_t{1} << kTransferPidShift) > kTransferPacketInfo, "bits overlap");
+constexpr uint32_t kTransferUnixNamed = 0x80;  // a named stream end (unix_named_stream)
+// The pid fills bits 8..31: pid / 4 < 2^24, pids below 2^26.
+constexpr int kTransferPidShift = 8;
+static_assert((uint64_t{1} << kTransferPidShift) > kTransferUnixNamed, "bits overlap");
 }  // namespace
 
 bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
@@ -1555,6 +1646,7 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
   if (d.pass_credentials.load()) m |= kTransferPassCredentials;
   if (d.nonblocking.load()) m |= kTransferNonBlocking;
   if (d.recv_pktinfo.load()) m |= kTransferPacketInfo;
+  if (d.unix_named_stream.load()) m |= kTransferUnixNamed;
   if (d.has_peer_credentials && d.peer_pid > 0 && d.peer_pid % 4 == 0 &&
       (static_cast<uint32_t>(d.peer_pid) >> 2) < (1u << (32 - kTransferPidShift)) &&
       d.peer_gid == d.peer_uid) {
@@ -1573,7 +1665,7 @@ void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
   // only after every real holder and staged descriptor has gone.
   if (metadata & kTransferBrokeredDatagram) { ws::Close(socket); return; }
   const uint64_t pair_bits = kTransferUnixDatagram | kTransferUnixStream;
-  if ((metadata & pair_bits) == 0 || !ws::Startup()) {
+  if ((metadata & (pair_bits | kTransferUnixNamed)) == 0 || !ws::Startup()) {
     ws::Close(socket);
     return;
   }
@@ -1584,6 +1676,7 @@ void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
   description->unix_seqpacket_pair.store(seqpacket);
   description->unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
   description->unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
+  description->unix_named_stream.store((metadata & kTransferUnixNamed) != 0);
   description->native_nonblocking_datagram = seqpacket;
   ws::Close(socket, description);
 }
@@ -1605,6 +1698,7 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
     d.unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
     d.unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
     d.unix_seqpacket_pair.store(seqpacket);
+    d.unix_named_stream.store((metadata & kTransferUnixNamed) != 0);
     d.pass_credentials.store((metadata & kTransferPassCredentials) != 0);
     // The Winsock option travels with the socket itself (SetPacketInfo).
     d.recv_pktinfo.store((metadata & kTransferPacketInfo) != 0);

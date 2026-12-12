@@ -1,0 +1,153 @@
+// Execute the exact production RecvBuffers body and Linux address conversion.
+// Native stream I/O leaves its address output untouched, as Winsock documents.
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include "socket_internal.h"
+#include "linux_socket.h"
+#include "netlink_internal.h"
+
+namespace ws = gesher::ws;
+using gesher::SocketFd;
+using namespace gesher::sock;
+namespace fixture {
+std::shared_ptr<ws::SocketDescription> description;
+ws::Address peer;
+ptrdiff_t receive_result = 1;
+int peer_error = 0, peer_calls = 0, failures = 0, checks = 0;
+bool asked_receive_address = false;
+void Check(const char* what, bool ok) {
+  ++checks;
+  if (!ok) ++failures;
+  std::printf("%s: %s\n", what, ok ? "ok" : "FAIL");
+}
+void Reset(bool named = true) {
+  description = std::make_shared<ws::SocketDescription>();
+  description->unix_named_stream = named;
+  peer = {};
+  peer.family = ws::Family::kUnix;
+  const char path[] = "listener.sock";
+  std::memcpy(peer.data, path, sizeof(path));
+  peer.data_len = sizeof(path);
+  receive_result = 1;
+  peer_error = peer_calls = 0;
+  asked_receive_address = false;
+}
+}
+namespace gesher::ws {
+bool CopyFromUser(void* out, const void* in, size_t n) {
+  if (n && (!out || !in)) return false;
+  if (n) std::memcpy(out, in, n);
+  return true;
+}
+bool CopyToUser(void* out, const void* in, size_t n) { return CopyFromUser(out, in, n); }
+int GetPeerName(Socket, Address* out) {
+  ++fixture::peer_calls;
+  if (fixture::peer_error) return errno = fixture::peer_error, -1;
+  *out = fixture::peer;
+  errno = ERANGE;  // a successful query must not replace the receive errno
+  return 0;
+}
+void SetReceivePacketInfo(PacketInfo*) {}
+ptrdiff_t RecvOwned(Socket, Buffer* buffers, size_t count, int, Address* from,
+                   std::shared_ptr<SocketDescription>& description, bool,
+                   int*, UnixCredentials*, RightsToken*, std::vector<int>*) {
+  fixture::asked_receive_address = from != nullptr;
+  // Winsock ignores source output on stream sockets; datagrams return it.
+  if (from && !description->unix_named_stream) *from = fixture::peer;
+  if (fixture::receive_result > 0 && count && buffers[0].len)
+    static_cast<char*>(buffers[0].data)[0] = 'x';
+  errno = fixture::receive_result < 0 ? EAGAIN : E2BIG;
+  return fixture::receive_result;
+}
+}
+namespace gesher {
+ssize_t NetlinkRecv(std::shared_ptr<ws::SocketDescription>&, ws::Buffer*, size_t,
+                    int, void*, uint32_t*, bool, int*) { return errno = EOPNOTSUPP, -1; }
+bool PeekRights(const ws::RightsToken&, std::vector<int>*, bool) { return false; }
+bool ClaimRights(const ws::RightsToken&, std::vector<int>*, bool) { return false; }
+bool IsHiddenUnixName(const ws::Address& a) {
+  errno = EIO;  // hidden-name classification must not replace the receive errno
+  return a.family == ws::Family::kUnix && a.data_len && a.data[0] == '@';
+}
+}
+bool Lookup(int, SocketFd* state) {
+  state->socket = 1;
+  state->description = fixture::description;
+  return true;
+}
+bool WouldBlock(const SocketFd&, int, int) { return false; }
+int ToMsgFlags(int flags) { return flags; }
+
+@RECV_BUFFERS@
+
+int main() {
+  using namespace fixture;
+  sockaddr_un name, unchanged;
+  char byte = 0;
+  ws::Buffer buffer{&byte, 1};
+  auto InitName = [&] {
+    std::memset(&name, 0x55, sizeof(name));
+    std::memcpy(&unchanged, &name, sizeof(name));
+  };
+  Reset();
+  peer.data[0] = '@';
+  InitName();
+  socklen_t size = sizeof(name);
+  Check("hidden sender returns payload, no source, untouched buffer",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        byte == 'x' && size == 0 && std::memcmp(&name, &unchanged, sizeof(name)) == 0);
+  Check("named stream avoids ignored source output and asks actual peer",
+        !asked_receive_address && peer_calls == 1);
+  Check("hidden source preserves receive errno", errno == E2BIG);
+
+  Reset(); InitName(); size = sizeof(name);
+  Check("listener source returns actual bound address",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + peer.data_len && name.sun_family == AF_UNIX &&
+        std::strcmp(name.sun_path, "listener.sock") == 0);
+  Check("bound source preserves receive errno", errno == E2BIG);
+
+  Reset(); InitName(); size = sizeof(name); receive_result = 0;
+  Check("EOF has no source and needs no peer query",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 0 &&
+        size == 0 && peer_calls == 0 && std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
+
+  Reset(); InitName(); size = sizeof(name); receive_result = -1;
+  Check("failed receive leaves source outputs untouched",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == -1 &&
+        size == sizeof(name) && peer_calls == 0 && std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == EAGAIN);
+
+  Reset(); InitName(); size = sizeof(name); peer_error = ENOTCONN;
+  Check("peer-query failure preserves delivered payload and receive errno",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == 0 && byte == 'x' && errno == E2BIG && std::memcmp(&name, &unchanged, sizeof(name)) == 0);
+
+  Reset(); InitName(); size = 1;
+  Check("short address buffer reports full size and respects capacity",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + peer.data_len &&
+        std::memcmp(reinterpret_cast<const char*>(&name) + 1,
+                    reinterpret_cast<const char*>(&unchanged) + 1, sizeof(name) - 1) == 0);
+
+  Reset();
+  Check("no address requested means no peer query",
+        RecvBuffers(1, &buffer, 1, 0, nullptr, nullptr) == 1 && !asked_receive_address && peer_calls == 0);
+
+  Reset(false); InitName(); size = sizeof(name); description->unix_stream_pair = true;
+  Check("anonymous pair source remains absent",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == 0 && !asked_receive_address && peer_calls == 0 &&
+        std::memcmp(&name, &unchanged, sizeof(name)) == 0);
+
+  Reset(false); InitName(); size = sizeof(name);
+  Check("ordinary socket retains transport source reporting",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        asked_receive_address && peer_calls == 0 && name.sun_family == AF_UNIX &&
+        std::strcmp(name.sun_path, "listener.sock") == 0);
+  std::printf("RecvBuffers source contracts: %d checks, %d failures\n", checks, failures);
+  return failures != 0;
+}

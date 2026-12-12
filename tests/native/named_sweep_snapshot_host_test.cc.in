@@ -1,0 +1,68 @@
+// Apply the production broker's snapshot decisions to ordinary slot lifetimes.
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+using HANDLE = void*;
+struct NamedConnection {};
+std::map<uint32_t, std::shared_ptr<NamedConnection>> g_named_slots;
+std::vector<uint64_t> released;
+std::vector<uint32_t> retired;
+int failures = 0;
+#define TRACE(...) ((void)0)
+uint64_t QueueOf(uint32_t receiver, uint32_t sender) {
+  return static_cast<uint64_t>(receiver) << 32 | sender;
+}
+void ReleaseQueue(uint64_t queue) { released.push_back(queue); }
+void RetireNamedEnd(uint32_t slot) { retired.push_back(slot); }
+
+@PRODUCTION_PROBE@
+
+std::set<uint64_t> Apply(const std::vector<NamedProbe>& probes) {
+@PRODUCTION_APPLY@
+  return dead_named;
+}
+
+void Check(const char* name, bool ok) {
+  std::printf("  %s: %s\n", name, ok ? "ok" : "FAIL");
+  if (!ok) ++failures;
+}
+int main() {
+  constexpr uint32_t sender = 65536, receiver = sender + 1;
+  const uint64_t queue = QueueOf(receiver, sender);
+  auto original = std::make_shared<NamedConnection>();
+  NamedProbe probe;
+  probe.queue = queue;
+  probe.side = 0;
+  probe.connection = original;
+  probe.dead = probe.orphaned = true;
+
+  g_named_slots[sender] = original;
+  Check("current snapshot identifies its dead peer", Apply({probe}).count(queue) == 1);
+  Check("current orphan releases its own receiving queue", released == std::vector<uint64_t>{QueueOf(sender, receiver)});
+  Check("current orphan retires its own end", retired == std::vector<uint32_t>{sender});
+
+  released.clear();
+  retired.clear();
+  g_named_slots.clear();
+  Check("removed connection contributes no dead queue", Apply({probe}).empty());
+  Check("removed connection does not retire again", released.empty() && retired.empty());
+
+  auto replacement = std::make_shared<NamedConnection>();
+  g_named_slots[sender] = replacement;
+  Check("recycled slots ignore the old connection's dead peer", Apply({probe}).empty());
+  Check("recycled slots keep the replacement's queues and end", released.empty() && retired.empty());
+
+  NamedProbe fresh = probe;
+  fresh.connection = replacement;
+  Check("a fresh snapshot still identifies the replacement's dead peer", Apply({probe, fresh}).count(queue) == 1);
+  Check("only the fresh snapshot releases the replacement's queue", released == std::vector<uint64_t>{QueueOf(sender, receiver)});
+  Check("only the fresh snapshot retires the replacement's end", retired == std::vector<uint32_t>{sender});
+  std::printf("named sweep snapshot: %d failures\n", failures);
+  return failures == 0 ? 0 : 1;
+}

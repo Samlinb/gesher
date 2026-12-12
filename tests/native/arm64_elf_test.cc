@@ -54,6 +54,10 @@ HOST_SYSV static uint64_t HostNine() { return 9; }
 // Host functions whose trampolines the guest hooks in place.
 HOST_SYSV static uint64_t HostOne() { return 1; }
 HOST_SYSV static uint64_t HostTwo() { return 2; }
+// A host function outside the shim's core table (registered after it, as
+// the GL and NDK libraries are), which arm64 dlsym gives as the host pointer
+// itself: the selftest's test_host_pointer calls it directly.
+HOST_SYSV static size_t HostStrlen(const char* s) { return std::strlen(s); }
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -63,6 +67,7 @@ int main(int argc, char** argv) {
   }
 
   gesher::bionic::InstallBionicShim();
+  gesher::bionic::AddBionicSymbol("gesher_test_host_strlen", reinterpret_cast<void*>(&HostStrlen));
   Check("arm64 translator available", arm64::EnsureLoaded());
 #if defined(__x86_64__)
   // Host (x86_64) code in the same process keeps the host CPU in getauxval
