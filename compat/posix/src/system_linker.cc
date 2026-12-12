@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -28,9 +29,26 @@
 #include <vector>
 
 #include "internal.h"
+#include "../../usb_storage/protected_runtime_client.h"
 
 namespace gesher::system_linker {
 namespace {
+
+// Bounded failure-only receipts in the protected runtime, as path.cc's
+// ProtectedOpenFailure: the step and its code (Win32 error or PathKind), never a path.
+void Unavailable(const char* phase, DWORD win32) {
+  const int saved_errno = errno;
+  const DWORD saved_error = GetLastError();
+  if (usb_storage::ProtectedRuntimeEnabled()) {
+    static std::atomic<unsigned> receipts{0};
+    if (receipts.fetch_add(1, std::memory_order_relaxed) < 8) {
+      std::fprintf(stderr, "gesher-linker: system linker unavailable phase=%s code=%lu\n", phase,
+                   static_cast<unsigned long>(win32));
+    }
+  }
+  errno = saved_errno;
+  SetLastError(saved_error);
+}
 
 using image::BuildImage;
 
@@ -360,7 +378,11 @@ const std::wstring& File() {
     // they never need write access to private system data to provide linker64.
     const auto root = Environment(L"ANDROID_ROOT");
     std::wstring system;
-    if (!root.empty() && MapPath(Narrow(root.c_str()).c_str(), &system) == PathKind::kFile) {
+    const PathKind root_kind = root.empty() ? PathKind::kMissing
+        : MapPath(Narrow(root.c_str()).c_str(), &system);
+    if (root.empty()) Unavailable("android-root-unset", 0);
+    else if (root_kind != PathKind::kFile) Unavailable("android-root-map", static_cast<DWORD>(root_kind));
+    if (root_kind == PathKind::kFile) {
       auto path = system + L"\\" + image::kRuntimeLeaf;
       if (path.rfind(L"\\\\?\\", 0) != 0) {
         if (path.rfind(L"\\\\", 0) == 0) path = L"\\\\?\\UNC\\" + path.substr(2);
@@ -383,10 +405,12 @@ const std::wstring& File() {
           LearnLocked(path);
           return;
         }
+        Unavailable("view-verify", GetLastError());
         CloseHandle(file);
         return;  // A present invalid system image must not select another file.
       }
       const auto error = GetLastError();
+      Unavailable("view-open", error);
       if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return;
     }
     const std::wstring data = DataDirectory();
@@ -407,6 +431,8 @@ const std::wstring& File() {
           std::lock_guard<std::mutex> lock(g_identity_mutex);
           g_identity_probed = true;
           LearnLocked(path);
+        } else {
+          Unavailable("data-read", GetLastError());
         }
         return;
       }
@@ -425,6 +451,8 @@ const std::wstring& File() {
         if (!g_file.empty()) LearnLocked(g_file);
       }
       Prune(root, name);
+    } else {
+      Unavailable("data-directory", GetLastError());
     }
   }();
   g_file_ready.store(true, std::memory_order_release);
