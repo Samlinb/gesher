@@ -472,7 +472,7 @@ $appOpsCode = $LASTEXITCODE
 Check 'services: AppOps defaults, authority, attributed delivery, foreground lifecycle and signed persistence' {
   $global:LASTEXITCODE = $appOpsCode
   $appOpsOut
-} @('AppOpsContractTest all passed: 629 checks; binder=true')
+} @('AppOpsContractTest all passed: 670 checks; binder=true')
 
 $specialAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'SpecialAccessTest') 90
 $specialAccessCode = $LASTEXITCODE

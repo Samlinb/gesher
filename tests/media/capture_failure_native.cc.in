@@ -99,7 +99,21 @@ size_t BytesPerSample(PcmFormat format) {
 }
 }
 #include "@ROOT@/compat/media/audio/capture.cc"
+#include "@ROOT@/compat/media/audio/record_op.cc"
 @ADAPTER_IMPLEMENTATIONS@
+// The Java host boundary of record_op.cc (audio_record_jni.cc's RecordingAppOp calls).
+namespace recording_fixture {
+std::atomic<bool> deny{false}, mute_on_start{false};
+std::atomic<int> starts{0}, finishes{0};
+std::atomic<int64_t> last_cookie{0};
+int64_t Start(int64_t cookie) {
+  ++starts; last_cookie = cookie;
+  if (deny) return 0;
+  gesher::media::SetRecordingOpMuted(cookie, mute_on_start.load());
+  return 1000 + cookie;
+}
+void Finish(int64_t handle) { if (handle > 1000) ++finishes; }
+}
 namespace {
 using namespace gesher::media;
 int checks = 0;
@@ -267,6 +281,43 @@ int main(int argc, char** argv) {
     Check(stream->Start() == kCaptureUnavailable && !stream->started(), "failed backend start is acknowledged as failure");
     float sample;
     Check(stream->Read(&sample, sizeof(sample), false) == 0 && fixture::pulls == 0, "failed start emits no samples");
+  } else if (!std::strcmp(test, "record-op")) {
+    // An app process's OP_RECORD_AUDIO sessions (record_op.cc) through the real stream.
+    namespace rf = recording_fixture;
+    auto stream = Open();
+    Check(stream->Start() == kOk && rf::starts == 0, "without a host, a stream starts without a session");
+    stream->Stop();
+    SetRecordingOpHost({rf::Start, rf::Finish});
+    rf::deny = true;
+    Check(stream->Start() == kCapturePermissionDenied && !stream->started() && rf::starts == 1 && rf::finishes == 0,
+          "a denied session denies the start");
+    rf::deny = false; rf::mute_on_start = true;
+    Check(stream->Start() == kOk && stream->started() && rf::starts == 2, "an allowed session starts the stream");
+    Check(Await([&] { return stream->Available() >= 8; }), "a muted stream still publishes frames");
+    float data[8]{};
+    Check(stream->Read(data, sizeof(data), false) == static_cast<ssize_t>(sizeof(data)), "muted frames are read");
+    for (float v : data) Check(v == 0.0f, "a muted session captures silence");
+    SetRecordingOpMuted(rf::last_cookie, false);
+    Check(Await([&] {
+      float f[8]{};
+      return stream->Read(f, sizeof(f), false) == static_cast<ssize_t>(sizeof(f)) && f[0] == .25f && f[7] == .25f;
+    }), "unmuting restores the real input");
+    Check(rf::finishes == 0, "the session is held while the stream is started");
+    stream->Stop();
+    Check(rf::finishes == 1, "stop finishes the session");
+    SetRecordingOpMuted(rf::last_cookie, true);  // a finished session ignores late reports
+    Check(stream->Start() == kOk && rf::starts == 3, "a restart opens a new session");
+    stream->Release();
+    Check(rf::finishes == 2, "release finishes the session");
+    auto failing = Open();
+    Check(failing->Start() == kOk && rf::starts == 4, "a second stream opens its session");
+    fixture::pull_ok = false;
+    Check(Await([&] { return rf::finishes == 3; }) && failing->error() == kCaptureDeadObject,
+          "a device failure ends the recording and finishes its session");
+    SetRecordingOpHost({});
+    Check(g_capture_access_gate.load() == nullptr, "removing the host removes the gate");
+    failing->Release();
+    Check(rf::finishes == 3, "a released failed stream holds no session");
   } else if (!std::strcmp(test, "disconnect")) Disconnect();
   else if (!std::strcmp(test, "stop-race")) StartRace(false);
   else if (!std::strcmp(test, "release-race")) StartRace(true);

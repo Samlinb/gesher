@@ -35,7 +35,9 @@ import com.gesher.server.ApkPackage;
 import com.gesher.server.AppOpsService;
 import com.gesher.server.CameraService;
 import com.gesher.server.LegacyCamera;
+import com.gesher.server.LocationManagerService;
 import com.gesher.server.PackageManagerService;
+import com.gesher.server.RecordingAppOp;
 import com.gesher.server.StandIn;
 import java.io.File;
 import java.lang.reflect.Constructor;
@@ -210,15 +212,21 @@ public final class AppOpsContractTest {
             ops = binder ? IAppOpsService.Stub.asInterface(parcelTransport(StandIn.of(IAppOpsService.class, service).asBinder())) : service;
             IPermissionChecker real = (IPermissionChecker)make(type("AppOpsPermissionChecker"), new Class<?>[]{PackageManagerService.class}, pm);
             checker = binder ? IPermissionChecker.Stub.asInterface(parcelTransport(StandIn.of(IPermissionChecker.class, real).asBinder())) : real;
+            process = addProcess(owner, pid, NAME);
+            check(pm.appOps() == service, "The server must share one AppOps policy ledger");
+        }
+        /** A ready, attached process record of {@code pkg}'s UID, as an application attach makes. */
+        @SuppressWarnings("unchecked") Object addProcess(ApkPackage pkg, int processPid, String processName) throws Exception {
             IApplicationThread thread = new IApplicationThread.Default() { final Binder token = new Binder(); @Override public IBinder asBinder() { return token; } };
+            Object record;
             long identity = Binder.clearCallingIdentity();
             try {
-                Binder.restoreCallingIdentity(((long)uid << 32) | pid);
-                process = make(type("ActivityTaskManagerService$ProcessRecord"), new Class<?>[]{atm.getClass(), int.class, IApplicationThread.class}, atm, pid, thread);
+                Binder.restoreCallingIdentity(((long)pkg.uid() << 32) | processPid);
+                record = make(type("ActivityTaskManagerService$ProcessRecord"), new Class<?>[]{atm.getClass(), int.class, IApplicationThread.class}, atm, processPid, thread);
             } finally { Binder.restoreCallingIdentity(identity); }
-            set(process, "packageName", NAME); set(process, "processName", NAME); set(process, "packageCode", owner); set(process, "ready", true);
-            ((List<Object>)get(atm, "mProcesses")).add(process);
-            check(pm.appOps() == service, "The server must share one AppOps policy ledger");
+            set(record, "packageName", pkg.packageName); set(record, "processName", processName); set(record, "packageCode", pkg); set(record, "ready", true);
+            ((List<Object>)get(atm, "mProcesses")).add(record);
+            return record;
         }
         void asApp(Checked action) throws Exception {
             long identity = Binder.clearCallingIdentity();
@@ -2154,6 +2162,31 @@ public final class AppOpsContractTest {
         check(client.recipients.isEmpty() && !h.ops.isOperationActive(OP_TAKE_MEDIA_BUTTONS, UID + 1, PEER),
                 "Finished proxy starts release both participants and the client");
 
+        // An untrusted app cannot make itself a trusted proxy by passing ATTRIBUTION_FLAG_TRUSTED
+        // with a chain ID: only a trusted caller's flag counts (AOSP isCallerAndAttributionTrusted).
+        AttributionSourceState forged = h.source(h.owner, new Token());
+        forged.next = new AttributionSourceState[]{h.source(h.peer, new Token())};
+        Token appClient = new Token();
+        long forgedAt = System.currentTimeMillis();
+        h.asApp(() -> {
+            SyncNotedAppOp started = h.ops.startProxyOperationWithState(appClient, OP_WRITE_CLIPBOARD, forged, false, false,
+                    "forged", false, false, ATTRIBUTION_FLAG_ACCESSOR | ATTRIBUTION_FLAG_TRUSTED,
+                    ATTRIBUTION_FLAG_RECEIVER | ATTRIBUTION_FLAG_TRUSTED, 43);
+            check(started.getOpMode() == MODE_ALLOWED, "An app's own proxy start runs: " + started.getOpMode()
+                    + " for " + started.getPackageName());
+        });
+        AppOpsManager.OpEntry forgedProxy = entry(h, UID, NAME, OP_WRITE_CLIPBOARD);
+        AppOpsManager.OpEntry forgedReceiver = entry(h, UID + 1, PEER, OP_WRITE_CLIPBOARD);
+        check(forgedProxy.getLastAccessTime(OP_FLAG_UNTRUSTED_PROXY) >= forgedAt && forgedProxy.getLastAccessTime(OP_FLAG_TRUSTED_PROXY) == -1
+                && forgedReceiver.getLastAccessTime(OP_FLAG_UNTRUSTED_PROXIED) >= forgedAt
+                && forgedReceiver.getLastAccessTime(OP_FLAG_TRUSTED_PROXIED) == -1,
+                "An untrusted caller's ATTRIBUTION_FLAG_TRUSTED leaves the proxy untrusted");
+        h.asApp(() -> h.ops.finishProxyOperationWithState(appClient, OP_WRITE_CLIPBOARD, forged, false));
+        drain(h);
+        check(proxyNotes.messages.equals(List.of("proxy proxied read", "proxy chain 42", "proxy chain -1", "proxy forged"))
+                && appClient.recipients.isEmpty(),
+                "The untrusted proxy is told about its own access and releases its client: " + proxyNotes.messages);
+
         // A failing proxy: AOSP's note answers for the receiver, its start for the proxy.
         h.ops.setMode(OP_VIBRATE, UID, NAME, MODE_IGNORED);
         SyncNotedAppOp note = h.ops.noteProxyOperationWithState(OP_VIBRATE, chain, false, "denied", false, false);
@@ -2186,6 +2219,9 @@ public final class AppOpsContractTest {
      */
     private static void uidProcessDeath() throws Exception {
         Harness h = new Harness();
+        // The peer UID has a live process of its own, so its operations' survival below is a
+        // real observation of a living UID, not of a UID that never had a process.
+        Object peerProcess = h.addProcess(h.peer, PID + 1, PEER);
         ActiveLog active = new ActiveLog();
         h.service.startWatchingActive(new int[]{OP_VIBRATE, OP_WAKE_LOCK, OP_TOAST_WINDOW}, active);
         // A server-side token never dies with the application (CameraService's capture token).
@@ -2232,7 +2268,286 @@ public final class AppOpsContractTest {
         h.ops.finishOperation(unrelated, OP_VIBRATE, UID + 1, PEER, null);
         check(server.recipients.isEmpty() && early.recipients.isEmpty() && unrelated.recipients.isEmpty(),
                 "Balanced finishes release every client");
+
+        // A second live process of the UID keeps the UID's operations when one process dies.
+        Object second = h.addProcess(h.owner, PID + 2, NAME + ":second");
+        Token survivor = new Token(), peerSurvivor = new Token();
+        check(h.ops.startOperation(survivor, OP_VIBRATE, UID, NAME, null, false, false, null, false, 0,
+                ATTRIBUTION_CHAIN_ID_NONE).getOpMode() == MODE_ALLOWED
+                && h.ops.startOperation(peerSurvivor, OP_WAKE_LOCK, UID + 1, PEER, null, false, false, null, false, 0,
+                ATTRIBUTION_CHAIN_ID_NONE).getOpMode() == MODE_ALLOWED, "Owner and peer operations run");
+        set(h.process, "dead", true);
+        check(h.ops.isOperationActive(OP_VIBRATE, UID, NAME) && survivor.recipients.size() == 1,
+                "A UID with another live process keeps its operations when one of its processes dies");
+        set(second, "dead", true);
+        check(!h.ops.isOperationActive(OP_VIBRATE, UID, NAME) && survivor.recipients.isEmpty(),
+                "The UID's operations end with its last live process");
+        check(h.ops.isOperationActive(OP_WAKE_LOCK, UID + 1, PEER) && peerSurvivor.recipients.size() == 1,
+                "The peer UID, whose process lives, keeps its operation");
+
+        // TOP -> dead: a foreground UID's death ends its operations at once, without the
+        // foreground settle interval that a TOP -> cached downgrade waits for.
+        set(h.process, "dead", false);
+        h.ops.setMode(OP_WRITE_CLIPBOARD, UID, NAME, MODE_FOREGROUND);
+        h.visible(true);
+        Token top = new Token();
+        check(h.ops.checkOperation(OP_WRITE_CLIPBOARD, UID, NAME) == MODE_ALLOWED
+                && h.ops.startOperation(top, OP_VIBRATE, UID, NAME, null, false, false, null, false, 0,
+                ATTRIBUTION_CHAIN_ID_NONE).getOpMode() == MODE_ALLOWED, "A top UID's operation runs");
+        set(h.process, "dead", true);
+        check(!h.ops.isOperationActive(OP_VIBRATE, UID, NAME) && top.recipients.isEmpty()
+                && h.ops.checkOperation(OP_WRITE_CLIPBOARD, UID, NAME) == MODE_IGNORED,
+                "A top UID's death ends its operations immediately");
+        h.visible(false);
+        set(h.process, "dead", false);
+        h.ops.setMode(OP_WRITE_CLIPBOARD, UID, NAME, AppOpsManager.opToDefaultMode(OP_WRITE_CLIPBOARD));
+        h.ops.finishOperation(peerSurvivor, OP_WAKE_LOCK, UID + 1, PEER, null);
+        set(peerProcess, "dead", true);
         h.service.stopWatchingActive(active);
+    }
+
+    /** A recorder's muted states, as RecordingAppOp reports them to its native stream. */
+    private static final class MuteLog implements RecordingAppOp.MuteSink {
+        final List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        @Override public void muted(long cookie, boolean muted) { events.add(cookie + ":" + muted); }
+    }
+    private static RecordingAppOp recording(Harness h, IAppOpsService ops, long cookie, boolean permission,
+            MuteLog sink) throws Exception {
+        Constructor<RecordingAppOp> ctor = RecordingAppOp.class.getDeclaredConstructor(long.class, IAppOpsService.class,
+                IBinder.class, int.class, String.class, java.util.function.BooleanSupplier.class, RecordingAppOp.MuteSink.class);
+        ctor.setAccessible(true);
+        return ctor.newInstance(cookie, ops, new Token(), UID, NAME, (java.util.function.BooleanSupplier)() -> permission, sink);
+    }
+    private static boolean begin(Harness h, RecordingAppOp op) throws Exception {
+        boolean[] started = new boolean[1];
+        h.asApp(() -> started[0] = (boolean)call(op, "begin", new Class<?>[0]));
+        return started[0];
+    }
+
+    /**
+     * Microphone: OP_RECORD_AUDIO for a recorder of the app's own process (RecordingAppOp), as
+     * audioserver's startInput/stopInput and OpRecordAudioMonitor. The cookie sink is the native
+     * stream's mute boundary; the AppOps service, its modes and UID states are the real ones.
+     */
+    private static void microphone() throws Exception {
+        Harness h = new Harness();
+        h.pm.permissions().grantRuntimePermission(NAME, Manifest.permission.RECORD_AUDIO, "default:0", 0);
+        check(h.ops.checkOperationRaw(OP_RECORD_AUDIO, UID, NAME, null) == MODE_FOREGROUND,
+                "RECORD_AUDIO without background audio is foreground-only");
+        ActiveLog active = new ActiveLog();
+        h.service.startWatchingActive(new int[]{OP_RECORD_AUDIO}, active);
+        MuteLog sink = new MuteLog();
+
+        // A cached UID: the start is a soft denial; the recorder runs silenced and the op is not active.
+        RecordingAppOp recorder = recording(h, h.ops, 7, true, sink);
+        check(begin(h, recorder) && sink.events.equals(List.of("7:true")) && !h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME),
+                "A background MODE_FOREGROUND recorder starts muted without an active op: " + sink.events);
+
+        // Foreground: the watched mode change unmutes the recorder and starts its op.
+        h.visible(true);
+        check(h.ops.checkOperation(OP_RECORD_AUDIO, UID, NAME) == MODE_ALLOWED, "A top UID may record");
+        drain(h); drain(h);
+        check(sink.events.equals(List.of("7:true", "7:false")) && h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME),
+                "Coming to the foreground unmutes the recorder and makes the op active: " + sink.events);
+
+        // MODE_IGNORED (compatibility revocation, AppOps' runtime setUidMode): muted, op paused.
+        flags(h, Manifest.permission.RECORD_AUDIO, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT,
+                PackageManager.FLAG_PERMISSION_REVOKED_COMPAT);
+        drain(h); drain(h);
+        check(h.ops.checkOperation(OP_RECORD_AUDIO, UID, NAME) == MODE_IGNORED
+                && sink.events.equals(List.of("7:true", "7:false", "7:true")) && !h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME),
+                "MODE_IGNORED silences the live recorder and pauses its op: " + sink.events);
+        flags(h, Manifest.permission.RECORD_AUDIO, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT, 0);
+        drain(h); drain(h);
+        check(sink.events.equals(List.of("7:true", "7:false", "7:true", "7:false")) && h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME),
+                "Allowing the op again unmutes the recorder and resumes its op: " + sink.events);
+
+        // A second recorder nests on its own client; each finish ends only its own start.
+        MuteLog other = new MuteLog();
+        RecordingAppOp second = recording(h, h.ops, 8, true, other);
+        check(begin(h, second) && other.events.equals(List.of("8:false")), "A foreground recorder starts unmuted");
+        h.asApp(recorder::finish);
+        check(h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME), "Another recorder keeps the op active");
+        h.asApp(second::finish);
+        h.asApp(second::finish);
+        check(!h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME), "Finishing every recorder ends the op; a repeated finish is a no-op");
+        flags(h, Manifest.permission.RECORD_AUDIO, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT,
+                PackageManager.FLAG_PERMISSION_REVOKED_COMPAT);
+        drain(h); drain(h);
+        check(sink.events.size() == 4 && other.events.size() == 1, "Finished recorders no longer watch the op");
+        flags(h, Manifest.permission.RECORD_AUDIO, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT, 0);
+        drain(h);
+        check(active.events.equals(List.of(UID + ":" + OP_RECORD_AUDIO + ":true", UID + ":" + OP_RECORD_AUDIO + ":false",
+                UID + ":" + OP_RECORD_AUDIO + ":true", UID + ":" + OP_RECORD_AUDIO + ":false")),
+                "Active-op observers see the recording start, pause, resume and end: " + active.events);
+
+        // Hard denials: no RECORD_AUDIO, or MODE_ERRORED, deny the start; nothing stays watched or started.
+        MuteLog denied = new MuteLog();
+        check(!begin(h, recording(h, h.ops, 9, false, denied)) && denied.events.isEmpty()
+                && !h.ops.isOperationActive(OP_RECORD_AUDIO, UID, NAME), "A recorder without RECORD_AUDIO does not start");
+        // Gesher derives runtime ops from permissions, so MODE_ERRORED cannot be set for
+        // OP_RECORD_AUDIO; this explicit boundary answers the start with it.
+        List<String> calls = new ArrayList<>();
+        IAppOpsService erroring = new IAppOpsService.Default() {
+            @Override public void startWatchingModeWithFlags(int op, String name, int flags, IAppOpsCallback callback) { calls.add("watch"); }
+            @Override public void stopWatchingMode(IAppOpsCallback callback) { calls.add("unwatch"); }
+            @Override public SyncNotedAppOp startOperation(IBinder token, int op, int uid, String name, String tag, boolean startDefault,
+                    boolean collect, String message, boolean collectMessage, int flags, int chain) {
+                calls.add("start"); return new SyncNotedAppOp(MODE_ERRORED, op, tag, name);
+            }
+            @Override public void finishOperation(IBinder token, int op, int uid, String name, String tag) { calls.add("finish"); }
+        };
+        check(!begin(h, recording(h, erroring, 10, true, denied)) && denied.events.isEmpty()
+                && calls.equals(List.of("watch", "start", "unwatch")), "MODE_ERRORED denies the start and releases its watch: " + calls);
+        h.visible(false);
+        h.service.stopWatchingActive(active);
+    }
+
+    /** A ready location service on the real AppOps service, with test providers only. */
+    @SuppressWarnings("unchecked")
+    private static LocationManagerService location(Harness h) throws Exception {
+        LocationManagerService service = (LocationManagerService)UNSAFE.allocateInstance(LocationManagerService.class);
+        set(service, "mPm", h.pm); set(service, "mAm", h.am); set(service, "mAppOps", h.ops);
+        set(service, "mAppOpsToken", new Token()); set(service, "mWatchingAppOps", new java.util.concurrent.atomic.AtomicBoolean());
+        set(service, "mLock", new Object()); set(service, "mModeLock", new Object());
+        java.util.concurrent.ScheduledThreadPoolExecutor executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "fixture-location"); t.setDaemon(true); return t;
+        });
+        set(service, "mExecutor", executor); set(service, "mExpirationExecutor", executor);
+        set(service, "mRegistrations", new ArrayList<>()); set(service, "mLast", new java.util.HashMap<>());
+        set(service, "mReportedEnabled", new java.util.HashMap<>());
+        Class<?> provider = type("LocationManagerService$TestProvider");
+        java.util.Map<String, Object> providers = new java.util.LinkedHashMap<>();
+        for (String name : List.of("gps", "network")) {
+            android.location.provider.ProviderProperties properties = new android.location.provider.ProviderProperties.Builder()
+                    .setPowerUsage(name.equals("gps") ? android.location.provider.ProviderProperties.POWER_USAGE_HIGH
+                            : android.location.provider.ProviderProperties.POWER_USAGE_LOW).build();
+            Object test = make(provider, new Class<?>[]{String.class, android.location.provider.ProviderProperties.class}, name, properties);
+            set(test, "enabled", true); providers.put(name, test);
+        }
+        set(service, "mTestProviders", providers);
+        return service;
+    }
+    /**
+     * Waits for a mode change to reach the location service. A permission-derived change
+     * crosses AppOps' event thread twice (the publication, then each mode watcher's
+     * callback, queued behind the first drain's marker), and the callback queues the
+     * re-evaluation on the location executor; the last drain covers the active-op events
+     * that re-evaluation dispatches.
+     */
+    private static void settle(Harness h, LocationManagerService service) throws Exception {
+        drain(h); drain(h);
+        ((java.util.concurrent.ScheduledThreadPoolExecutor)get(service, "mExecutor")).submit(() -> { }).get(5, TimeUnit.SECONDS);
+        drain(h);
+    }
+    private static final class Fixes extends android.location.ILocationListener.Default {
+        final Token token = new Token(); final List<android.location.Location> fixes = new java.util.concurrent.CopyOnWriteArrayList<>();
+        @Override public IBinder asBinder() { return token; }
+        @Override public void onLocationChanged(List<android.location.Location> locations, android.os.IRemoteCallback done) { fixes.addAll(locations); }
+    }
+    private static final class CurrentFix extends android.location.ILocationCallback.Default {
+        final Token token = new Token(); final List<String> results = new java.util.concurrent.CopyOnWriteArrayList<>();
+        @Override public IBinder asBinder() { return token; }
+        @Override public void onLocation(android.location.Location location) { results.add(location == null ? "null" : location.getProvider()); }
+    }
+    private static void fix(LocationManagerService service, String provider) {
+        android.location.Location fix = new android.location.Location(provider); fix.setLatitude(31.77); fix.setLongitude(35.21);
+        fix.setAccuracy(5); fix.setTime(System.currentTimeMillis());
+        fix.setElapsedRealtimeNanos(android.os.SystemClock.elapsedRealtimeNanos());
+        service.setTestProviderLocation(provider, fix, "android", null);
+    }
+
+    /**
+     * Location delivery (LocationProviderManager): permission plus OP_FINE_LOCATION's checkOp permit a
+     * registration; an active one holds OP_MONITOR_LOCATION and, for a high-power provider,
+     * OP_MONITOR_HIGH_POWER_LOCATION; deliveries and last locations note the op; mode and foreground
+     * changes re-evaluate existing registrations.
+     */
+    private static void locationDelivery() throws Exception {
+        Harness h = new Harness();
+        for (String permission : List.of(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            h.pm.permissions().grantRuntimePermission(NAME, permission, "default:0", 0);
+        }
+        check(h.ops.checkOperationRaw(OP_FINE_LOCATION, UID, NAME, null) == MODE_FOREGROUND,
+                "Fine location without ACCESS_BACKGROUND_LOCATION is foreground-only");
+        LocationManagerService service = location(h);
+        ActiveLog active = new ActiveLog();
+        h.service.startWatchingActive(new int[]{OP_MONITOR_LOCATION, OP_MONITOR_HIGH_POWER_LOCATION}, active);
+        android.location.LocationRequest request = new android.location.LocationRequest.Builder(0).build();
+        Fixes listener = new Fixes();
+
+        // A cached UID: the registration exists but is not permitted, active or delivered to.
+        h.asApp(() -> service.registerLocationListener("gps", request, listener, NAME, null, "fixture-listener"));
+        fix(service, "gps");
+        check(listener.fixes.isEmpty() && !h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME)
+                && entry(h, UID, NAME, OP_FINE_LOCATION) == null,
+                "A background registration without background location gets no updates and no monitor op");
+        android.location.Location[] last = new android.location.Location[1];
+        h.asApp(() -> last[0] = service.getLastLocation("gps", new android.location.LastLocationRequest.Builder().build(), NAME, null));
+        AppOpsManager.OpEntry rejected = entry(h, UID, NAME, OP_FINE_LOCATION);
+        check(last[0] == null && rejected != null && rejected.getLastRejectTime(OP_FLAG_SELF) > 0,
+                "getLastLocation notes the op and withholds the location when it is denied");
+        CurrentFix current = new CurrentFix();
+        h.asApp(() -> service.getCurrentLocation("gps", new android.location.LocationRequest.Builder(0).setDurationMillis(30_000).build(),
+                current, NAME, null, "fixture-current"));
+        check(current.results.equals(List.of("null")), "An unpermitted getCurrentLocation fails at once with null: " + current.results);
+
+        // Foreground: the existing registration is re-evaluated, becomes active and is delivered to.
+        h.visible(true);
+        check(h.ops.checkOperation(OP_FINE_LOCATION, UID, NAME) == MODE_ALLOWED, "A top UID may use location");
+        settle(h, service);
+        check(h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME) && h.ops.isOperationActive(OP_MONITOR_HIGH_POWER_LOCATION, UID, NAME),
+                "A foreground registration on a high-power provider holds both monitor ops");
+        long before = System.currentTimeMillis();
+        fix(service, "gps");
+        AppOpsManager.OpEntry noted = entry(h, UID, NAME, OP_FINE_LOCATION);
+        check(listener.fixes.size() == 1 && noted.getLastAccessTime(OP_FLAG_SELF) >= before,
+                "A permitted delivery notes OP_FINE_LOCATION and arrives");
+        h.asApp(() -> last[0] = service.getLastLocation("gps", new android.location.LastLocationRequest.Builder().build(), NAME, null));
+        check(last[0] != null, "A foreground getLastLocation returns the location");
+
+        // Background without ACCESS_BACKGROUND_LOCATION: after Android's settle interval the
+        // registration becomes inactive and its monitor ops end.
+        h.visible(false);
+        check(h.ops.checkOperation(OP_FINE_LOCATION, UID, NAME) == MODE_ALLOWED, "AOSP top-state settling preserves location briefly");
+        Thread.sleep(5150);
+        check(h.ops.checkOperation(OP_FINE_LOCATION, UID, NAME) == MODE_IGNORED, "The background UID's foreground-only op is ignored");
+        settle(h, service);
+        fix(service, "gps");
+        check(listener.fixes.size() == 1 && !h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME)
+                && !h.ops.isOperationActive(OP_MONITOR_HIGH_POWER_LOCATION, UID, NAME),
+                "Going to the background stops deliveries and ends the monitor ops");
+
+        // ACCESS_BACKGROUND_LOCATION makes the op allowed: the same registration resumes in the background.
+        h.pm.permissions().grantRuntimePermission(NAME, Manifest.permission.ACCESS_BACKGROUND_LOCATION, "default:0", 0);
+        check(h.ops.checkOperation(OP_FINE_LOCATION, UID, NAME) == MODE_ALLOWED, "Background location allows the op");
+        settle(h, service);
+        fix(service, "gps");
+        check(listener.fixes.size() == 2 && h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME),
+                "A mode change reaches the existing registration, which delivers in the background");
+
+        // MODE_IGNORED through compatibility revocation (AppOps' runtime setUidMode) withholds it again.
+        flags(h, Manifest.permission.ACCESS_FINE_LOCATION, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT,
+                PackageManager.FLAG_PERMISSION_REVOKED_COMPAT);
+        settle(h, service);
+        fix(service, "gps");
+        check(listener.fixes.size() == 2 && !h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME),
+                "MODE_IGNORED makes the registration inactive");
+        flags(h, Manifest.permission.ACCESS_FINE_LOCATION, PackageManager.FLAG_PERMISSION_REVOKED_COMPAT, 0);
+        settle(h, service);
+        check(h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME), "Allowing the op reactivates the registration");
+
+        // Unregistering ends the monitor ops; observers saw each transition.
+        h.asApp(() -> service.unregisterLocationListener(listener));
+        check(!h.ops.isOperationActive(OP_MONITOR_LOCATION, UID, NAME) && !h.ops.isOperationActive(OP_MONITOR_HIGH_POWER_LOCATION, UID, NAME),
+                "Unregistering finishes the registration's monitor ops");
+        drain(h);
+        String on = UID + ":" + OP_MONITOR_LOCATION + ":true", off = UID + ":" + OP_MONITOR_LOCATION + ":false";
+        check(java.util.Collections.frequency(active.events, on) == 3 && java.util.Collections.frequency(active.events, off) == 3
+                && active.events.contains(UID + ":" + OP_MONITOR_HIGH_POWER_LOCATION + ":true"),
+                "Active observers see the monitor op start and end with each activation: " + active.events);
+        h.service.stopWatchingActive(active);
+        ((java.util.concurrent.ExecutorService)get(service, "mExecutor")).shutdownNow();
     }
 
     public static int run(boolean parcel) throws Exception {
@@ -2254,6 +2569,8 @@ public final class AppOpsContractTest {
         modeMatrix();
         proxyAttribution();
         uidProcessDeath();
+        microphone();
+        locationDelivery();
         return checks;
     }
     public static void main(String[] args) throws Exception {

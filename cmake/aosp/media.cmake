@@ -50,7 +50,8 @@ set(GESHER_MEDIA_AUDIO_SOURCES
 
 # Pure audio and its recording gate have no Java VM dependency.
 add_library(gesher_media_audio OBJECT ${GESHER_MEDIA_AUDIO_SOURCES}
-  ${_media}/audio/record_permission.cc)
+  ${_media}/audio/record_permission.cc
+  ${_media}/audio/record_op.cc)
 target_link_libraries(gesher_media_audio PUBLIC log ole32 uuid)
 target_compile_options(gesher_media_audio PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
 
