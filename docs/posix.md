@@ -211,6 +211,49 @@ closed three of this layer's leftovers:
   but is not tested, since CI has no read-only volume to open.
 - `signal()` is still the CRT's; signal dispositions set with it are not seen
   by `kill` from another process (use `sigaction`).
+- Faults (`src/fault_signals.cc`, roadmap #56 N19): a Windows exception
+  becomes the signal the same event raises on Linux, with Linux's `si_code`
+  and `si_addr` and a `ucontext_t` holding the faulting registers (x86-64
+  also `REG_TRAPNO`, `REG_ERR`, `REG_CR2`; arm64 `fault_address`); what the
+  handler writes there (pc, registers, stack, flags, FPU/SSE state) is where
+  execution continues. Access violations are `SIGSEGV` (`SEGV_MAPERR` with no
+  committed page, else `SEGV_ACCERR`), illegal instructions `SIGILL`
+  (`ILL_ILLOPN` on x86-64, `ILL_ILLOPC` on arm64), privileged x86-64
+  instructions `SIGSEGV`/`SI_KERNEL`, integer division `SIGFPE`/`FPE_INTDIV`,
+  unmasked floating-point exceptions `SIGFPE` with the MXCSR-derived code,
+  `int3`/`BRK` `SIGTRAP` (x86-64: `SI_KERNEL`, pc after the `int3`), single
+  steps `SIGTRAP`/`TRAP_TRACE`, an unreadable page of a mapped file
+  `SIGBUS`/`BUS_ADRERR`, and on ARM64 an alignment fault Windows reports
+  (`EXCEPTION_DATATYPE_MISALIGNMENT`) `SIGBUS`/`BUS_ADRALN` (not run in CI;
+  x86-64 is under "Not covered" below). The handler in
+  gesher-base's table runs first (libsigchain's in ART processes, so ART's
+  implicit null, stack overflow and suspend checks stay first); a fault it
+  declines or has no handler for goes to the loaded `.so`'s own handler
+  (`gesher/fault_hook.h`, the bionic shim), as libsigchain passes faults ART
+  does not claim to the application's handler. ART does not keep its fatal
+  unexpected-signal handler in front of the application's (ART patch 0813):
+  as on Android, where debuggerd reports a crash after the app's handlers,
+  ART's "Fatal signal" report is the last step for a fault nobody took, and
+  the process then ends with the signal's exit status (128 + signal). A
+  fault whose signal the thread blocks is not delivered (the default action,
+  as `force_sig_fault`). Exceptions that Windows code raises and handles
+  itself (breakpoints, single steps, in-page errors, misalignment,
+  floating-point and privileged-instruction exceptions) are left to Windows
+  when raised in a Windows module (under the Windows directory, other than
+  the C runtime), and no fault raised in one reaches a `.so`'s handler or
+  ART's report; access violations, illegal instructions, integer division
+  and stack overflow there still reach ART's fault handlers, as before.
+  `tests/exec/fault_contract.c` checks this against Linux (exec.yml),
+  `gesher_posix` and NDK x86-64 programs, and `gesher.FaultArtTest` with
+  `tests/exec/fault_art_jni.c` in an ART process (42-exec). Not covered:
+  faults in ARM64 code run by the x86-64 translator (the translator reports
+  them and ends the process); a `PROT_NONE` anonymous page is only reserved,
+  so an access to it reports `SEGV_MAPERR` where Linux reports
+  `SEGV_ACCERR`; an access Windows reports at address `~0` (a
+  general-protection fault) keeps that address where Linux reports
+  `SI_KERNEL` with 0; a misaligned access with `EFLAGS.AC` set raises no
+  `SIGBUS` (Windows' own exception dispatch does not return then, before
+  any handler of Gesher's runs; `bus` runs on Linux only).
 - `/proc/<pid>` exists only for this process; `/proc/self/maps` has no
   `[anon:...]` names, and its device and inode fields are those `stat`
   reports for a mapped file (0 for anonymous memory). Its first read maps

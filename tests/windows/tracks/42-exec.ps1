@@ -27,14 +27,37 @@ foreach ($limitsAbi in 'x86_64', 'arm64-v8a') {
 
 # Alternate signal stacks for NDK programs: x86_64 handlers on a switched host
 # stack, ARM64 handlers with the translator's guest stack pointer there
-# (tests/exec/altstack_contract.c, built by exec.yml). Faults are not
-# delivered to an ELF program's handlers, so its overflow case is not run.
+# (tests/exec/altstack_contract.c, built by exec.yml). Faults reach an x86_64
+# program's handlers (N19), so its overflow and refault cases run too; faults
+# in translated ARM64 code are not delivered to the program's handlers.
 foreach ($abi in 'x86_64', 'arm64-v8a') {
   $altstack = NoDrive "$Dir/altstack-$abi"
-  foreach ($case in 'contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load') {
+  $altstackCases = @('contract', 'deliver', 'nested', 'longjmp', 'autodisarm', 'load')
+  if ($abi -eq 'x86_64') { $altstackCases += 'overflow', 'refault' }
+  foreach ($case in $altstackCases) {
     Check "altstack $($case): NDK $abi" { & "$Dir/gesher-exec.exe" --elf $altstack 'altstack' $case }.GetNewClosure() @(
       "altstack contract: $case", 'altstack contract: 0 failures')
   }
+}
+
+# Faults and machine context for an NDK x86_64 program (roadmap #56 N19,
+# tests/exec/fault_contract.c; the same fixture passes on Linux, exec.yml):
+# a real fault's signal, si_code, si_addr, the faulting registers in the
+# ucontext, and the handler's pc, registers, stack and MXCSR applied on return.
+$faultProgram = NoDrive "$Dir/fault-x86_64"
+foreach ($case in 'maperr', 'accerr', 'null', 'ill', 'fpe', 'trap', 'fpregs', 'resethand', 'longjmp', 'nodefer', 'sigmask', 'winmodule') {
+  Check "fault $($case): NDK x86_64" { & "$Dir/gesher-exec.exe" --elf $faultProgram 'fault' $case }.GetNewClosure() @(
+    "fault contract: $case", 'fault contract: 0 failures')
+}
+# A fault inside a handler that blocks SIGSEGV is not delivered: the process
+# ends as killed by SIGSEGV (status 139), as on Linux.
+$nestedOut = & "$Dir/gesher-exec.exe" --elf $faultProgram 'fault' nested 2>&1 | Out-String
+$nestedCode = $LASTEXITCODE
+if ($nestedCode -eq 139 -and $nestedOut -match 'nested: in the handler' -and $nestedOut -notmatch 'FAIL') {
+  Write-Host 'PASS  fault nested: NDK x86_64 (a blocked fault ends the process with status 139)'
+} else {
+  Write-Host "FAIL  fault nested: NDK x86_64 (exit $nestedCode): $nestedOut"
+  $failed++
 }
 
 if (-not (Test-Path "$Dir/libexectest.so")) {
@@ -91,3 +114,23 @@ Check 'exec: ProcessBuilder runs an ELF executable (stdin/stdout/stderr pipes, e
   & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
     -Xint '-Xusejit:false' -cp (NoDrive "$Dir/exec-test.dex") gesher.ExecTest (NoDrive (Resolve-Path $Dir).Path)
 } @('ExecTest all passed')
+
+# Faults in an ART process (roadmap #56 N19): ART's implicit null and stack
+# overflow checks first, then the SIGSEGV handler an app library installed
+# (tests/exec/fault_art_jni.c: pc fix and siglongjmp recovery); a fault
+# nobody takes ends with ART's "Fatal signal" report and status 128 + 11.
+$faultArt = NoDrive (Resolve-Path "$Dir/libfaultart.so").Path
+Check 'exec: in ART, faults ART declines reach the app library''s SIGSEGV handler, ART''s checks stay first' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -cp (NoDrive "$Dir/exec-test.dex") gesher.FaultArtTest $faultArt recover
+} @('FaultArtTest all passed')
+$faultCrash = & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+  -cp (NoDrive "$Dir/exec-test.dex") gesher.FaultArtTest $faultArt crash 2>&1 | Out-String
+$faultCrashCode = $LASTEXITCODE
+if ($faultCrashCode -eq 139 -and $faultCrash -match 'Fatal signal 11 \(SIGSEGV\), code 1 \(SEGV_MAPERR\)' -and
+    $faultCrash -notmatch 'survived') {
+  Write-Host 'PASS  exec: in ART, a fault nobody takes ends with ART''s report and status 139'
+} else {
+  Write-Host "FAIL  exec: unhandled fault in ART (exit $faultCrashCode): $faultCrash"
+  $failed++
+}

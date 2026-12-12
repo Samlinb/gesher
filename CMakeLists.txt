@@ -439,6 +439,13 @@ add_executable(altstack_contract_test tests/exec/altstack_contract.c)
 target_compile_options(altstack_contract_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(altstack_contract_test PRIVATE gesher_posix)
 
+# Windows exceptions as Linux signals with the faulting machine context
+# (roadmap #56 N19): siginfo, registers, and the handler's changes applied on
+# return (the same fixture runs on Linux and as NDK ELF programs, exec.yml).
+add_executable(fault_contract_test tests/exec/fault_contract.c)
+target_compile_options(fault_contract_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(fault_contract_test PRIVATE gesher_posix)
+
 add_library(futex_test_module SHARED tests/native/futex_test_module.cc)
 set_target_properties(futex_test_module PROPERTIES PREFIX "")
 target_compile_options(futex_test_module PRIVATE -Wall -Wextra -Werror)

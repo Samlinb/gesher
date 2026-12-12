@@ -39,11 +39,15 @@
 //    no core-file claim). Local default-stop delivery returns ENOSYS rather
 //    than becoming termination. SIGCHLD, SIGCONT, SIGURG and SIGWINCH ignore.
 //  - abort() runs a SIGABRT handler first, as bionic's does.
-//  - Not done: synchronous signals from faults (SIGSEGV, SIGBUS, SIGFPE,
-//    SIGILL, SIGTRAP) are not delivered to the .so's handlers: Windows
-//    exceptions in loaded code go to ART's handling and the loader's
-//    diagnostics. A plain SIGALRM handler (alarm/setitimer) runs on the
-//    shim's signal thread: it does not interrupt another thread blocked in
+//  - Synchronous signals from faults (SIGSEGV, SIGBUS, SIGFPE, SIGILL,
+//    SIGTRAP) in x86-64 code (and native ARM64 code on an ARM64 build) reach
+//    the .so's handlers once ART's chain declines them
+//    (GesherBionicFaultHook): the fault's siginfo, the faulting registers in
+//    the ucontext, and the handler's changes to them applied on return.
+//    Not done: faults in ARM64 code run by the x86-64 translator still end
+//    the process with the translator's "Fatal signal" report.
+//  - A plain SIGALRM handler (alarm/setitimer) runs on the shim's signal
+//    thread: it does not interrupt another thread blocked in
 //    read or poll with EINTR. An SA_ONSTACK handler runs on the thread's
 //    alternate signal stack (sigaltstack), as Linux builds its frame there:
 //    a host handler's own stack pointer is switched (gesher_call_on_stack), and
@@ -65,6 +69,7 @@
 #include <gesher/arm64_runtime.h>
 #include <gesher/bionic_shim.h>
 #include <gesher/elf_loader.h>
+#include <gesher/fault_hook.h>
 #include <gesher/fork.h>
 #include <gesher/futex_interrupt.h>
 #include <gesher/pending_signals.h>
@@ -168,9 +173,10 @@ static_assert(offsetof(BionicUcontext, uc_sigmask) == 296);
 static_assert(offsetof(BionicUcontext, fpregs_mem) == 304);
 static_assert(sizeof(BionicUcontext) == 816);
 
+enum { R8, R9, R10, R11, R12, R13, R14, R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP, EFL,
+       CSGSFS, ERR, TRAPNO, OLDMASK, CR2 };
+
 void FillMachineContext(const CONTEXT& c, BionicUcontext* uc) {
-  enum { R8, R9, R10, R11, R12, R13, R14, R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP, EFL,
-         CSGSFS };
   int64_t* g = uc->gregs;
   g[R8] = c.R8; g[R9] = c.R9; g[R10] = c.R10; g[R11] = c.R11;
   g[R12] = c.R12; g[R13] = c.R13; g[R14] = c.R14; g[R15] = c.R15;
@@ -184,6 +190,32 @@ void FillMachineContext(const CONTEXT& c, BionicUcontext* uc) {
   static_assert(sizeof(uc->fpregs_mem) == sizeof(c.FltSave));
   memcpy(uc->fpregs_mem, &c.FltSave, sizeof(uc->fpregs_mem));
   uc->fpregs = uc->fpregs_mem;
+}
+
+// A fault's trap frame: the exception vector, its error code and, for a page
+// fault, CR2 (gesher/fault_hook.h).
+void FillFaultContext(const gesher_fault& fault, BionicUcontext* uc) {
+  uc->gregs[ERR] = static_cast<int64_t>(fault.err);
+  uc->gregs[TRAPNO] = static_cast<int64_t>(fault.trapno);
+  if (fault.trapno == 14) uc->gregs[CR2] = reinterpret_cast<int64_t>(fault.addr);
+}
+
+// sigreturn: the frame's registers go back to the interrupted code. Of the
+// flags, only those Linux lets user code change (FIX_EFLAGS: AC, OF, DF, TF,
+// SF, ZF, AF, PF, CF, RF); the segment registers stay.
+void ApplyMachineContext(const BionicUcontext& uc, CONTEXT* c) {
+  const int64_t* g = uc.gregs;
+  c->R8 = g[R8]; c->R9 = g[R9]; c->R10 = g[R10]; c->R11 = g[R11];
+  c->R12 = g[R12]; c->R13 = g[R13]; c->R14 = g[R14]; c->R15 = g[R15];
+  c->Rdi = g[RDI]; c->Rsi = g[RSI]; c->Rbp = g[RBP]; c->Rbx = g[RBX];
+  c->Rdx = g[RDX]; c->Rax = g[RAX]; c->Rcx = g[RCX]; c->Rsp = g[RSP];
+  c->Rip = g[RIP];
+  constexpr DWORD kUserFlags = 0x50dd5;
+  c->EFlags = (c->EFlags & ~kUserFlags) | (static_cast<DWORD>(g[EFL]) & kUserFlags);
+  if (uc.fpregs != nullptr) {
+    memcpy(&c->FltSave, uc.fpregs, sizeof(c->FltSave));
+    c->MxCsr = c->FltSave.MxCsr;
+  }
 }
 #endif
 
@@ -230,6 +262,33 @@ void FillMachineContext(const CONTEXT& c, BionicUcontext* uc) {
   static_assert(sizeof(fp.vregs) == sizeof(c.V));
   memcpy(fp.vregs, c.V, sizeof(fp.vregs));
   memcpy(uc->reserved, &fp, sizeof(fp));
+}
+
+// The data abort's address (sigcontext.fault_address), for a fault.
+void FillFaultContext(const gesher_fault& fault, BionicUcontext* uc) {
+  if (fault.signo == 11 || fault.signo == 7) {  // SIGSEGV, SIGBUS
+    uc->fault_address = reinterpret_cast<uint64_t>(fault.addr);
+  }
+}
+
+// sigreturn: the frame's registers go back to the interrupted code; of
+// PSTATE only the condition flags (NZCV), and the FPSIMD record if the frame
+// still has it first in __reserved.
+void ApplyMachineContext(const BionicUcontext& uc, CONTEXT* c) {
+  for (int i = 0; i < 29; ++i) c->X[i] = uc.regs[i];
+  c->Fp = uc.regs[29];
+  c->Lr = uc.regs[30];
+  c->Sp = uc.sp;
+  c->Pc = uc.pc;
+  constexpr DWORD kNzcv = 0xf0000000u;
+  c->Cpsr = (c->Cpsr & ~kNzcv) | (static_cast<DWORD>(uc.pstate) & kNzcv);
+  uint32_t head[4];
+  memcpy(head, uc.reserved, sizeof(head));
+  if (head[0] == 0x46508001u && head[1] == 528) {
+    c->Fpsr = head[2];
+    c->Fpcr = head[3];
+    memcpy(c->V, uc.reserved + sizeof(head), sizeof(c->V));
+  }
 }
 #endif
 
@@ -332,10 +391,10 @@ ThreadState* LiveThreadLocked(uint32_t tid) {
   return nullptr;
 }
 
-ThreadState* Self() {
+// Under S().mutex: the calling thread's state, made on first use.
+ThreadState* SelfLocked() {
   if (t_state == nullptr) {
     const uint32_t tid = GetCurrentThreadId();
-    std::lock_guard<std::mutex> lock(S().mutex);
     if (ThreadState* found = LiveThreadLocked(tid)) {
       t_state = found;
     } else {
@@ -344,6 +403,14 @@ ThreadState* Self() {
                            THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0)) return nullptr;
       t_state = CreateThreadState(tid, lifetime);
     }
+  }
+  return t_state;
+}
+
+ThreadState* Self() {
+  if (t_state == nullptr) {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    SelfLocked();
   }
   return t_state;
 }
@@ -550,6 +617,11 @@ struct HostFrame {
 #if defined(__x86_64__) || defined(__aarch64__)
   const CONTEXT* context;  // SA_SIGINFO only
 #endif
+  // A synchronous fault (GesherBionicFaultHook): its CONTEXT takes the
+  // frame's registers back, and the frame's uc_sigmask is the mask the thread
+  // returns to.
+  const gesher_fault* fault = nullptr;
+  uint64_t applied_mask = 0;
 };
 
 void RunHostHandler(void* raw) {
@@ -561,10 +633,15 @@ void RunHostHandler(void* raw) {
     uc->uc_stack = *f.uc_stack;
     uc->uc_sigmask = f.return_mask;
     FillMachineContext(*f.context, uc);
+    if (f.fault != nullptr) FillFaultContext(*f.fault, uc);
     BionicSiginfo copy = *f.info;
     f.self->mask = f.handler_mask;
     reinterpret_cast<void(BIONIC_SYSV*)(int, BionicSiginfo*, void*)>(act.handler)(f.sig, &copy, uc);
     *f.applied_stack = uc->uc_stack;
+    if (f.fault != nullptr) {
+      ApplyMachineContext(*uc, static_cast<CONTEXT*>(f.fault->context));
+      f.applied_mask = uc->uc_sigmask;
+    }
   } else {
     f.self->mask = f.handler_mask;
     reinterpret_cast<void(BIONIC_SYSV*)(int)>(act.handler)(f.sig);
@@ -680,6 +757,109 @@ int Run(ThreadState* self, int sig, const BionicSiginfo& info) {
   return 0;
 }
 
+// S().mutex for a fault handler. Another thread holds it only briefly. This
+// thread may hold it itself (a fault inside the shim's own bookkeeping, which
+// does not touch caller memory under it): that would never end, so after
+// about a second nothing is delivered and the fault goes on to Windows.
+// That relies on try_lock by the thread that owns the mutex returning false.
+// The C++ standard leaves it undefined; libc++'s std::mutex on Windows is an
+// SRW lock, whose TryAcquireSRWLockExclusive fails for any holder, the owner
+// included, without blocking or corrupting the lock.
+bool LockForFault() {
+  for (int attempt = 0; attempt < 1100; ++attempt) {
+    if (S().mutex.try_lock()) return true;
+    if (attempt < 1000) {
+      SwitchToThread();
+    } else {
+      Sleep(1);
+    }
+  }
+  return false;
+}
+
+// A synchronous fault gesher-base's own handlers did not take
+// (gesher/fault_hook.h): the handler a loaded .so installed for its signal
+// runs on the faulting thread, with the fault's siginfo (si_code, si_addr)
+// and a ucontext holding the faulting code's registers, and what it leaves in
+// that ucontext (pc, registers, flags, floating point, uc_sigmask) is where
+// and how the faulting code continues, as after Linux's sigreturn. As the
+// kernel forces a synchronous fault's signal (force_sig_fault), one that is
+// blocked or ignored is not delivered: the fault then ends the process as the
+// default action does (fault_signals.cc: ART's crash report and the signal's
+// exit status, or Windows' handling). SA_ONSTACK runs the handler on the
+// thread's alternate stack, the only stack a native stack overflow can be
+// delivered on; SA_RESETHAND and SA_NODEFER apply. A fault raised in a
+// Windows module (gesher_fault_in_windows_module) is left to Windows' own
+// handling. A translated ARM64 handler is not run for a fault in host code.
+// C linkage, so its type matches the gesher_fault_hook pointer exactly.
+extern "C" int GesherBionicFaultHook(gesher_fault* fault) {
+  const int sig = fault->signo;
+  if (!Valid(sig)) return 0;
+  // Cheap first, without the lock: no handler installed at all. (Read again
+  // under the lock below.)
+  const uintptr_t installed =
+      reinterpret_cast<volatile const uintptr_t&>(S().actions[sig].handler);
+  if (installed == kSigDfl || installed == kSigIgn) return 0;
+  if (gesher_fault_in_windows_module(fault) != 0) return 0;
+  CONTEXT* context = static_cast<CONTEXT*>(fault->context);
+  // The lock is only ever taken by trying (LockForFault): this thread may
+  // already hold it.
+  if (!LockForFault()) return 0;
+  BionicSigaction act;
+  ThreadState* self = nullptr;
+  bool on = false;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex, std::adopt_lock);
+    // An overflowing thread has no stack to set up a state on: only a thread
+    // that set an alternate stack (and with it its state) can take it.
+    self = fault->native_overflow != 0 ? t_state : SelfLocked();
+    if (self == nullptr || self->internal) return 0;
+    on = self->alt_stack.On(fault->sp);
+    act = S().actions[sig];
+    if (act.handler == kSigDfl || act.handler == kSigIgn) return 0;
+    if ((self->mask.load(std::memory_order_relaxed) & Bit(sig)) != 0) return 0;
+#if defined(__x86_64__)
+    if (IsGuestHandler(act)) return 0;
+#endif
+    if (fault->native_overflow != 0 &&
+        self->alt_stack.DeliveryTop((act.sa_flags & kSaOnstack) != 0, on) == 0) {
+      return 0;
+    }
+    if ((static_cast<uint32_t>(act.sa_flags) & kSaResethand) != 0) S().actions[sig] = {};
+  }
+  if (fault->before_handler != nullptr) fault->before_handler(fault);
+  gesher::elf::SetupThreadTls();  // the handler is loaded code
+  BionicSiginfo info{};
+  info.signo = sig;
+  info.code = fault->code;
+  // si_addr: the first field of the union, where a sent signal has si_pid.
+  const uint64_t addr = reinterpret_cast<uint64_t>(fault->addr);
+  static_assert(offsetof(BionicSiginfo, pid) == 16 && sizeof(addr) == 8);
+  memcpy(&info.pid, &addr, sizeof(addr));
+  const uint64_t saved = self->mask;
+  const uint64_t handler_mask =
+      saved | act.sa_mask | ((act.sa_flags & kSaNodefer) != 0 ? 0 : Bit(sig));
+  const uintptr_t top = self->alt_stack.DeliveryTop((act.sa_flags & kSaOnstack) != 0, on);
+  gesher::signals::SavedAltStack saved_stack;
+  BionicStack uc_stack{};
+  saved_stack.Save(&self->alt_stack, &uc_stack);
+  BionicStack applied_stack = uc_stack;
+  HostFrame frame{self, sig, &info, &act, handler_mask, saved, &uc_stack, &applied_stack, context};
+  frame.fault = fault;
+  frame.applied_mask = saved;
+  if (top != 0) {
+    gesher_call_on_stack(reinterpret_cast<void*>(saved_stack.stack.sp), reinterpret_cast<void*>(top),
+                         RunHostHandler, &frame);
+  } else {
+    RunHostHandler(&frame);
+  }
+  self->mask = frame.applied_mask & ~(Bit(kSigkill) | Bit(kSigstop));
+  saved_stack.Restore(&self->alt_stack,
+                      top != 0 ? self->alt_stack.On(top - 1) : self->alt_stack.On(fault->sp),
+                      &applied_stack, MinSigstksz());
+  return 1;
+}
+
 void RearmRealTimerLocked();
 
 void PopProcessPending(int sig, BionicSiginfo* info) {
@@ -784,21 +964,30 @@ int BIONIC_SYSV Sigaction(int sig, const BionicSigaction* act, BionicSigaction* 
   if (!Valid(sig) || (act != nullptr && (sig == kSigkill || sig == kSigstop))) {
     return errno = kEINVAL, -1;
   }
-  std::lock_guard<std::mutex> lock(S().mutex);
-  if (old != nullptr) *old = S().actions[sig];
-  if (act != nullptr) {
-    S().actions[sig] = *act;
-    S().actions[sig].sa_mask &= ~(Bit(kSigkill) | Bit(kSigstop));
-    if (act->handler == kSigIgn || (act->handler == kSigDfl && DefaultIgnores(sig))) {
-      S().process_pending.Discard(sig);
-      for (auto& entry : S().threads) {
-        entry.second->pending.Discard(sig);
-        entry.second->any_pending.store(entry.second->pending.Mask() != 0,
-                                       std::memory_order_relaxed);
+  // The caller's structures are read and written outside the lock: a bad
+  // pointer faults (and may reach this thread's own fault handler, which
+  // takes the lock) without the lock held.
+  BionicSigaction requested{};
+  if (act != nullptr) requested = *act;
+  BionicSigaction previous{};
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    previous = S().actions[sig];
+    if (act != nullptr) {
+      S().actions[sig] = requested;
+      S().actions[sig].sa_mask &= ~(Bit(kSigkill) | Bit(kSigstop));
+      if (requested.handler == kSigIgn || (requested.handler == kSigDfl && DefaultIgnores(sig))) {
+        S().process_pending.Discard(sig);
+        for (auto& entry : S().threads) {
+          entry.second->pending.Discard(sig);
+          entry.second->any_pending.store(entry.second->pending.Mask() != 0,
+                                         std::memory_order_relaxed);
+        }
+        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
       }
-      g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
     }
   }
+  if (old != nullptr) *old = previous;
   return 0;
 }
 
@@ -1705,6 +1894,7 @@ bool ChildrenAutoReaped() {
 void InstallSignalHook(bool authoritative) {
   if (authoritative) g_authoritative.store(true);
   gesher_signal_hook = &GesherBaseHook;
+  gesher_fault_hook = &GesherBionicFaultHook;
 }
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
