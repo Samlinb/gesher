@@ -199,8 +199,12 @@ void RightsStagingContracts() {
       ServeRights(server.get(),In{reinterpret_cast<uint8_t*>(&version),reinterpret_cast<uint8_t*>(&version)+sizeof(version)});});
     FixtureHandle client(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr));
     Require(client.get()!=INVALID_HANDLE_VALUE,"connect real rights client");
-    std::vector<uint8_t> bytes;Require(ReadMessage(client.get(),&bytes)&&bytes.size()==sizeof(int32_t),"read rights hello");
-    int32_t status=-1;std::memcpy(&status,bytes.data(),sizeof(status));Require(status==0,"admit real same-process rights witness");
+    // Hello: status (i32), hidden-name prefix length (u32), that many prefix bytes.
+    std::vector<uint8_t> bytes;int32_t status=-1;uint32_t prefix=0;
+    Require(ReadMessage(client.get(),&bytes)&&bytes.size()>=sizeof(status)+sizeof(prefix),"read rights hello");
+    std::memcpy(&status,bytes.data(),sizeof(status));std::memcpy(&prefix,bytes.data()+sizeof(status),sizeof(prefix));
+    Require(prefix==bytes.size()-sizeof(status)-sizeof(prefix),"rights hello carries exactly its hidden-name prefix");
+    Require(status==0,"admit real same-process rights witness");
     WireReply deposit;deposit.Put<uint32_t>(wire::kRightsDeposit);
     for(uint64_t value:{uint64_t{0},uint64_t{0},uint64_t{0},uint64_t{65536},uint64_t{0}})deposit.Put(value);
     deposit.Put<uint32_t>(1);deposit.Put<uint64_t>(reinterpret_cast<uintptr_t>(reader.get()));deposit.Put<uint64_t>(0);

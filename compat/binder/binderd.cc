@@ -4077,7 +4077,8 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
     g_rights_processes.erase(sender_id);
     MaybeCollectLocalRightsLocked(true);
   }
-  CloseHandle(client);
+  // client is owned by legacy_client, the registry lease or the protected
+  // peer; it is released with them, never here.
   SweepDeadQueues(SweepCause::kConnectionEnd);
 }
 
