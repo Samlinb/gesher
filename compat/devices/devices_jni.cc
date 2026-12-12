@@ -99,9 +99,12 @@ const JNINativeMethod gWindowsLocationMethods[] = {
 
 namespace cam = gesher::devices::camera;
 
-// One string per device: "id\tname\tWxH,WxH,...\tflags", flags a comma-separated
-// list of what the device really has: "af" when its focus runs automatically and
-// can be locked (camera_mf.h's Device::autofocus), else empty.
+// One string per device: "id\tname\tWxH@D/D2...,WxH@D,...\tflags": each size with D,
+// the shortest frame duration in nanoseconds of the fastest rate the device offers at it
+// (camera_mf.h's Device::min_frame_durations_ns), then its other rates' durations
+// (Device::frame_durations_ns; "@D" left out when no rate is stated); flags a comma-separated list of what the device really has: "af" when its
+// focus runs automatically and can be locked (camera_mf.h's Device::autofocus), else
+// empty.
 jobjectArray WindowsCamera_list(JNIEnv* env, jclass) {
   const std::vector<cam::Device>& devices = cam::List(nullptr);
   jclass string = env->FindClass("java/lang/String");
@@ -112,6 +115,14 @@ jobjectArray WindowsCamera_list(JNIEnv* env, jclass) {
     for (size_t k = 0; k < d.sizes.size(); ++k) {
       if (k > 0) line += ",";
       line += std::to_string(d.sizes[k].first) + "x" + std::to_string(d.sizes[k].second);
+      if (k < d.frame_durations_ns.size() && !d.frame_durations_ns[k].empty()) {
+        // Every rate the size is offered at, fastest first: "@D1/D2...".
+        for (size_t r = 0; r < d.frame_durations_ns[k].size(); ++r) {
+          line += (r == 0 ? "@" : "/") + std::to_string(d.frame_durations_ns[k][r]);
+        }
+      } else if (k < d.min_frame_durations_ns.size() && d.min_frame_durations_ns[k] > 0) {
+        line += "@" + std::to_string(d.min_frame_durations_ns[k]);
+      }
     }
     line += "\t";
     if (d.autofocus) line += "af";
@@ -127,7 +138,9 @@ jstring WindowsCamera_status(JNIEnv* env, jclass) {
   return env->NewStringUTF(status.c_str());
 }
 
-// Opens a device: a handle, or 0 with out[2] = the HRESULT; out[0..1] = the frame size.
+// Opens a device: a handle, or 0 with out[2] = the HRESULT; out[0..1] = the frame size,
+// out[3] (when there) the frame duration in ns of the rate it was configured at (0
+// unknown).
 jlong WindowsCamera_open(JNIEnv* env, jclass, jstring id, jint width, jint height,
                          jintArray out) {
   ScopedUtfChars chars(env, id);
@@ -135,15 +148,21 @@ jlong WindowsCamera_open(JNIEnv* env, jclass, jstring id, jint width, jint heigh
   HRESULT hr = S_OK;
   std::unique_ptr<cam::Capture> capture = cam::Open(chars.c_str(), width, height, &hr);
   if (capture) {
-    ALOGI("camera: opened %s at %dx%d through %s", chars.c_str(), capture->width,
-          capture->height, capture->via);
+    ALOGI("camera: opened %s at %dx%d through %s; frame duration %lld ns", chars.c_str(),
+          capture->width, capture->height, capture->via,
+          static_cast<long long>(capture->frame_duration_ns));
   } else {
     ALOGI("camera: opening %s failed: HRESULT 0x%08lX", chars.c_str(),
           static_cast<unsigned long>(hr));
   }
-  jint values[3] = {capture ? capture->width : 0, capture ? capture->height : 0,
-                    static_cast<jint>(hr)};
-  if (out != nullptr && env->GetArrayLength(out) >= 3) env->SetIntArrayRegion(out, 0, 3, values);
+  int64_t duration = capture ? capture->frame_duration_ns : 0;
+  jint values[4] = {capture ? capture->width : 0, capture ? capture->height : 0,
+                    static_cast<jint>(hr),
+                    duration > 0 && duration <= 0x7fffffff ? static_cast<jint>(duration) : 0};
+  if (out != nullptr) {
+    jsize n = env->GetArrayLength(out);
+    if (n >= 3) env->SetIntArrayRegion(out, 0, n >= 4 ? 4 : 3, values);
+  }
   return reinterpret_cast<jlong>(capture.release());
 }
 
@@ -178,6 +197,22 @@ void WindowsCamera_close(JNIEnv*, jclass, jlong handle) {
   LogCameraDeliveryTrace();
 }
 
+// Selects the rate for an AE target FPS range topping at `max_fps` (camera_mf.h's
+// Capture::SetRate): 0 or the HRESULT; out[0] = the frame duration (ns, 0 unknown),
+// out[1] = 1 when a rate at most `max_fps` exists.
+jint WindowsCamera_setRate(JNIEnv* env, jclass, jlong handle, jint max_fps, jintArray out) {
+  auto* capture = reinterpret_cast<cam::Capture*>(handle);
+  if (capture == nullptr) return E_INVALIDARG;
+  std::lock_guard<std::mutex> lock(capture->jni_read_mutex);
+  bool reachable = true;
+  HRESULT hr = capture->SetRate(max_fps, &reachable);
+  int64_t duration = capture->frame_duration_ns;
+  jint values[2] = {duration > 0 && duration <= 0x7fffffff ? static_cast<jint>(duration) : 0,
+                    reachable ? 1 : 0};
+  if (out != nullptr && env->GetArrayLength(out) >= 2) env->SetIntArrayRegion(out, 0, 2, values);
+  return static_cast<jint>(hr);
+}
+
 // Focus control (camera_mf.h's FocusOp): 0 or the failure's HRESULT; out[0..1] = the
 // lens position and the driver's flags afterwards.
 jint WindowsCamera_focus(JNIEnv* env, jclass, jlong handle, jint op, jintArray out) {
@@ -194,6 +229,7 @@ jint WindowsCamera_focus(JNIEnv* env, jclass, jlong handle, jint op, jintArray o
 
 const JNINativeMethod gWindowsCameraMethods[] = {
     {"nativeList", "()[Ljava/lang/String;", GESHER_JNI(WindowsCamera_list)},
+    {"nativeSetRate", "(JI[I)I", GESHER_JNI(WindowsCamera_setRate)},
     {"nativeStatus", "()Ljava/lang/String;", GESHER_JNI(WindowsCamera_status)},
     {"nativeOpen", "(Ljava/lang/String;II[I)J", GESHER_JNI(WindowsCamera_open)},
     {"nativeRead", "(J[B)I", GESHER_JNI(WindowsCamera_read)},

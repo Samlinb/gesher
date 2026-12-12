@@ -48,6 +48,11 @@ def main() -> None:
     has_open_wait = open_wait in source
     if has_open_wait:
         exact += '\n' + method(source, open_wait)
+    # Since #56 C01 a request's AE target FPS range selects the native rate.
+    rate = 'private void applyRequestedRate(Frame f)'
+    has_rate = rate in source
+    if has_rate:
+        exact += '\n' + method(source, rate)
     print('Camera2 capture dispatch production SHA256', hashlib.sha256(exact.encode()).hexdigest(), flush=True)
     fixture = (ROOT / 'tests/java-performance/Camera2CaptureDispatchHost.java.in').read_text(encoding='utf-8')
     if not has_open_wait:  # an older source: the fixture's open-wait checks are skipped
@@ -55,6 +60,7 @@ def main() -> None:
     fixture = fixture.replace('@PRODUCTION@', exact).replace('@SCAN_GATE@', str(not args.measure).lower())
     fixture = fixture.replace('@POST_CAPTURE_ERROR@', '4' if has_capture_failure else '3')
     fixture = fixture.replace('@OPEN_WAIT@', str(has_open_wait).lower())
+    fixture = fixture.replace('@RATE@', str(has_rate).lower())
     fixture = fixture.replace('@ADMITTED_TARGETS@', str('f.request.targets' in exact).lower())
     with tempfile.TemporaryDirectory(prefix='gesher-camera2-dispatch-') as temporary:
         work = Path(temporary)

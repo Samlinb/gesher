@@ -29,6 +29,8 @@ STUBS = {
 'android/util/Size.java': '''package android.util; public class Size {
  final int w,h; public Size(int w,int h){this.w=w;this.h=h;} public int getWidth(){return w;} public int getHeight(){return h;}
  public boolean equals(Object o){return o instanceof Size&&((Size)o).w==w&&((Size)o).h==h;} public int hashCode(){return w*31+h;} }''',
+'android/util/Range.java': '''package android.util; public final class Range<T> {
+ final T lower,upper; public Range(T l,T u){lower=l;upper=u;} public T getLower(){return lower;} public T getUpper(){return upper;} }''',
 'android/view/Surface.java': 'package android.view; public class Surface { public final int width, height; public Surface(){this(16,16);} public Surface(int width,int height){this.width=width;this.height=height;} }',
 'android/hardware/common/fmq/MQDescriptor.java': 'package android.hardware.common.fmq; public class MQDescriptor {}',
 'android/hardware/camera2/params/SessionConfiguration.java': '''package android.hardware.camera2.params; public class SessionConfiguration {
@@ -47,7 +49,8 @@ STUBS = {
   public int getRotation(){return ROTATION_0;}
  }''',
 'android/hardware/camera2/utils/SurfaceUtils.java': '''package android.hardware.camera2.utils; import android.view.Surface; import android.util.Size;
- public class SurfaceUtils {public static int getSurfaceFormat(Surface s){return 0x23;} public static Size getSurfaceSize(Surface s){return new Size(s.width,s.height);} }''',
+ public class SurfaceUtils {public static int getSurfaceFormat(Surface s){return 0x23;} public static Size getSurfaceSize(Surface s){return new Size(s.width,s.height);}
+ public static boolean isFlexibleConsumer(Surface s){return true;} }''',
 'android/hardware/camera2/utils/SubmitInfo.java': '''package android.hardware.camera2.utils; public class SubmitInfo {
  final int id; final long last; public SubmitInfo(int id,long last){this.id=id;this.last=last;}
  public int getRequestId(){return id;} public long getLastFrameNumber(){return last;} }''',
@@ -57,7 +60,7 @@ STUBS = {
 'android/hardware/camera2/CaptureResult.java': '''package android.hardware.camera2; public class CaptureResult {
  public static final Object SENSOR_TIMESTAMP=new Object(),SENSOR_EXPOSURE_TIME=new Object(),SENSOR_FRAME_DURATION=new Object(),REQUEST_PIPELINE_DEPTH=new Object(),CONTROL_AE_STATE=new Object(),CONTROL_AF_STATE=new Object(),CONTROL_AWB_STATE=new Object(),FLASH_STATE=new Object(),LENS_STATE=new Object(); }''',
 'android/hardware/camera2/CaptureRequest.java': '''package android.hardware.camera2; import android.hardware.camera2.impl.CameraMetadataNative;
- public class CaptureRequest { public static final Object JPEG_QUALITY=new Object(),CONTROL_AF_MODE=new Object(),CONTROL_AF_TRIGGER=new Object(); public long bytes=128; public int[] streams=new int[0],surfaces=new int[0];
+ public class CaptureRequest { public static final Object JPEG_QUALITY=new Object(),CONTROL_AF_MODE=new Object(),CONTROL_AF_TRIGGER=new Object(),CONTROL_AE_TARGET_FPS_RANGE=new Object(); public long bytes=128; public int[] streams=new int[0],surfaces=new int[0];
  public CameraMetadataNative getNativeCopy(){CameraMetadataNative.copies++;return new CameraMetadataNative(bytes);}
  public int[] getStreamIds(){return streams;} public int[] getSurfaceIds(){return surfaces;} }''',
 'android/hardware/camera2/impl/CameraMetadataNative.java': '''package android.hardware.camera2.impl;
@@ -105,6 +108,7 @@ STUBS = {
  } }''',
 'com/gesher/server/CameraService.java': '''package com.gesher.server; import android.hardware.camera2.impl.CameraMetadataNative;
  class CameraService {static final int HAL_BLOB=0x21,HAL_PRIVATE=0x22,HAL_YCBCR_420_888=0x23;static final long FRAME_DURATION_NS=33333333;
+ static final int MAX_PROCESSED_STREAMS=3,MAX_STALLING_STREAMS=1;
  static boolean supportsOutputFormat(int f){return f==HAL_YCBCR_420_888||f==HAL_PRIVATE||f==HAL_BLOB;}
  static void log(String s){} static CameraMetadataNative defaultRequest(WindowsCamera.Device d,int i){return new CameraMetadataNative();}
  static CameraMetadataNative characteristics(WindowsCamera.Device d){return new CameraMetadataNative();}
@@ -122,10 +126,11 @@ STUBS = {
  static int deliver(Surface s,byte[] a,int w,int h,long t,byte[] j){
  lastDelivery=s;Runnable hook=afterDelivery;if(hook!=null)hook.run();return OK;} }''',
 'com/gesher/server/WindowsCamera.java': '''package com.gesher.server;
- class WindowsCamera {static final class Device{final String id="host",name="explicit capture adapter";final boolean autofocus=false;}
+ class WindowsCamera {static final class Device{final String id="host",name="explicit capture adapter";final boolean autofocus=false;
+ boolean offers(android.util.Size s){return false;}}
  static final class OpenException extends Exception{} static volatile boolean failRead;static volatile int reads,closes;
  static volatile java.util.concurrent.CountDownLatch readEntered,readRelease;
- static final class Capture{final int width=16,height=16;boolean isFrame(){return false;}int read(byte[] b){synchronized(WindowsCamera.class){reads++;}
+ static final class Capture{final int width=16,height=16;final long frameDurationNs=0;int setFrameRate(int f){return 0;}boolean isFrame(){return false;}int read(byte[] b){synchronized(WindowsCamera.class){reads++;}
  java.util.concurrent.CountDownLatch gate=readRelease;if(gate!=null){readEntered.countDown();try{gate.await();}catch(InterruptedException e){throw new RuntimeException(e);}}
  return failRead?-1:0;}
  void close(){synchronized(WindowsCamera.class){closes++;}}}

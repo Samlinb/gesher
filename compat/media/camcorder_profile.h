@@ -10,6 +10,9 @@ namespace gesher::media {
 struct CameraSize {
   int width = 0;
   int height = 0;
+  // The whole frame rate the camera really delivers at this size (CameraService's
+  // camcorderProfileFrameRates); 0 when unknown (the recorder's 30 fps target then).
+  int max_fps = 0;
 };
 
 struct CamcorderProfileSpec {
@@ -38,8 +41,8 @@ struct CamcorderProfileSpec {
 // available. Returns false when `sizes` has no valid dimensions or `quality`
 // is not supported by this camera. A named quality resolves only to a size the
 // camera advertises (QUALITY_480P: 720x480, else 704x480, else 640x480). The
-// frame rate is the recorder's 30 fps target; Media Foundation's per-size camera
-// frame rate is not consulted (docs/media-api-inventory.md).
+// frame rate is the camera's real rate at that size (Media Foundation's fastest
+// type there, CameraSize::max_fps), else the recorder's 30 fps target.
 bool ResolveCamcorderProfile(const std::vector<CameraSize>& sizes,
                              int quality,
                              bool has_aac_encoder,

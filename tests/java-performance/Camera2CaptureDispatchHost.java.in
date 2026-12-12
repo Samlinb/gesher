@@ -6,6 +6,8 @@ import java.util.*;
 public final class Camera2CaptureDispatchHost {
     private static final boolean SCAN_GATE = @SCAN_GATE@;
     private static final boolean ADMITTED_TARGETS = @ADMITTED_TARGETS@;
+    /** A request's AE target FPS range selects the native rate (#56 C01). */
+    private static final boolean RATE = @RATE@;
     private static final List<String> EVENTS = new ArrayList<>();
     private static int checks;
     private static boolean record = true, openFails, readFails, deliverFails, closeFails;
@@ -24,6 +26,11 @@ public final class Camera2CaptureDispatchHost {
     private final Callbacks mCallbacks = new Callbacks();
     private WindowsCamera.Capture mCapture;
     private Size mCaptureFor;
+    private int mRateRequested, mRateFailed;
+    private static final int E_NOTIMPL = 0x80004001;
+    /** setFrameRate's next answers: failures (an HRESULT) or no rates (E_NOTIMPL). */
+    private static int rateFailures;
+    private static boolean rateNotImplemented;
     private boolean mDisconnected, mOpening;
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
 
@@ -40,6 +47,13 @@ public final class Camera2CaptureDispatchHost {
     }
     private static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
             int afState, boolean lensMoving) {
+        return settings;
+    }
+    private static long resultFrameDuration;
+
+    private static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
+            int afState, boolean lensMoving, long frameDurationNs) {
+        resultFrameDuration = frameDurationNs;
         return settings;
     }
     // Autofocus is outside this fixture: its cameras have fixed focus (AF INACTIVE).
@@ -112,9 +126,20 @@ public final class Camera2CaptureDispatchHost {
     }
     private static final class CameraMetadataNative {
         Byte quality = 81;
-        Byte get(Object key) { return quality; }
+        Range<Integer> range;
+        @SuppressWarnings("unchecked")
+        <T> T get(Object key) {
+            return (T) (key == CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE ? range : quality);
+        }
     }
-    private static final class CaptureRequest { static final Object JPEG_QUALITY = new Object(); }
+    private static final class CaptureRequest {
+        static final Object JPEG_QUALITY = new Object(), CONTROL_AE_TARGET_FPS_RANGE = new Object();
+    }
+    private static final class Range<T> {
+        final T lower, upper;
+        Range(T lower, T upper) { this.lower = lower; this.upper = upper; }
+        T getUpper() { return upper; }
+    }
     private static final class CaptureResultExtras {
         final long frame;
         final int stream;
@@ -150,11 +175,21 @@ public final class Camera2CaptureDispatchHost {
         static final class OpenException extends Exception {}
         static final class Capture {
             int width, height;
+            long frameDurationNs;
             int read(byte[] output) {
                 event("read:" + output.length);
                 if (readFails) { readFails = false; return -1; }
                 output[0] = 42;
                 return 0;
+            }
+            /** The fixture's modes: 60, 30 and 15 fps; below 15 unreachable. */
+            int setFrameRate(int maxFps) {
+                event("rate:" + maxFps);
+                if (rateNotImplemented) return E_NOTIMPL;
+                if (rateFailures > 0) { rateFailures--; return 0x80004005; }
+                int fps = maxFps >= 60 ? 60 : maxFps >= 30 ? 30 : 15;
+                frameDurationNs = 1_000_000_000L / fps;
+                return maxFps < 15 ? 1 : 0;
             }
             void close() {
                 event("close:" + width + "x" + height);
@@ -168,7 +203,8 @@ public final class Camera2CaptureDispatchHost {
             if (disconnectDuringOpen != null) {
                 synchronized (disconnectDuringOpen.mLock) { disconnectDuringOpen.mDisconnected = true; }
             }
-            Capture value = new Capture(); value.width = width; value.height = height; return value;
+            Capture value = new Capture(); value.width = width; value.height = height;
+            value.frameDurationNs = (long) width * height; return value;
         }
     }
     /** The image-picker setting off: every open is the fixture's camera. */
@@ -241,12 +277,67 @@ public final class Camera2CaptureDispatchHost {
     private void enqueue(long number) {
         frames.add(new Frame(new Request(mStreams), number));
     }
+    private void enqueue(long number, int minFps, int maxFps) {
+        Request request = new Request(mStreams);
+        request.settings.range = new Range<>(minFps, maxFps);
+        frames.add(new Frame(request, number));
+    }
+
+    /**
+     * A request's AE target FPS range selects the session size's native rate when its
+     * maximum changes (AOSP's external camera HAL): once per change, without reopening the
+     * device; results carry the selected rate; an unreachable rate is logged.
+     */
+    private static void requestedRates() {
+        if (!RATE) return;
+        Camera2CaptureDispatchHost f = fixture();
+        f.enqueue(0); f.enqueue(1, 15, 15); f.enqueue(2, 15, 15); f.enqueue(3, 30, 30);
+        f.enqueue(4, 15, 30); f.enqueue(5, 5, 5);
+        CameraService.lastLog = null;
+        f.captureFrames();
+        List<String> rates = new ArrayList<>();
+        for (String e : EVENTS) if (e.startsWith("rate:") || e.startsWith("open:") || e.startsWith("close:")) rates.add(e);
+        check(rates.equals(List.of("open:1280x720", "rate:15", "rate:30", "rate:5")),
+                "the rate switches once per range change, with no reopen: " + rates);
+        check(resultFrameDuration == 1_000_000_000L / 15,
+                "results carry the selected rate's frame duration");
+        check(CameraService.lastLog != null && CameraService.lastLog.contains("no rate at or below 5 fps"),
+                "an unreachable rate is logged");
+        f = fixture(); f.enqueue(0, 15, 15); f.captureFrames();
+        f.mCapture = null; f.enqueue(1, 15, 15); f.captureFrames();
+        rates.clear();
+        for (String e : EVENTS) if (e.startsWith("rate:") || e.startsWith("open:")) rates.add(e);
+        check(rates.equals(List.of("open:1280x720", "rate:15", "open:1280x720", "rate:15")),
+                "a reopened device (at its fastest rate) applies the range again: " + rates);
+
+        // A failed switch leaves the range unapplied: the next frame retries it, logged once.
+        f = fixture(); rateFailures = 2; CameraService.lastLog = null;
+        f.enqueue(0, 15, 15); f.enqueue(1, 15, 15); f.enqueue(2, 15, 15); f.enqueue(3, 15, 15);
+        f.captureFrames();
+        rates.clear();
+        for (String e : EVENTS) if (e.startsWith("rate:")) rates.add(e);
+        check(rates.equals(List.of("rate:15", "rate:15", "rate:15")),
+                "a failed switch is retried until it succeeds, then not again: " + rates);
+        check(CameraService.lastLog != null && CameraService.lastLog.contains("selecting 15 fps"),
+                "the failure is logged");
+        rateFailures = 0;
+
+        // E_NOTIMPL (nothing to choose): a no-op, not retried and not logged.
+        f = fixture(); rateNotImplemented = true; CameraService.lastLog = null;
+        f.enqueue(0, 15, 15); f.enqueue(1, 15, 15); f.captureFrames();
+        rates.clear();
+        for (String e : EVENTS) if (e.startsWith("rate:")) rates.add(e);
+        check(rates.equals(List.of("rate:15")) && !String.valueOf(CameraService.lastLog).contains("fps"),
+                "E_NOTIMPL is a silent no-op: " + rates + " " + CameraService.lastLog);
+        rateNotImplemented = false;
+    }
 
     private static void behavior() {
         Camera2CaptureDispatchHost f = fixture(); f.captureFrames();
         check(opens == 0, "idle loop does not open camera"); events();
         f.enqueue(0); f.enqueue(1); f.captureFrames();
         check(opens == 1 && openWidth == 1280 && openHeight == 720, "largest configured stream chosen once");
+        check(resultFrameDuration == 1280L * 720, "results carry the session mode's frame duration");
         events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "jpeg:320x240:81",
                 "deliver:2:3", "result:0", "read:1382400", "started:1", "deliver:10:raw",
                 "jpeg:320x240:81", "deliver:2:3", "result:1");
@@ -375,7 +466,7 @@ public final class Camera2CaptureDispatchHost {
     }
 
     public static void main(String[] args) throws Exception {
-        behavior(); measurement(); openWait(); failedCloseEndsOpen();
+        behavior(); requestedRates(); measurement(); openWait(); failedCloseEndsOpen();
         System.out.println("Camera2 capture dispatch checks passed: " + checks);
     }
 }

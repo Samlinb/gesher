@@ -16,6 +16,7 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.MandatoryStreamCombination;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
@@ -28,6 +29,7 @@ import android.os.HandlerThread;
 import android.provider.MediaStore;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -131,6 +133,16 @@ final class CameraSteps {
                 + ", level " + c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
                 + ", YUV_420_888 " + Arrays.toString(map.getOutputSizes(ImageFormat.YUV_420_888))
                 + ", JPEG " + Arrays.toString(map.getOutputSizes(ImageFormat.JPEG)));
+        StringBuilder durations = new StringBuilder();
+        for (android.util.Size s : map.getOutputSizes(ImageFormat.YUV_420_888)) {
+            if (durations.length() > 0) durations.append(", ");
+            durations.append(s).append(' ')
+                    .append(map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, s));
+        }
+        Report.line("camera: " + id + " min frame durations " + durations
+                + ", AE target FPS ranges " + Arrays.toString(
+                        c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES))
+                + ", physical camera ids " + c.getPhysicalCameraIds());
 
         // The outputs: a preview into a YUV reader, stills into a JPEG reader (smaller: scaled).
         ImageReader preview = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 4);
@@ -195,6 +207,7 @@ final class CameraSteps {
             Report.line("camera: done");
             return;
         }
+        sessionCapabilities(device[0], c);
         CameraCaptureSession[] session = new CameraCaptureSession[1];
         SessionConfiguration config = new SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
@@ -278,6 +291,70 @@ final class CameraSteps {
         still.close();
         Report.line("camera: done");
         mThread.quitSafely();
+    }
+
+    /**
+     * The open camera's support query over each of Android's mandatory stream combinations
+     * for its characteristics (real ImageReaders at the combination's sizes), and over one
+     * session with more outputs than REQUEST_MAX_NUM_OUTPUT_STREAMS.
+     */
+    private void sessionCapabilities(CameraDevice device, CameraCharacteristics c) {
+        MandatoryStreamCombination[] combinations =
+                c.get(CameraCharacteristics.SCALER_MANDATORY_STREAM_COMBINATIONS);
+        int supported = 0, total = combinations == null ? 0 : combinations.length;
+        List<String> refused = new ArrayList<>();
+        try {
+            for (int i = 0; i < total; i++) {
+                List<ImageReader> readers = new ArrayList<>();
+                List<OutputConfiguration> outputs = new ArrayList<>();
+                try {
+                    for (MandatoryStreamCombination.MandatoryStreamInformation stream
+                            : combinations[i].getStreamsInformation()) {
+                        android.util.Size size = stream.getAvailableSizes().get(0);
+                        ImageReader r = ImageReader.newInstance(size.getWidth(),
+                                size.getHeight(), stream.getFormat(), 2);
+                        readers.add(r);
+                        outputs.add(new OutputConfiguration(r.getSurface()));
+                    }
+                    if (device.isSessionConfigurationSupported(session(outputs))) {
+                        ++supported;
+                    } else {
+                        refused.add(combinations[i].getDescription().toString());
+                    }
+                } finally {
+                    for (ImageReader r : readers) r.close();
+                }
+            }
+            List<ImageReader> four = new ArrayList<>();
+            List<OutputConfiguration> outputs = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                ImageReader r = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 2);
+                four.add(r);
+                outputs.add(new OutputConfiguration(r.getSurface()));
+            }
+            boolean fourSupported = device.isSessionConfigurationSupported(session(outputs));
+            for (ImageReader r : four) r.close();
+            Report.line("camera: mandatory stream combinations all supported: "
+                    + (total > 0 && supported == total) + " (" + supported + " of " + total
+                    + (refused.isEmpty() ? "" : "; refused " + refused) + "), four YUV outputs "
+                    + "supported: " + fourSupported);
+        } catch (CameraAccessException | RuntimeException e) {
+            Report.line("camera: mandatory stream combinations failed: " + e);
+        }
+    }
+
+    private SessionConfiguration session(List<OutputConfiguration> outputs) {
+        return new SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs,
+                mExecutor, new CameraCaptureSession.StateCallback() {
+                    @Override
+                    public void onConfigured(CameraCaptureSession s) {
+                        s.close();
+                    }
+
+                    @Override
+                    public void onConfigureFailed(CameraCaptureSession s) {
+                    }
+                });
     }
 
     @SuppressWarnings("deprecation")
