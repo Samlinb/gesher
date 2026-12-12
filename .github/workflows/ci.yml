@@ -606,6 +606,11 @@ jobs:
           python3 tools/test_device_identity.py --sanitize
           python3 tools/test_bionic_signal_masks.py --sanitize
           python3 tools/test_socket_control_contract.py --sanitize
+          python3 tools/test_named_stream_slots.py --sanitize
+          python3 tools/test_named_stream_io.py --sanitize
+          python3 tools/test_named_recvfrom.py --sanitize
+          python3 tools/test_binder_startup.py
+          python3 tools/test_named_sweep_snapshot.py
           python3 tools/test_socket_timeout_contracts.py --sanitize --linux-reference
           python3 tools/test_unix_seqpacket_reference.py --sanitize
           python3 tools/test_record_lock_wait_reference.py --sanitize

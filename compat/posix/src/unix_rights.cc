@@ -1,5 +1,6 @@
-// gesher-base: SCM_RIGHTS on Gesher's AF_UNIX socketpairs, through binderd's
-// descriptor broker (ADR 0088 section 3; binder_wire.h has the protocol).
+// gesher-base: SCM_RIGHTS on Gesher's AF_UNIX socketpairs and named stream
+// connections, through binderd's descriptor broker (ADR 0088 section 3;
+// binder_wire.h has the protocol).
 //
 // A sender deposits the Windows handles behind its descriptors with the broker
 // and gets a token; a datagram carries the token in its header
@@ -17,6 +18,12 @@
 // (ETOOMANYREFS). When the last handle of a receiving end closes, what waits
 // for it is released (RetireStream, and for datagrams winsock.cc's close):
 // descriptors a closed socket can never receive do not stay open in binderd.
+//
+// A stream connection's ends are known by slots: a socketpair end by its
+// loopback port, an end of a named (filesystem) connection by a slot the
+// broker allocates (NamedStreamSlots). A Gesher client binds a hidden name
+// (the broker's prefix, HiddenNamePrefix, and random digits) before it
+// connects, which names the connection at both ends.
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
@@ -24,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <gesher/file_description.h>
 
 #include <mutex>
@@ -98,6 +106,8 @@ std::string Device() {
 // One connection per process, one request at a time.
 std::mutex g_mutex;
 HANDLE g_pipe = INVALID_HANDLE_VALUE;
+// The prefix of hidden names (the broker's hello); g_mutex held.
+std::string g_hidden_prefix;
 
 HANDLE Connect() {
   const std::string device = Device();
@@ -119,14 +129,21 @@ HANDLE Connect() {
   hello.Put<uint32_t>(wire::kRightsVersion);
   const uint32_t len = static_cast<uint32_t>(hello.bytes.size() - 4);
   memcpy(hello.bytes.data(), &len, 4);
-  uint32_t reply_len = 0;
+  uint32_t reply_len = 0, prefix_len = 0;
   int32_t status = -1;
   if (!WriteExact(pipe, hello.bytes.data(), hello.bytes.size()) ||
-      !ReadExact(pipe, &reply_len, 4) || reply_len != 4 || !ReadExact(pipe, &status, 4) ||
-      status != 0) {
+      !ReadExact(pipe, &reply_len, 4) || reply_len < 8 || reply_len > 8 + 4096 ||
+      !ReadExact(pipe, &status, 4) || !ReadExact(pipe, &prefix_len, 4) ||
+      prefix_len != reply_len - 8 || status != 0) {
     CloseHandle(pipe);
     return INVALID_HANDLE_VALUE;
   }
+  std::string prefix(prefix_len, '\0');
+  if (prefix_len != 0 && !ReadExact(pipe, prefix.data(), prefix_len)) {
+    CloseHandle(pipe);
+    return INVALID_HANDLE_VALUE;
+  }
+  g_hidden_prefix = prefix;
   return pipe;
 }
 
@@ -251,7 +268,7 @@ void* MapBrokerSection(const wchar_t* prefix, DWORD access, size_t size) {
 
 volatile LONG64* Doorbell() {
   static volatile LONG64* doorbell = static_cast<volatile LONG64*>(MapBrokerSection(
-      wire::kRightsDoorbellPrefix, FILE_MAP_READ, wire::kRightsDoorbellSlots * sizeof(LONG64)));
+      wire::kRightsDoorbellPrefix, FILE_MAP_READ, wire::kRightsSlots * sizeof(LONG64)));
   return doorbell;
 }
 
@@ -259,20 +276,22 @@ volatile wire::StreamPositions* Positions() {
   static volatile wire::StreamPositions* positions =
       static_cast<volatile wire::StreamPositions*>(MapBrokerSection(
           wire::kStreamPositionsPrefix, FILE_MAP_READ | FILE_MAP_WRITE,
-          wire::kRightsDoorbellSlots * sizeof(wire::StreamPositions)));
+          wire::kRightsSlots * sizeof(wire::StreamPositions)));
   return positions;
 }
 
-volatile LONG64* PositionOf(uint16_t port, bool sent) {
+volatile LONG64* PositionOf(uint32_t slot, bool sent) {
   volatile wire::StreamPositions* positions = Positions();
-  if (positions == nullptr) return nullptr;
-  return reinterpret_cast<volatile LONG64*>(sent ? &positions[port].sent
-                                                 : &positions[port].received);
+  if (positions == nullptr || slot >= wire::kRightsSlots) return nullptr;
+  return reinterpret_cast<volatile LONG64*>(sent ? &positions[slot].sent
+                                                 : &positions[slot].received);
 }
 
-volatile LONG64* RetiredOf(uint16_t port) {
+volatile LONG64* RetiredOf(uint32_t slot) {
   volatile wire::StreamPositions* positions = Positions();
-  return positions != nullptr ? reinterpret_cast<volatile LONG64*>(&positions[port].retired) : nullptr;
+  return positions != nullptr && slot < wire::kRightsSlots
+             ? reinterpret_cast<volatile LONG64*>(&positions[slot].retired)
+             : nullptr;
 }
 
 // A take or retire of a stream queue: its groups below `limit`, into `fds`
@@ -311,13 +330,13 @@ void StartStream(uint16_t port) {
   if (volatile LONG64* retired = RetiredOf(port)) InterlockedExchange64(retired, 0);
 }
 
-uint64_t StreamPosition(uint16_t port, bool sent) {
-  volatile LONG64* p = PositionOf(port, sent);
+uint64_t StreamPosition(uint32_t slot, bool sent) {
+  volatile LONG64* p = PositionOf(slot, sent);
   return p != nullptr ? static_cast<uint64_t>(*p) : 0;
 }
 
-uint64_t AdvanceStream(uint16_t port, bool sent, uint64_t bytes) {
-  volatile LONG64* p = PositionOf(port, sent);
+uint64_t AdvanceStream(uint32_t slot, bool sent, uint64_t bytes) {
+  volatile LONG64* p = PositionOf(slot, sent);
   if (p == nullptr) return 0;
   return static_cast<uint64_t>(InterlockedExchangeAdd64(p, static_cast<LONG64>(bytes))) + bytes;
 }
@@ -430,9 +449,9 @@ bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t*
   return true;
 }
 
-void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket) {
+void RetireStream(uint32_t slot, uint64_t queue, uintptr_t socket) {
   const int saved = errno;
-  volatile LONG64* retired = RetiredOf(port);
+  volatile LONG64* retired = RetiredOf(slot);
   if (retired != nullptr) {
     // First the mark, which the broker reads under its queue lock: a deposit
     // it accepts after this retire would otherwise wait forever.
@@ -452,11 +471,75 @@ void CancelRights(const ws::RightsToken& token) {
   Call(request, &reply);
 }
 
-bool RightsDue(uint16_t port, uint64_t end) {
+bool RightsDue(uint32_t slot, uint64_t end) {
   volatile LONG64* doorbell = Doorbell();
-  if (doorbell == nullptr) return false;
-  const uint64_t slot = static_cast<uint64_t>(doorbell[port]);
-  return slot != 0 && slot - 1 < end;
+  if (doorbell == nullptr || slot >= wire::kRightsSlots) return false;
+  const uint64_t lowest = static_cast<uint64_t>(doorbell[slot]);
+  return lowest != 0 && lowest - 1 < end;
+}
+
+std::string HiddenNamePrefix() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_pipe == INVALID_HANDLE_VALUE) g_pipe = Connect();
+  return g_pipe != INVALID_HANDLE_VALUE ? g_hidden_prefix : std::string();
+}
+
+bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer) {
+  Request request;
+  request.Put<uint32_t>(wire::kRightsNamed);
+  request.Put<uint64_t>(socket);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  Reply reply;
+  int32_t status;
+  if (!Call(request, &reply)) return false;
+  if (!reply.Get(&status) || !reply.Get(local) || !reply.Get(peer)) return errno = EIO, false;
+  if (status != 0) return errno = -status, false;
+  if (*local < wire::kNamedSlotBase || *local >= wire::kRightsSlots || *peer < wire::kNamedSlotBase ||
+      *peer >= wire::kRightsSlots || *local == *peer) {
+    return errno = EIO, false;
+  }
+  return true;
+}
+
+bool IsHiddenUnixName(const ws::Address& address) {
+  if (address.family != ws::Family::kUnix || address.data_len == 0) return false;
+  const char* path = reinterpret_cast<const char*>(address.data);
+  const size_t length = strnlen(path, address.data_len);
+  if (length <= wire::kHiddenNameDigits) return false;
+  const size_t prefix = length - wire::kHiddenNameDigits;
+  for (size_t i = prefix; i < length; ++i) {
+    const char c = path[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  const std::string hidden = HiddenNamePrefix();
+  return !hidden.empty() && hidden.size() == prefix && memcmp(hidden.data(), path, prefix) == 0;
+}
+
+bool NewHiddenName(ws::Address* address) {
+  std::string path = HiddenNamePrefix();
+  if (path.empty()) return errno = EOPNOTSUPP, false;
+  uint8_t random[wire::kHiddenNameDigits / 2];
+  if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    return errno = EIO, false;
+  static const char kDigits[] = "0123456789abcdef";
+  for (uint8_t b : random) {
+    path += kDigits[b >> 4];
+    path += kDigits[b & 15];
+  }
+  if (path.size() + 1 > sizeof(address->data) || path.size() >= 108) return errno = ENAMETOOLONG, false;
+  *address = {};
+  address->family = ws::Family::kUnix;
+  memcpy(address->data, path.data(), path.size());
+  address->data_len = path.size() + 1;
+  return true;
+}
+
+void RemoveHiddenName(const ws::Address& address) {
+  if (!IsHiddenUnixName(address)) return;
+  const int saved = errno;
+  const char* path = reinterpret_cast<const char*>(address.data);
+  DeleteFileA(std::string(path, strnlen(path, address.data_len)).c_str());
+  errno = saved;
 }
 
 }  // namespace gesher

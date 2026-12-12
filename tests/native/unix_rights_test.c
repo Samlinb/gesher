@@ -9,7 +9,10 @@
 // to another descriptor, and a read ends after the bytes sent with them (N43).
 // Descriptors queued for an end are released when its last reference closes,
 // also while the end itself is in flight; a sender over its RLIMIT_NOFILE of
-// descriptors in flight gets ETOOMANYREFS (N43).
+// descriptors in flight gets ETOOMANYREFS (N43). The stream tests run again
+// on named (filesystem) AF_UNIX connections, which carry descriptors the same
+// way once Gesher's client bound its hidden name (N43): the client and the
+// accepted end report unnamed addresses, as a Linux client that bound none.
 // Built by native-libs.yml as unix_rights_test.so; elf_load_test calls
 // gesher_selftest().
 #define _GNU_SOURCE 1
@@ -25,14 +28,52 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 static int failures;
+// Set while the stream tests run on named connections: checks say "named: ".
+static int named_streams;
 
 static void check(const char* what, int ok) {
-  printf("  %-64s %s\n", what, ok ? "ok" : "FAIL");
+  printf("  %s%-64s %s\n", named_streams ? "named: " : "", what, ok ? "ok" : "FAIL");
+  fflush(stdout);
   if (!ok) ++failures;
+}
+
+// A connected named (filesystem) AF_UNIX stream connection: sv[0] the client,
+// sv[1] the end accepted from a listener at a fresh path in the current
+// directory (the listener and its path are gone again on return).
+static int named_pair(int sv[2]) {
+  static int serial;
+  struct sockaddr_un address;
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "gesher-rights-%d-%d.sock", (int)getpid(), ++serial);
+  unlink(address.sun_path);
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  sv[0] = socket(AF_UNIX, SOCK_STREAM, 0);
+  sv[1] = -1;
+  if (listener >= 0 && sv[0] >= 0 &&
+      bind(listener, (struct sockaddr*)&address, sizeof(address)) == 0 && listen(listener, 4) == 0 &&
+      connect(sv[0], (struct sockaddr*)&address, sizeof(address)) == 0) {
+    sv[1] = accept(listener, NULL, NULL);
+  }
+  if (listener >= 0) close(listener);
+  unlink(address.sun_path);
+  if (sv[1] < 0) {
+    if (sv[0] >= 0) close(sv[0]);
+    return -1;
+  }
+  return 0;
+}
+
+// A stream connection of `type` for the tests: a socketpair, or while
+// named_streams is set, a named connection for SOCK_STREAM.
+static int stream_pair(int type, int sv[2]) {
+  if (named_streams && type == SOCK_STREAM) return named_pair(sv);
+  return socketpair(AF_UNIX, type, 0, sv);
 }
 
 static ssize_t send_fds(int fd, const char* data, size_t size, const int* fds, size_t count) {
@@ -244,7 +285,7 @@ static void test_discard(void) {
 // holds after the receiving end has moved to another descriptor.
 static void test_stream_order(void) {
   int sv[2];
-  check("stream order: SOCK_STREAM pair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  check("stream order: SOCK_STREAM pair", stream_pair(SOCK_STREAM, sv) == 0);
   int pipefd[2];
   check("pipe", pipe(pipefd) == 0);
   char buf[16];
@@ -312,7 +353,7 @@ static void test_stream_order(void) {
 // without descriptors join it.
 static void test_stream_boundaries(void) {
   int sv[2], pipefd[2];
-  check("boundaries: SOCK_STREAM pair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  check("boundaries: SOCK_STREAM pair", stream_pair(SOCK_STREAM, sv) == 0);
   check("boundaries: pipe", pipe(pipefd) == 0);
   char buf[32];
   int got[8];
@@ -383,7 +424,7 @@ static void test_receiver_close(int type, const char* name) {
   char what[128];
   int sv[2], pipefd[2];
   snprintf(what, sizeof(what), "receiver close %s: socketpair and pipe", name);
-  check(what, socketpair(AF_UNIX, type, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0);
+  check(what, stream_pair(type, sv) == 0 && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0);
   const int alias = dup(sv[1]);
   snprintf(what, sizeof(what), "receiver close %s: queue the pipe's sole writer", name);
   check(what, alias >= 0 && send_fds(sv[0], "q", 1, &pipefd[1], 1) == 1);
@@ -415,7 +456,7 @@ static void test_receiver_in_flight(int type, const char* name) {
   char what[128];
   int sv[2], carrier[2], pipefd[2];
   snprintf(what, sizeof(what), "in flight %s: pairs and pipe", name);
-  check(what, socketpair(AF_UNIX, type, 0, sv) == 0 &&
+  check(what, stream_pair(type, sv) == 0 &&
                   socketpair(AF_UNIX, SOCK_STREAM, 0, carrier) == 0 &&
                   pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0);
   snprintf(what, sizeof(what), "in flight %s: queue the writer, then send the receiver", name);
@@ -483,7 +524,7 @@ static double now_seconds(void) {
 static void test_linger(int linger_seconds) {
   char what[128];
   int sv[2], pipefd[2];
-  check("linger: SOCK_STREAM pair and pipe", socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pipefd) == 0);
+  check("linger: SOCK_STREAM pair and pipe", stream_pair(SOCK_STREAM, sv) == 0 && pipe(pipefd) == 0);
   struct linger set = {1, linger_seconds}, got = {0, 0};
   socklen_t len = sizeof(got);
   snprintf(what, sizeof(what), "linger {1,%d}: set on both ends and reported", linger_seconds);
@@ -593,6 +634,115 @@ static void test_peek_rights(int type, const char* name) {
   close(sv[1]);
 }
 
+// Named connections (N43): the client's hidden name is no name (getsockname of
+// the client, getpeername and accept's address of the accepted end report an
+// unnamed AF_UNIX address, as Linux does for a client that bound none);
+// descriptors travel both ways; a client that bound a name of its own keeps
+// it, and its connection still refuses SCM_RIGHTS (EOPNOTSUPP).
+static void test_named_connection(void) {
+  struct sockaddr_un address, name;
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "gesher-named-%d.sock", (int)getpid());
+  unlink(address.sun_path);
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int client = socket(AF_UNIX, SOCK_STREAM, 0);
+  check("named: listener and client",
+        listener >= 0 && client >= 0 && bind(listener, (struct sockaddr*)&address, sizeof(address)) == 0 &&
+            listen(listener, 4) == 0);
+  check("named: connect", connect(client, (struct sockaddr*)&address, sizeof(address)) == 0);
+  memset(&name, 0x55, sizeof(name));
+  socklen_t len = sizeof(name);
+  const int server = accept(listener, (struct sockaddr*)&name, &len);
+  check("named: accept reports an unnamed peer",
+        server >= 0 && len == sizeof(sa_family_t) && name.sun_family == AF_UNIX);
+  len = sizeof(name);
+  check("named: the client is unnamed (getsockname)",
+        getsockname(client, (struct sockaddr*)&name, &len) == 0 && len == sizeof(sa_family_t) &&
+            name.sun_family == AF_UNIX);
+  len = sizeof(name);
+  check("named: so is the accepted end's peer (getpeername)",
+        getpeername(server, (struct sockaddr*)&name, &len) == 0 && len == sizeof(sa_family_t));
+  len = sizeof(name);
+  memset(&name, 0, sizeof(name));
+  check("named: the client's peer is the listener's path",
+        getpeername(client, (struct sockaddr*)&name, &len) == 0 && len > sizeof(sa_family_t) &&
+            strcmp(name.sun_path, address.sun_path) == 0);
+  // An unbound sender contributes no source address to a received message
+  // (Linux unix_copy_addr); its hidden Windows name must not become one.
+  struct sockaddr_un unchanged;
+  memset(&name, 0x55, sizeof(name));
+  memcpy(&unchanged, &name, sizeof(name));
+  len = sizeof(name);
+  char byte = 0;
+  check("named: recvfrom has no source address and leaves its buffer untouched",
+        send(client, "a", 1, 0) == 1 &&
+            recvfrom(server, &byte, 1, 0, (struct sockaddr*)&name, &len) == 1 && byte == 'a' && len == 0 &&
+            memcmp(&name, &unchanged, sizeof(name)) == 0);
+  memset(&name, 0, sizeof(name));
+  len = sizeof(name);
+  check("named: recvfrom at the client reports the listener's source path",
+        send(server, "b", 1, 0) == 1 &&
+            recvfrom(client, &byte, 1, 0, (struct sockaddr*)&name, &len) == 1 && byte == 'b' &&
+            len > sizeof(sa_family_t) && name.sun_family == AF_UNIX &&
+            strcmp(name.sun_path, address.sun_path) == 0);
+  int pipefd[2];
+  check("named: pipe", pipe(pipefd) == 0);
+  char buf[8];
+  int got[4];
+  size_t count = 0;
+  int flags = 0;
+  check("named: client to server, a byte with a descriptor", send_fds(client, "c", 1, &pipefd[1], 1) == 1);
+  ssize_t n = recv_fds(server, buf, sizeof(buf), got, 4, &count, &flags);
+  check("named: the server gets the byte and the descriptor", n == 1 && buf[0] == 'c' && count == 1);
+  check("named: the received writer writes to the same pipe",
+        count == 1 && write(got[0], "1", 1) == 1 && read(pipefd[0], buf, 1) == 1 && buf[0] == '1');
+  close_all(got, count);
+  check("named: server to client, a byte with a descriptor", send_fds(server, "s", 1, &pipefd[1], 1) == 1);
+  n = recv_fds(client, buf, sizeof(buf), got, 4, &count, &flags);
+  check("named: the client gets the byte and the descriptor", n == 1 && buf[0] == 's' && count == 1);
+  close_all(got, count);
+  memset(&name, 0x55, sizeof(name));
+  memcpy(&unchanged, &name, sizeof(name));
+  len = sizeof(name);
+  check("named: recvfrom at EOF has no source address and leaves its buffer untouched",
+        shutdown(server, SHUT_WR) == 0 &&
+            recvfrom(client, &byte, 1, 0, (struct sockaddr*)&name, &len) == 0 && len == 0 &&
+            memcmp(&name, &unchanged, sizeof(name)) == 0);
+  close(server);
+  close(client);
+
+  // A client bound to a name of its own: that name is its, and the
+  // connection carries no descriptors.
+  char own[64];
+  snprintf(own, sizeof(own), "gesher-named-own-%d.sock", (int)getpid());
+  struct sockaddr_un bound;
+  memset(&bound, 0, sizeof(bound));
+  bound.sun_family = AF_UNIX;
+  strcpy(bound.sun_path, own);
+  unlink(own);
+  const int self = socket(AF_UNIX, SOCK_STREAM, 0);
+  check("named: a client bound to its own name connects",
+        self >= 0 && bind(self, (struct sockaddr*)&bound, sizeof(bound)) == 0 &&
+            connect(self, (struct sockaddr*)&address, sizeof(address)) == 0);
+  const int accepted = accept(listener, NULL, NULL);
+  len = sizeof(name);
+  memset(&name, 0, sizeof(name));
+  check("named: its accepted end's peer is that name",
+        accepted >= 0 && getpeername(accepted, (struct sockaddr*)&name, &len) == 0 &&
+            strcmp(name.sun_path, own) == 0);
+  errno = 0;
+  check("named: SCM_RIGHTS on its connection is EOPNOTSUPP",
+        send_fds(self, "o", 1, &pipefd[1], 1) < 0 && errno == EOPNOTSUPP);
+  if (accepted >= 0) close(accepted);
+  if (self >= 0) close(self);
+  unlink(own);
+  close(pipefd[0]);
+  close(pipefd[1]);
+  close(listener);
+  unlink(address.sun_path);
+}
+
 int gesher_selftest(void) {
   printf("unix_rights: SCM_RIGHTS through the descriptor broker\n");
   const char* device = getenv("GESHER_BINDER");
@@ -607,6 +757,15 @@ int gesher_selftest(void) {
           send_fds(sv[0], "x", 1, &pipefd[1], 1) < 0 && errno == EOPNOTSUPP);
     check("no broker: nothing was sent",
           recv(sv[1], buf, sizeof(buf), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    int named[2];
+    check("no broker: a named connection", named_pair(named) == 0);
+    errno = 0;
+    check("no broker: SCM_RIGHTS on it fails with EOPNOTSUPP",
+          send_fds(named[0], "x", 1, &pipefd[1], 1) < 0 && errno == EOPNOTSUPP);
+    check("no broker: bytes still pass on it",
+          send(named[0], "y", 1, 0) == 1 && recv(named[1], buf, sizeof(buf), 0) == 1 && buf[0] == 'y');
+    close(named[0]);
+    close(named[1]);
     if (failures == 0) printf("unix_rights: all passed (without a broker)\n");
     else printf("unix_rights: %d check(s) failed\n", failures);
     fflush(stdout);
@@ -629,6 +788,15 @@ int gesher_selftest(void) {
   test_linger(0);
   test_linger(5);
   test_release_chain();
+  test_named_connection();
+  named_streams = 1;
+  test_stream_order();
+  test_stream_boundaries();
+  test_receiver_close(SOCK_STREAM, "SOCK_STREAM");
+  test_receiver_in_flight(SOCK_STREAM, "SOCK_STREAM");
+  test_linger(0);
+  test_linger(5);
+  named_streams = 0;
   if (failures == 0) printf("unix_rights: all passed\n");
   else printf("unix_rights: %d check(s) failed\n", failures);
   fflush(stdout);

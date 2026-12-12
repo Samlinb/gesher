@@ -171,7 +171,9 @@ Check 'native libs: AF_UNIX socketpair credentials (SO_PEERCRED, SO_PASSCRED, SC
 # SCM_RIGHTS (ADR 0088 phase 2): pipes, memfds and sockets sent on SOCK_SEQPACKET
 # and SOCK_STREAM pairs through a binderd of the test's own, and without one. On
 # a SOCK_STREAM pair descriptors come with the read that returns the first byte
-# sent with them, never before it, also after the receiving end has moved.
+# sent with them, never before it, also after the receiving end has moved. The
+# stream cases run again on named (filesystem) connections (N43), whose hidden
+# client name reads as unnamed.
 Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
   $device = 'rights-' + [guid]::NewGuid().ToString('N')
   $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
@@ -179,23 +181,33 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
     Start-Sleep -Milliseconds 500
     $env:GESHER_BINDER = $device
     & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
+    $withBrokerExit = $LASTEXITCODE
   } finally {
     Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
     Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
   }
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
+  $withoutBrokerExit = $LASTEXITCODE
+  # Both runs must pass; the second run must not hide a broker-backed failure.
+  $global:LASTEXITCODE = if ($withBrokerExit -ne 0) { $withBrokerExit } else { $withoutBrokerExit }
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'one read gets the first message and only its descriptor',
     'receiver close SOCK_STREAM: the last receiver close releases it (EOF)',
     'in flight SOCK_DGRAM: the carrier''s close releases the receiver and it',
     'quota: then sendmsg fails with ETOOMANYREFS',
+    'named: the client is unnamed (getsockname)', 'named: the server gets the byte and the descriptor',
+    'named: one read gets the first message and only its descriptor',
+    'named: receiver close SOCK_STREAM: the last receiver close releases it (EOF)',
+    'no broker: SCM_RIGHTS on it fails with EOPNOTSUPP',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
 
 # SCM_RIGHTS between real separate processes (#56 N43): a receiving end in a
 # child gets what was queued for it, or, closed there unread, releases it (a
 # pipe whose sole writer waited reaches end of file); the in-flight quota is
 # each sending process's own; a process holding no end of a stream connection
-# can neither take from, bound nor deposit into its queue.
+# can neither take from, bound nor deposit into its queue; receivers killed
+# together are released by the broker's deferred sweep. The same on named
+# connections between a client and a server process (N43).
 Check 'native libs: SCM_RIGHTS between processes: receiver close, per-sender quota, authenticated stream queues' {
   $device = 'rights-processes-' + [guid]::NewGuid().ToString('N')
   $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
@@ -207,7 +219,9 @@ Check 'native libs: SCM_RIGHTS between processes: receiver close, per-sender quo
     Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
     Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
   }
-} @('unix rights processes: ', ' checks, 0 failures')
+} @('named connect: the client''s byte and descriptor arrive',
+    'killed together: so is the second one''s, by the sweep due after it',
+    'unix rights processes: ', ' checks, 0 failures')
 
 # AF_UNIX SOCK_SEQPACKET pairs (N44, tests/native/unix_seqpacket_contract.inc,
 # which the Linux reference also runs): reliable ordered records, EAGAIN and

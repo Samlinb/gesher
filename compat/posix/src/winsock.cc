@@ -452,6 +452,7 @@ int BindInterface(Socket s, uint32_t ifindex) {
 namespace {
 void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description);  // AF_UNIX SOCK_SEQPACKET (N44)
 bool SeqpacketLastHolder(Socket s);
+ULONG HandleCount(Socket s);
 void UnixDatagramBeforeClose(Socket s);
 
 // The last handle of an AF_UNIX pair end closes (N43): descriptors queued for
@@ -460,14 +461,27 @@ void UnixDatagramBeforeClose(Socket s);
 // broker before the native close (the broker checks the handle); a datagram
 // end takes its unread datagrams and releases their groups. Another process
 // (or the broker, for an end in flight) holding the end keeps them queued.
+// An end of a named stream connection retires as a stream pair's does.
 void UnixPairBeforeClose(Socket s, SocketDescription& description) {
-  if (!description.unix_stream_pair.load() && !description.unix_datagram_pair.load()) return;
-  if (!gesher::UnixRightsAvailable() || !SeqpacketLastHolder(s)) return;
-  if (description.unix_stream_pair.load()) {
-    uint16_t local, peer;
+  const bool named = description.unix_named_stream.load();
+  const bool stream = description.unix_stream_pair.load() || named;
+  if (!stream && !description.unix_datagram_pair.load()) return;
+  if (!gesher::UnixRightsAvailable()) return;
+  ULONG handles = HandleCount(s);
+  // A named end's second handle may be the broker's, for the moment a sweep
+  // asks about the end (binderd's ReadNamedEnd): asked again shortly, the
+  // count is the holders' own. (Should the sweep still hold it, it finds its
+  // copy the last one and retires the end itself.)
+  for (int i = 0; named && handles == 2 && i < 5; ++i) {
+    Sleep(1);
+    handles = HandleCount(s);
+  }
+  if (handles != 1) return;
+  if (stream) {
+    uint32_t local, peer;
     const int saved = errno;
-    if (StreamPorts(s, description, &local, &peer)) {
-      gesher::RetireStream(local, static_cast<uint64_t>(local) << 16 | peer, s);
+    if (StreamSlots(s, description, &local, &peer)) {
+      gesher::RetireStream(local, StreamQueue(local, peer), s);
     }
     errno = saved;
   } else {
@@ -1949,7 +1963,8 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
 // the connection, and a pending record tail gets a bounded chance to go out.
 // Is this process's handle the endpoint's only one (no duplicate in another
 // process)? Unknown counts as "no": nothing is taken off the queue then.
-bool SeqpacketLastHolder(Socket s) {
+// HandleCount is the endpoint's number of handles (0 if unknown).
+ULONG HandleCount(Socket s) {
   struct BasicInformation {
     ULONG attributes;
     ACCESS_MASK granted_access;
@@ -1961,10 +1976,13 @@ bool SeqpacketLastHolder(Socket s) {
       GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
   ULONG length = 0;
   return query != nullptr &&
-         query(reinterpret_cast<HANDLE>(s), 0 /* ObjectBasicInformation */, &information, sizeof(information),
-               &length) >= 0 &&
-         information.handle_count == 1;
+                 query(reinterpret_cast<HANDLE>(s), 0 /* ObjectBasicInformation */, &information,
+                       sizeof(information), &length) >= 0
+             ? information.handle_count
+             : 0;
 }
+
+bool SeqpacketLastHolder(Socket s) { return HandleCount(s) == 1; }
 
 // Queues a header-only record (the send mutex held): after a pending tail,
 // else at once, raising SO_SNDBUF for this one send when the buffer is full
@@ -2082,11 +2100,11 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 void StreamReceived(Socket s, SocketDescription& description, size_t bytes,
                     std::vector<int>* rights, bool close_on_exec) {
   const int saved = errno;
-  uint16_t local, peer;
-  if (StreamPorts(s, description, &local, &peer)) {
+  uint32_t local, peer;
+  if (StreamSlots(s, description, &local, &peer)) {
     const uint64_t end = gesher::AdvanceStream(local, false, bytes);
     if (gesher::RightsDue(local, end)) {
-      gesher::TakeRights(static_cast<uint64_t>(local) << 16 | peer, end, s, rights, close_on_exec);
+      gesher::TakeRights(StreamQueue(local, peer), end, s, rights, close_on_exec);
     }
   }
   errno = saved;
@@ -2102,7 +2120,8 @@ void FirstBytes(const Buffer* buffers, size_t count, size_t limit, std::vector<B
   }
 }
 
-// A read on an AF_UNIX stream pair (ADR 0088, N43). Linux keeps the bytes of
+// A read on an AF_UNIX stream pair or named stream connection (ADR 0088,
+// N43). Linux keeps the bytes of
 // a sendmsg that carried descriptors as one chunk of the stream, and a read
 // ends after such a chunk (unix_stream_read_generic): it never returns bytes
 // sent after it, nor a second chunk's descriptors. Only bytes already queued
@@ -2117,13 +2136,22 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
   const bool close_on_exec = (flags & kMsgCmsgCloexec) != 0;
   size_t total = 0;
   for (size_t i = 0; i < count; ++i) total += buffers[i].len;
-  uint16_t local = 0, peer = 0;
-  if (total == 0 || !gesher::UnixRightsAvailable() || !StreamPorts(s, *description, &local, &peer)) {
+  uint32_t local = 0, peer = 0;
+  const bool broker = total != 0 && gesher::UnixRightsAvailable();
+  const bool positioned = broker && StreamSlots(s, *description, &local, &peer);
+  if (total != 0 && description->unix_named_stream.load() && !positioned) {
+    // A later registration starts at position zero. Consuming bytes before
+    // it succeeds would attach subsequently queued descriptors to the wrong
+    // bytes, so a named end must retry without consuming any payload.
+    if (!broker) errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (total == 0 || !positioned) {
     const ptrdiff_t n = RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
     if (n > 0 && !peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
     return n;
   }
-  const uint64_t queue = static_cast<uint64_t>(local) << 16 | peer;
+  const uint64_t queue = StreamQueue(local, peer);
   const bool wait_all = (flags & kMsgWaitAll) != 0 && !peek;
   std::vector<Buffer> rest(buffers, buffers + count), part;
   size_t got = 0;
@@ -2171,7 +2199,45 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
 
 }  // namespace
 
-bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer) {
+bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer) {
+  if (description.unix_named_stream.load()) {
+    // The broker's slots for the connection's ends (kRightsNamed), asked
+    // once per description; a definitive refusal is kept too (all ones),
+    // while transport errors and temporary slot exhaustion remain retryable.
+    uint64_t slots = description.named_slots.load();
+    if (slots == 0) {
+      // A nonblocking named connect is marked before it finishes. A read or
+      // sendmsg while it is still pending must not turn the broker's
+      // temporary lack of a peer name into a permanent refusal.
+      Address connected_peer;
+      if (GetPeerName(s, &connected_peer) < 0) return false;
+      uint32_t mine = 0, other = 0;
+      if (gesher::NamedStreamSlots(s, &mine, &other)) {
+        slots = static_cast<uint64_t>(mine) << 32 | other;
+      } else {
+        const int saved = errno;
+        if (saved != EIO && saved != ENOBUFS) {
+          uint64_t expected = 0;
+          description.named_slots.compare_exchange_strong(expected, UINT64_MAX);
+        }
+        return errno = saved, false;
+      }
+      uint64_t expected = 0;
+      // A completed registration wins over a concurrent refusal. Preserve
+      // an already published valid pair, however: every holder of this
+      // description must continue counting bytes in the same slots.
+      while (!description.named_slots.compare_exchange_strong(expected, slots)) {
+        if (expected != 0 && expected != UINT64_MAX) {
+          slots = expected;
+          break;
+        }
+      }
+    }
+    if (slots == UINT64_MAX) return errno = EOPNOTSUPP, false;
+    *local = static_cast<uint32_t>(slots >> 32);
+    *peer = static_cast<uint32_t>(slots);
+    return true;
+  }
   uint32_t ports = description.stream_ports.load();
   if (ports == 0) {
     Address self, other;
@@ -2185,8 +2251,8 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
             static_cast<uint32_t>((other.data[0] << 8) | other.data[1]);
     description.stream_ports.store(ports);
   }
-  *local = static_cast<uint16_t>(ports >> 16);
-  *peer = static_cast<uint16_t>(ports);
+  *local = ports >> 16;
+  *peer = ports & 0xffffu;
   return true;
 }
 
@@ -2204,11 +2270,22 @@ static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, in
   if (description->unix_datagram_pair.load()) {
     return SendUnixDatagram(s, buffers, count, flags, to, description, dont_wait, rights);
   }
+  const bool named = description->unix_named_stream.load();
+  uint32_t local = 0, peer = 0;
+  if (named) {
+    bool has_bytes = false;
+    for (size_t i = 0; i < count; ++i) has_bytes = has_bytes || buffers[i].len != 0;
+    if (has_bytes) {
+      // Register before writing: bytes accepted without a position cannot be
+      // reconciled with the peer's stream position on a later successful retry.
+      if (!gesher::UnixRightsAvailable()) return errno = EOPNOTSUPP, -1;
+      if (!StreamSlots(s, *description, &local, &peer)) return -1;
+    }
+  }
   const ptrdiff_t sent = SendOwnedRaw(s, buffers, count, flags, to, description, dont_wait);
-  if (sent > 0 && description->unix_stream_pair.load()) {
+  if (sent > 0 && (description->unix_stream_pair.load() || named)) {
     const int saved = errno;
-    uint16_t local, peer;
-    if (StreamPorts(s, *description, &local, &peer)) {
+    if (named || StreamSlots(s, *description, &local, &peer)) {
       gesher::AdvanceStream(local, true, static_cast<uint64_t>(sent));
     }
     errno = saved;
@@ -2237,7 +2314,7 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
   }
   if (rights != nullptr) *rights = {};
   if (credentials != nullptr) *credentials = {};
-  if (description->unix_stream_pair.load()) {
+  if (description->unix_stream_pair.load() || description->unix_named_stream.load()) {
     return RecvUnixStream(s, buffers, count, flags, from, description, dont_wait, result_flags,
                           stream_rights);
   }

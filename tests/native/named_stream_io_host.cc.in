@@ -1,0 +1,215 @@
+// Exact production stream I/O bodies; native transport and broker replies
+// are controlled dependencies. No real sockets or transferred handles.
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+int checks = 0, failures = 0;
+void Check(const char* what, bool ok) {
+  ++checks;
+  if (!ok) ++failures;
+  std::printf("  %s: %s\n", what, ok ? "ok" : "FAIL");
+}
+bool broker_available = true, slots_available = true;
+int slot_error = EIO, slot_calls = 0, raw_send_calls = 0, raw_recv_calls = 0;
+uint64_t sent_position = 0, received_position = 0;
+std::string outgoing, incoming;
+size_t send_limit = SIZE_MAX;
+bool group_waiting = false;
+constexpr uint64_t kGroupPosition = 5, kGroupEnd = 6;
+void Reset() {
+  broker_available = slots_available = true;
+  slot_error = EIO;
+  slot_calls = raw_send_calls = raw_recv_calls = 0;
+  sent_position = received_position = 0;
+  outgoing.clear();
+  incoming.clear();
+  send_limit = SIZE_MAX;
+  group_waiting = false;
+}
+}  // namespace
+
+namespace gesher {
+bool UnixRightsAvailable() { return broker_available; }
+uint64_t AdvanceStream(uint32_t, bool sent, uint64_t bytes) {
+  auto& position = sent ? sent_position : received_position;
+  return position += bytes;
+}
+uint64_t StreamPosition(uint32_t, bool sent) { return sent ? sent_position : received_position; }
+bool RightsDue(uint32_t, uint64_t end) { return group_waiting && kGroupPosition < end; }
+bool BoundRights(uint64_t, uintptr_t, uint64_t* position, uint64_t* end) {
+  if (!group_waiting) return false;
+  *position = kGroupPosition;
+  *end = kGroupEnd;
+  return true;
+}
+bool TakeRights(uint64_t, uint64_t end, uintptr_t, std::vector<int>* rights, bool) {
+  if (!group_waiting || end <= kGroupPosition) return false;
+  if (rights) rights->push_back(42);
+  group_waiting = false;
+  return true;
+}
+ptrdiff_t NetlinkSend(int, const void*, size_t, int, const void*, size_t) { return -1; }
+}  // namespace gesher
+
+namespace ws {
+using Socket = uintptr_t;
+struct Buffer { void* data; size_t len; };
+struct Address {};
+struct RightsToken { uint32_t count = 0; };
+struct SocketDescription {
+  int* netlink = nullptr;
+  std::atomic<bool> unix_named_stream{true}, unix_stream_pair{false};
+  std::atomic<bool> unix_datagram_pair{false}, unix_seqpacket_pair{false};
+};
+constexpr int kMsgPeek = 1, kMsgWaitAll = 2, kMsgCmsgCloexec = 4;
+bool StreamSlots(Socket, SocketDescription&, uint32_t* local, uint32_t* peer) {
+  ++slot_calls;
+  if (!slots_available) return errno = slot_error, false;
+  *local = 65536;
+  *peer = 65537;
+  return true;
+}
+uint64_t StreamQueue(uint32_t receiver, uint32_t sender) { return uint64_t{receiver} << 32 | sender; }
+int Available(Socket, int* bytes) { *bytes = static_cast<int>(incoming.size()); return 0; }
+ptrdiff_t SendOwnedRaw(Socket, const Buffer* buffers, size_t count, int, const Address*,
+                      std::shared_ptr<SocketDescription>&, bool) {
+  ++raw_send_calls;
+  size_t sent = 0;
+  for (size_t i = 0; i < count && sent < send_limit; ++i) {
+    const size_t n = std::min(buffers[i].len, send_limit - sent);
+    outgoing.append(static_cast<const char*>(buffers[i].data), n);
+    sent += n;
+  }
+  return static_cast<ptrdiff_t>(sent);
+}
+ptrdiff_t RecvOwnedRaw(Socket, Buffer* buffers, size_t count, int flags, Address*,
+                      std::shared_ptr<SocketDescription>&, bool, int*) {
+  ++raw_recv_calls;
+  size_t received = 0;
+  for (size_t i = 0; i < count && received < incoming.size(); ++i) {
+    const size_t n = std::min(buffers[i].len, incoming.size() - received);
+    std::memcpy(buffers[i].data, incoming.data() + received, n);
+    received += n;
+  }
+  if ((flags & kMsgPeek) == 0) incoming.erase(0, received);
+  return static_cast<ptrdiff_t>(received);
+}
+ptrdiff_t SendUnixSeqpacket(Socket, const Buffer*, size_t, int,
+                           std::shared_ptr<SocketDescription>&, bool, const RightsToken*) { return -1; }
+ptrdiff_t SendUnixDatagram(Socket, const Buffer*, size_t, int, const Address*,
+                         std::shared_ptr<SocketDescription>&, bool, const RightsToken*) { return -1; }
+
+@STREAM_RECEIVED@
+@FIRST_BYTES@
+@RECV_STREAM@
+@SEND_BODY@
+}  // namespace ws
+
+int main() {
+  {
+    Reset();
+    auto description = std::make_shared<ws::SocketDescription>();
+    char bytes[] = "hello";
+    ws::Buffer buffer{bytes, 5};
+    slots_available = false;
+    Check("named send reports registration failure before native I/O",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == -1 && errno == EIO);
+    Check("failed registration writes and counts no bytes",
+          raw_send_calls == 0 && outgoing.empty() && sent_position == 0);
+    slots_available = true;
+    errno = EBUSY;
+    Check("retry writes bytes exactly once at the correct position",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == 5 &&
+          outgoing == "hello" && sent_position == 5 && errno == EBUSY);
+    send_limit = 2;
+    Check("partial native write advances only actual bytes",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == 2 && sent_position == 7);
+  }
+  {
+    Reset();
+    auto description = std::make_shared<ws::SocketDescription>();
+    incoming = "helloXtail";
+    group_waiting = true;
+    slots_available = false;
+    char bytes[32];
+    std::memset(bytes, '#', sizeof(bytes));
+    ws::Buffer buffer{bytes, sizeof(bytes)};
+    std::vector<int> rights;
+    Check("named receive reports registration failure before native I/O",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, &rights) == -1 && errno == EIO);
+    Check("failed registration consumes no bytes or descriptors",
+          raw_recv_calls == 0 && incoming == "helloXtail" && bytes[0] == '#' &&
+          received_position == 0 && group_waiting && rights.empty());
+    slots_available = true;
+    errno = EBUSY;
+    Check("retry ends at the descriptor's byte boundary",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, &rights) == 6 &&
+          std::string(bytes, 6) == "helloX" && incoming == "tail" && received_position == 6 &&
+          rights == std::vector<int>{42} && errno == EBUSY);
+    rights.clear();
+    Check("later data is read without replaying descriptors",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, &rights) == 4 &&
+          std::string(bytes, 4) == "tail" && rights.empty() && received_position == 10);
+  }
+  for (int error : {ENOTCONN, EPIPE, ENOBUFS}) {
+    Reset();
+    auto description = std::make_shared<ws::SocketDescription>();
+    slots_available = false;
+    slot_error = error;
+    incoming = "x";
+    char byte = 'x';
+    ws::Buffer buffer{&byte, 1};
+    Check("pending or terminal registration error is preserved on send",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, true, nullptr) == -1 &&
+          errno == error && raw_send_calls == 0);
+    Check("pending or terminal registration error is preserved on receive",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, true, nullptr, nullptr) == -1 &&
+          errno == error && raw_recv_calls == 0);
+  }
+  {
+    Reset();
+    auto description = std::make_shared<ws::SocketDescription>();
+    broker_available = false;
+    char byte = 'x';
+    ws::Buffer buffer{&byte, 1};
+    Check("tagged named send refuses unavailable shared positions",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == -1 &&
+          errno == EOPNOTSUPP && raw_send_calls == 0);
+    Check("tagged named receive refuses unavailable shared positions",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, nullptr) == -1 &&
+          errno == EOPNOTSUPP && raw_recv_calls == 0);
+    Reset();
+    broker_available = slots_available = false;
+    buffer.len = 0;
+    Check("zero-byte named send does not require registration",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == 0 && slot_calls == 0);
+    Check("zero-byte named receive does not require registration",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, nullptr) == 0 && slot_calls == 0);
+  }
+  {
+    Reset();
+    auto description = std::make_shared<ws::SocketDescription>();
+    description->unix_named_stream = false;
+    description->unix_stream_pair = true;
+    broker_available = slots_available = false;
+    incoming = "pair";
+    char bytes[] = "pair";
+    ws::Buffer buffer{bytes, 4};
+    Check("socketpair retains byte send fallback without a broker",
+          ws::SendOwnedBody(1, &buffer, 1, 0, nullptr, description, false, nullptr) == 4 && outgoing == "pair");
+    Check("socketpair retains byte receive fallback without a broker",
+          ws::RecvUnixStream(1, &buffer, 1, 0, nullptr, description, false, nullptr, nullptr) == 4 && incoming.empty());
+  }
+  std::printf("named stream I/O: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

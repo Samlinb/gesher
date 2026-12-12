@@ -1,0 +1,176 @@
+// Native lookup and broker replies are controlled dependencies. The cache
+// decisions and publication are the unmodified production StreamSlots body.
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <initializer_list>
+#include <mutex>
+#include <thread>
+
+namespace {
+int checks = 0, failures = 0;
+void Check(const char* what, bool ok) {
+  ++checks;
+  if (!ok) ++failures;
+  std::printf("  %s: %s\n", what, ok ? "ok" : "FAIL");
+}
+constexpr uint32_t kLocal = 65536, kPeer = 65537;
+constexpr uint64_t kSlots = uint64_t{kLocal} << 32 | kPeer;
+std::atomic<bool> connected{true};
+std::atomic<int> broker_calls{0};
+std::function<bool(uintptr_t, uint32_t*, uint32_t*)> broker;
+
+bool Register(uintptr_t, uint32_t* local, uint32_t* peer) {
+  *local = kLocal;
+  *peer = kPeer;
+  return true;
+}
+
+// A deterministic interleaving around one broker reply; no timing sleeps.
+class Gate {
+ public:
+  void EnterAndWait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    entered_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return released_; });
+  }
+  void AwaitEntry() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    changed_.wait(lock, [&] { return entered_; });
+  }
+  void Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_ = true;
+    changed_.notify_all();
+  }
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool entered_ = false, released_ = false;
+};
+}  // namespace
+
+namespace gesher {
+bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer) {
+  ++broker_calls;
+  return broker(socket, local, peer);
+}
+}  // namespace gesher
+
+namespace ws {
+using Socket = uintptr_t;
+enum class Family { kInet, kUnix };
+struct Address {
+  Family family = Family::kUnix;
+  uint8_t data[16] = {};
+  size_t data_len = 0;
+};
+struct SocketDescription {
+  std::atomic<bool> unix_named_stream{true};
+  std::atomic<uint64_t> named_slots{0};
+  std::atomic<uint32_t> stream_ports{0};
+};
+int GetPeerName(Socket, Address*) {
+  if (!connected.load()) return errno = ENOTCONN, -1;
+  return 0;
+}
+int GetSockName(Socket, Address*) { return errno = ENOTCONN, -1; }
+
+@STREAM_SLOTS@
+}  // namespace ws
+
+int main() {
+  {
+    ws::SocketDescription description;
+    connected = false;
+    broker_calls = 0;
+    broker = [](uintptr_t socket, uint32_t* local, uint32_t* peer) {
+      if (!connected.load()) return errno = EOPNOTSUPP, false;
+      return Register(socket, local, peer);
+    };
+    uint32_t local = 0, peer = 0;
+    Check("pending connect refuses slots", !ws::StreamSlots(1, description, &local, &peer));
+    Check("pending connect does not cache a terminal refusal", description.named_slots.load() == 0);
+    Check("pending connect does not ask the broker for an unconnected end", broker_calls == 0);
+    connected = true;
+    Check("completed connect registers after an early operation",
+          ws::StreamSlots(1, description, &local, &peer) && local == kLocal && peer == kPeer);
+    const int before = broker_calls;
+    Check("registered slots are cached",
+          ws::StreamSlots(1, description, &local, &peer) && broker_calls == before);
+  }
+  for (int transient : {EIO, ENOBUFS}) {
+    ws::SocketDescription description;
+    broker = [transient](uintptr_t, uint32_t*, uint32_t*) { return errno = transient, false; };
+    uint32_t local = 0, peer = 0;
+    Check("transient broker failure stays retryable",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == transient &&
+          description.named_slots.load() == 0);
+    broker = Register;
+    Check("retry registers after transient broker failure",
+          ws::StreamSlots(1, description, &local, &peer) && local == kLocal && peer == kPeer);
+  }
+  {
+    ws::SocketDescription description;
+    broker_calls = 0;
+    broker = [](uintptr_t, uint32_t*, uint32_t*) { return errno = EPIPE, false; };
+    uint32_t local = 0, peer = 0;
+    Check("forgotten connection refusal is terminal",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == EPIPE);
+    const int before = broker_calls;
+    Check("terminal refusal does not call the broker again",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == EOPNOTSUPP && broker_calls == before);
+  }
+  for (bool success_first : {true, false}) {
+    ws::SocketDescription description;
+    Gate gate;
+    broker = [&](uintptr_t socket, uint32_t* local, uint32_t* peer) {
+      if (socket == 1) gate.EnterAndWait();
+      const bool success = (socket == 2) == success_first;
+      return success ? Register(socket, local, peer) : (errno = EPIPE, false);
+    };
+    bool first_ok = false;
+    uint32_t first_local = 0, first_peer = 0;
+    std::thread first([&] { first_ok = ws::StreamSlots(1, description, &first_local, &first_peer); });
+    gate.AwaitEntry();
+    uint32_t local = 0, peer = 0;
+    const bool second_ok = ws::StreamSlots(2, description, &local, &peer);
+    gate.Release();
+    first.join();
+    Check(success_first ? "late refusal preserves concurrent successful registration"
+                        : "late successful registration replaces concurrent refusal",
+          description.named_slots.load() == kSlots);
+    Check("the successful caller receives valid slots",
+          success_first ? second_ok && local == kLocal && peer == kPeer
+                        : first_ok && first_local == kLocal && first_peer == kPeer);
+    Check("concurrent registration leaves usable cached slots",
+          ws::StreamSlots(3, description, &local, &peer) && local == kLocal && peer == kPeer);
+  }
+  {
+    ws::SocketDescription description;
+    Gate gate;
+    broker = [&](uintptr_t socket, uint32_t* local, uint32_t* peer) {
+      if (socket == 1) gate.EnterAndWait();
+      *local = socket == 1 ? kLocal + 2 : kLocal;
+      *peer = *local + 1;
+      return true;
+    };
+    bool first_ok = false;
+    uint32_t first_local = 0, first_peer = 0;
+    std::thread first([&] { first_ok = ws::StreamSlots(1, description, &first_local, &first_peer); });
+    gate.AwaitEntry();
+    uint32_t local = 0, peer = 0;
+    const bool second_ok = ws::StreamSlots(2, description, &local, &peer);
+    gate.Release();
+    first.join();
+    Check("first published valid slots remain stable for both callers",
+          first_ok && second_ok && first_local == kLocal && first_peer == kPeer &&
+          local == kLocal && peer == kPeer && description.named_slots.load() == kSlots);
+  }
+  std::printf("named stream slots: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

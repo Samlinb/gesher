@@ -110,6 +110,12 @@ struct SocketDescription {
   // RecvOwned keep (binder_wire.h's kStreamPositionsPrefix).
   std::atomic<bool> unix_stream_pair{false};
   std::atomic<uint32_t> stream_ports{0};
+  // An end of a named (filesystem) AF_UNIX stream connection whose client
+  // bound a hidden name (ADR 0088, N43): SCM_RIGHTS as on a stream pair, by
+  // the slots the broker allocated for its ends (named_slots: local << 32 |
+  // peer, 0 until first needed).
+  std::atomic<bool> unix_named_stream{false};
+  std::atomic<uint64_t> named_slots{0};
   // SO_LINGER of an AF_UNIX pair end (any of the three): 0 off, else 1 +
   // seconds. Recorded only, as Linux does; never set on the loopback socket.
   std::atomic<int> unix_linger{0};
@@ -250,9 +256,15 @@ short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int
 // Do `n` bytes queued at a seqpacket end hold the peer's reset marker? The
 // walk stops at a record not wholly inside them (tests: seqpacket_queue_host_test).
 bool SeqpacketQueueHoldsReset(const char* queued, size_t n);
-// A stream pair end's loopback ports (SocketDescription::stream_ports, cached
-// there); false with errno if they cannot be known.
-bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);
+// The slots of a stream connection's ends (binder_wire.h): a stream pair
+// end's loopback ports (SocketDescription::stream_ports), a named stream end's
+// broker slots (named_slots), cached there; false with errno if they cannot
+// be known.
+bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer);
+// The queue key of the direction from slot `sender` to slot `receiver`.
+inline uint64_t StreamQueue(uint32_t receiver, uint32_t sender) {
+  return static_cast<uint64_t>(receiver) << 32 | sender;
+}
 
 // IP_PKTINFO of an IPv4 datagram: the interface it arrived on, its
 // destination address and the local address it was received at (Linux's
@@ -415,8 +427,8 @@ int PollWithObserver(void* records, size_t count, int timeout_ms, PollObserver o
 // returns false with errno set; EOPNOTSUPP when there is no broker.
 bool UnixRightsAvailable();
 // Deposits fds' descriptors; `queue` is 0 for a datagram (the token travels in
-// it) or a stream connection's key (local port << 16 | peer port, the
-// receiver's), where they wait at `position`, the sender's StreamPosition
+// it) or a stream connection's key (ws::StreamQueue: the receiving end's
+// slot and the sender's), where they wait at `position`, the sender's StreamPosition
 // before the `length` bytes sent with them; `socket` is the sender's handle of
 // its end of that connection, which the broker checks. `limit` is the
 // sender's RLIMIT_NOFILE: ETOOMANYREFS once more of its descriptors are in
@@ -437,22 +449,36 @@ bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<in
 // begin and where a read that takes it must end (the end of the bytes sent
 // with it, or the next group's first byte). False with ENOENT if none waits.
 bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end);
-// The last handle of the stream pair end at loopback `port` closes: what
-// waits in its queue is released, and deposits for it fail with EPIPE.
-void RetireStream(uint16_t port, uint64_t queue, uintptr_t socket);
+// The last handle of the stream connection end at `slot` closes: what waits
+// in its queue is released, and deposits for it fail with EPIPE.
+void RetireStream(uint32_t slot, uint64_t queue, uintptr_t socket);
 // A sender's deposit whose message was not sent: discarded, if still queued.
 void CancelRights(const ws::RightsToken& token);
 // Whether a group waits in the queue of a connection whose receiving end is
-// loopback `port` at a position below `end` (the broker's doorbell): a cheap
-// check before TakeRights.
-bool RightsDue(uint16_t port, uint64_t end);
-// Stream positions (binder_wire.h): the bytes the stream pair end at loopback
-// `port` has sent (`sent`) or received. StartStream sets both to 0 for a new
-// pair; AdvanceStream adds `bytes` and returns the new position. Without a
-// broker they are 0 and stay so.
+// at `slot` at a position below `end` (the broker's doorbell): a cheap check
+// before TakeRights.
+bool RightsDue(uint32_t slot, uint64_t end);
+// Stream positions (binder_wire.h): the bytes the stream connection end at
+// `slot` has sent (`sent`) or received. StartStream sets both to 0 for a new
+// pair (at its loopback port); AdvanceStream adds `bytes` and returns the new
+// position. Without a broker they are 0 and stay so.
 void StartStream(uint16_t port);
-uint64_t StreamPosition(uint16_t port, bool sent);
-uint64_t AdvanceStream(uint16_t port, bool sent, uint64_t bytes);
+uint64_t StreamPosition(uint32_t slot, bool sent);
+uint64_t AdvanceStream(uint32_t slot, bool sent, uint64_t bytes);
+// Named stream connections (binder_wire.h's kRightsNamed): the broker's
+// prefix of hidden names ("" without a broker, or one without it), and the
+// slots of the connection whose end `socket` is (EOPNOTSUPP if it is not an
+// end of a connection whose client bound a hidden name).
+std::string HiddenNamePrefix();
+bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer);
+// Does the AF_UNIX `address` name a hidden name (that prefix)? Gesher
+// reports such a name as an unnamed address, as Linux reports a client that
+// bound none.
+bool IsHiddenUnixName(const ws::Address& address);
+// A new random hidden name, for a client to bind; the
+// file of one whose connect was refused.
+bool NewHiddenName(ws::Address* address);
+void RemoveHiddenName(const ws::Address& address);
 
 // Takes ownership of `state.socket`: returns its new fd, or -1 with errno set
 // (the socket is then closed).

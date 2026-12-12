@@ -1,0 +1,112 @@
+// Stub only the Windows boundary; execute the complete production startup.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+using DWORD = unsigned long;
+using LONG64 = long long;
+using HANDLE = void*;
+const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(intptr_t{-1});
+constexpr DWORD FALSE = 0, PAGE_READWRITE = 4, FILE_MAP_READ = 4, FILE_MAP_WRITE = 2;
+constexpr DWORD PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x80000;
+constexpr DWORD PIPE_TYPE_BYTE = 0, PIPE_READMODE_BYTE = 0, PIPE_WAIT = 0;
+constexpr DWORD PIPE_REJECT_REMOTE_CLIENTS = 8, PIPE_UNLIMITED_INSTANCES = 255;
+constexpr DWORD ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5, ERROR_PIPE_BUSY = 231;
+constexpr DWORD ERROR_PIPE_CONNECTED = 535, ERROR_INVALID_PARAMETER = 87;
+struct SECURITY_ATTRIBUTES {
+  DWORD nLength;
+  void* lpSecurityDescriptor;
+  DWORD bInheritHandle;
+};
+namespace wire {
+constexpr wchar_t kPipePrefix[] = L"test-pipe-";
+constexpr wchar_t kRightsDoorbellPrefix[] = L"test-doorbell-";
+constexpr wchar_t kStreamPositionsPrefix[] = L"test-positions-";
+constexpr DWORD kRightsSlots = 2;
+struct StreamPositions { uint64_t sent, received, retired; };
+}
+
+bool g_trace = false, g_sandbox = false;
+volatile LONG64* g_rights_doorbell = nullptr;
+volatile wire::StreamPositions* g_stream_positions = nullptr;
+std::string g_hidden_prefix;
+int failures = 0;
+DWORD initial_error = ERROR_SUCCESS, last_error = ERROR_SUCCESS;
+int pipe_calls = 0, cleanup_calls = 0, connect_calls = 0;
+bool owns_pipe = false, first_flag = false, cleaned_before_ownership = false;
+
+void Log(const char*, ...) {}
+void Winsock() {}
+void Serve(HANDLE) {}
+DWORD GetLastError() { return last_error; }
+HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*) { return nullptr; }
+void* MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, DWORD) { return nullptr; }
+bool CloseHandle(HANDLE) { return true; }
+namespace gesher::appcontainer {
+bool Enabled() { return false; }
+DWORD BinderPipeSecurity(void**) { return ERROR_SUCCESS; }
+}
+
+// A failing first creation models an existing broker or an unrelated OS
+// error. After a successful first creation, the second fails to stop the
+// production server loop without starting any worker or touching real files.
+HANDLE CreateNamedPipeW(const wchar_t*, DWORD access, DWORD, DWORD, DWORD, DWORD, DWORD,
+                        SECURITY_ATTRIBUTES*) {
+  ++pipe_calls;
+  if (pipe_calls == 1) {
+    first_flag = (access & FILE_FLAG_FIRST_PIPE_INSTANCE) != 0;
+    if (initial_error == ERROR_SUCCESS) {
+      owns_pipe = true;
+      return &owns_pipe;
+    }
+    last_error = initial_error;
+  } else {
+    last_error = ERROR_INVALID_PARAMETER;
+  }
+  return INVALID_HANDLE_VALUE;
+}
+bool ConnectNamedPipe(HANDLE, void*) {
+  ++connect_calls;
+  if (cleanup_calls != 1 || !owns_pipe) ++failures;
+  last_error = ERROR_INVALID_PARAMETER;
+  return false;
+}
+std::string HiddenPrefix(const std::string&) {
+  ++cleanup_calls;
+  if (!owns_pipe) cleaned_before_ownership = true;
+  return "test-hidden-prefix-";
+}
+
+@PRODUCTION_STARTUP@
+
+void Check(const char* name, bool ok) {
+  std::printf("  %s: %s\n", name, ok ? "ok" : "FAIL");
+  if (!ok) ++failures;
+}
+void Run(DWORD error, int expected_status) {
+  initial_error = error;
+  last_error = ERROR_SUCCESS;
+  pipe_calls = cleanup_calls = connect_calls = 0;
+  owns_pipe = first_flag = cleaned_before_ownership = false;
+  g_hidden_prefix.clear();
+  char program[] = "binderd", device[] = "test-device";
+  char* argv[] = {program, device};
+  Check("startup returns the expected status", BrokerStartup(2, argv) == expected_status);
+  Check("the first pipe requires exclusive device ownership", first_flag);
+  Check("cleanup never runs before exclusive device ownership", !cleaned_before_ownership);
+  if (error == ERROR_SUCCESS) {
+    Check("successful owner cleans exactly once before accepting clients", cleanup_calls == 1 && connect_calls == 1);
+  } else {
+    Check("rejected startup leaves hidden names untouched", cleanup_calls == 0 && connect_calls == 0);
+  }
+}
+int main() {
+  Run(ERROR_ACCESS_DENIED, 2);
+  Run(ERROR_PIPE_BUSY, 2);
+  Run(ERROR_INVALID_PARAMETER, 1);
+  Run(ERROR_SUCCESS, 1);
+  std::printf("binder startup: %d failures\n", failures);
+  return failures == 0 ? 0 : 1;
+}

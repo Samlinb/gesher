@@ -8,7 +8,12 @@
 // inspect nor deposit into its queue. A child gets its end as Gesher passes a
 // socket to another process (TransferSocket/AdoptSocket: the handle and its
 // description's metadata), inherited by handle. A receiving end whose holder
-// is killed stops counting against its sender's quota.
+// is killed stops counting against its sender's quota, and is released when
+// its holder's exit ends a rights connection, also when that exit comes
+// within a second of another (the broker's deferred sweep). The same holds for
+// named (filesystem) AF_UNIX stream connections (N43), between a client and
+// a server in different processes; their hidden client name goes with the
+// connection.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -18,6 +23,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <string>
@@ -162,7 +168,70 @@ int AdoptArgument(char** argv) {
   return gesher::AdoptSocket(handle, metadata);
 }
 
+// A listener at a fresh path in the current directory (children inherit it).
+int NamedListener(std::string* path) {
+  static int serial = 0;
+  *path = "gesher-n43-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++serial) + ".sock";
+  unlink(path->c_str());
+  sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  strcpy(address.sun_path, path->c_str());
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listener < 0) return -1;
+  if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || listen(listener, 4) != 0) {
+    close(listener);
+    return -1;
+  }
+  return listener;
+}
+
+int NamedConnect(const std::string& path) {
+  sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  strcpy(address.sun_path, path.c_str());
+  const int client = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (client < 0) return -1;
+  if (connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    close(client);
+    return -1;
+  }
+  return client;
+}
+
+// A connected named connection: [0] the client, [1] the accepted end.
+bool NamedPair(int sv[2]) {
+  std::string path;
+  const int listener = NamedListener(&path);
+  sv[0] = listener >= 0 ? NamedConnect(path) : -1;
+  sv[1] = sv[0] >= 0 ? accept(listener, nullptr, nullptr) : -1;
+  if (listener >= 0) close(listener);
+  unlink(path.c_str());
+  if (sv[1] < 0 && sv[0] >= 0) close(sv[0]);
+  return sv[1] >= 0;
+}
+
+// A stream connection for a case: a socketpair, or a named connection.
+bool StreamConnection(bool named, int type, int sv[2]) {
+  return named ? NamedPair(sv) : socketpair(AF_UNIX, type, 0, sv) == 0;
+}
+
 // --- children -------------------------------------------------------------------
+
+// Connects to the parent's listener at argv[2] and sends a pipe's writer;
+// then checks that the parent wrote through it.
+int ChildConnect(char** argv) {
+  const int client = NamedConnect(argv[2]);
+  int pipefd[2];
+  if (client < 0 || pipe(pipefd) != 0) return 10;
+  if (SendFd(client, 'n', pipefd[1]) != 1) return 11;
+  close(pipefd[1]);
+  char byte = 0;
+  if (recv(client, &byte, 1, 0) != 1 || byte != 'k') return 12;
+  if (read(pipefd[0], &byte, 1) != 1 || byte != 'p') return 13;
+  close(pipefd[0]);
+  close(client);
+  return 0;
+}
 
 // Receives the queued descriptor (a pipe's writer) and writes through it.
 int ChildReceive(char** argv) {
@@ -188,6 +257,16 @@ int ChildClose(char** argv) {
 int ChildHold(char** argv) {
   const int end = AdoptArgument(argv);
   if (end < 0) return 10;
+  Sleep(60000);
+  return 0;
+}
+
+// Holds its end with a rights connection of its own (the broker's hello),
+// until it is killed: its exit ends that connection.
+int ChildHoldConnected(char** argv) {
+  const int end = AdoptArgument(argv);
+  if (end < 0) return 10;
+  gesher::HiddenNamePrefix();
   Sleep(60000);
   return 0;
 }
@@ -235,28 +314,29 @@ int ChildSteal(char** argv) {
 
 // --- the parent's cases ------------------------------------------------------------
 
-void ReceiverInChild() {
+void ReceiverInChild(bool named) {
+  const std::string tag = named ? "named child receiver: " : "child receiver: ";
   int sv[2], pipefd[2];
-  Check("child receiver: stream pair and nonblocking pipe",
-        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0);
-  Check("child receiver: the pipe's sole writer is queued", SendFd(sv[0], 'w', pipefd[1]) == 1);
+  Check((tag + "stream connection and nonblocking pipe").c_str(),
+        StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
+  Check((tag + "the pipe's sole writer is queued").c_str(), SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
   Child child;
-  Check("child receiver: the receiving end goes to a child", StartChild("--receive", sv[1], "", &child));
+  Check((tag + "the receiving end goes to a child").c_str(), StartChild("--receive", sv[1], "", &child));
   close(sv[1]);
   const int code = WaitChild(&child);
-  Check("child receiver: the child received the writer and wrote through it", code == 0);
-  Check("child receiver: its byte arrived", ReadPipe(pipefd[0]) == 'c');
-  Check("child receiver: and with the child's close, end of file", ReadPipe(pipefd[0]) == 0);
+  Check((tag + "the child received the writer and wrote through it").c_str(), code == 0);
+  Check((tag + "its byte arrived").c_str(), ReadPipe(pipefd[0]) == 'c');
+  Check((tag + "and with the child's close, end of file").c_str(), ReadPipe(pipefd[0]) == 0);
   close(pipefd[0]);
   close(sv[0]);
 }
 
-void ReceiverClosedInChild(int type, const char* name) {
+void ReceiverClosedInChild(int type, const char* name, bool named = false) {
   char what[128];
   int sv[2], pipefd[2];
   snprintf(what, sizeof(what), "child close %s: pair and nonblocking pipe", name);
-  Check(what, socketpair(AF_UNIX, type, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0);
+  Check(what, StreamConnection(named, type, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
   snprintf(what, sizeof(what), "child close %s: the pipe's sole writer is queued", name);
   Check(what, SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
@@ -273,7 +353,8 @@ void ReceiverClosedInChild(int type, const char* name) {
     int other[2];
     errno = 0;
     const bool refused = pipe(other) == 0 && SendFd(sv[0], 'x', other[1], MSG_NOSIGNAL) < 0 && errno == EPIPE;
-    Check("child close SOCK_STREAM: descriptors for the closed receiver are EPIPE", refused);
+    snprintf(what, sizeof(what), "child close %s: descriptors for the closed receiver are EPIPE", name);
+    Check(what, refused);
     close(other[0]);
     close(other[1]);
   }
@@ -284,21 +365,25 @@ void ReceiverClosedInChild(int type, const char* name) {
 // A receiving end whose only holder is killed (no close runs): the broker
 // releases its queue once the connection is gone, here when this sender
 // next goes over its quota, so the groups stop counting against it.
-void ReceiverKilled() {
+// On a named connection the sending end reports the reset (the end the
+// broker asks, through the holder it saw: this process).
+void ReceiverKilled(bool named) {
+  const std::string tag = named ? "named killed receiver: " : "killed receiver: ";
   int sv[2], pipefd[2], other[2], spare[2];
-  Check("killed receiver: stream pair, pipes and a datagram pair",
-        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0 &&
+  Check((tag + "stream connection, pipes and a datagram pair").c_str(),
+        StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0 &&
             pipe(spare) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, other) == 0);
-  Check("killed receiver: the pipe's sole writer is queued", SendFd(sv[0], 'w', pipefd[1]) == 1);
+  Check((tag + "the pipe's sole writer is queued").c_str(), SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
   Child child;
-  Check("killed receiver: the receiving end goes to a child", StartChild("--hold", sv[1], "", &child));
+  Check((tag + "the receiving end goes to a child").c_str(), StartChild("--hold", sv[1], "", &child));
   close(sv[1]);
   Sleep(300);
-  Check("killed receiver: the child holds it", ReadPipe(pipefd[0]) == -1);
+  Check((tag + "the child holds it").c_str(), ReadPipe(pipefd[0]) == -1);
   TerminateProcess(child.process, 9);
   WaitChild(&child);
-  Check("killed receiver: still queued after the kill", ReadPipe(pipefd[0]) == -1);
+  Sleep(200);
+  Check((tag + "still queued after the kill").c_str(), ReadPipe(pipefd[0]) == -1);
   rlimit saved = {};
   getrlimit(RLIMIT_NOFILE, &saved);
   rlimit none = {0, saved.rlim_max};
@@ -307,8 +392,8 @@ void ReceiverKilled() {
   // the dead receiver's queue, and then this one fits.
   const bool sent = SendFd(other[0], 'q', spare[1]) == 1;
   setrlimit(RLIMIT_NOFILE, &saved);
-  Check("killed receiver: its queue no longer counts against the sender", sent);
-  Check("killed receiver: and the writer was released (end of file)", ReadPipe(pipefd[0]) == 0);
+  Check((tag + "its queue no longer counts against the sender").c_str(), sent);
+  Check((tag + "and the writer was released (end of file)").c_str(), ReadPipe(pipefd[0]) == 0);
   close(pipefd[0]);
   close(spare[0]);
   close(spare[1]);
@@ -385,29 +470,163 @@ void QuotaPerSender() {
   close(sv[1]);
 }
 
-void QueueAuthenticated() {
+void QueueAuthenticated(bool named) {
+  const std::string tag = named ? "named queue: " : "queue: ";
   int sv[2], pipefd[2];
-  Check("queue: stream pair and nonblocking pipe",
-        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0);
-  Check("queue: a descriptor waits in the connection's queue", SendFd(sv[0], 'a', pipefd[1]) == 1);
+  Check((tag + "stream connection and nonblocking pipe").c_str(),
+        StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
+  Check((tag + "a descriptor waits in the connection's queue").c_str(), SendFd(sv[0], 'a', pipefd[1]) == 1);
   gesher::SocketFd state;
-  uint16_t local = 0, peer = 0;
-  Check("queue: the receiving end's ports",
-        gesher::LookupSocket(sv[1], &state) && gesher::ws::StreamPorts(state.socket, *state.description, &local, &peer));
-  const uint64_t queue = static_cast<uint64_t>(local) << 16 | peer;
+  uint32_t local = 0, peer = 0;
+  Check((tag + "the receiving end's slots").c_str(),
+        gesher::LookupSocket(sv[1], &state) && gesher::ws::StreamSlots(state.socket, *state.description, &local, &peer));
+  const uint64_t queue = gesher::ws::StreamQueue(local, peer);
   Child child;
-  Check("queue: a process without an end of the connection starts",
+  Check((tag + "a process without an end of the connection starts").c_str(),
         StartChild("--steal", -1, std::to_string(queue), &child));
-  Check("queue: it can neither take, bound nor deposit (EPERM)", WaitChild(&child) == 0);
+  Check((tag + "it can neither take, bound nor deposit (EPERM)").c_str(), WaitChild(&child) == 0);
   char byte = 0;
   int fd = -1;
-  Check("queue: the receiver still gets the descriptor", ReceiveFd(sv[1], &byte, &fd) == 1 && byte == 'a' && fd >= 0);
+  Check((tag + "the receiver still gets the descriptor").c_str(),
+        ReceiveFd(sv[1], &byte, &fd) == 1 && byte == 'a' && fd >= 0);
   if (fd >= 0) close(fd);
   close(pipefd[1]);
-  Check("queue: and nothing else holds the writer", ReadPipe(pipefd[0]) == 0);
+  Check((tag + "and nothing else holds the writer").c_str(), ReadPipe(pipefd[0]) == 0);
   close(pipefd[0]);
   close(sv[0]);
   close(sv[1]);
+}
+
+// Two receiving ends, each held by a process with a rights connection, are
+// killed one right after the other. Each exit ends a rights connection, and
+// the broker sweeps for receivers that are gone then, at most once a second:
+// the second exit's sweep is due within that second, and the broker runs it
+// once it may (no sender goes over its quota here to trigger one).
+void ReceiversKilledTogether() {
+  int first[2], second[2], pipe_a[2], pipe_b[2];
+  Check("killed together: two stream pairs and two nonblocking pipes",
+        socketpair(AF_UNIX, SOCK_STREAM, 0, first) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, second) == 0 &&
+            pipe2(pipe_a, O_NONBLOCK) == 0 && pipe2(pipe_b, O_NONBLOCK) == 0);
+  Check("killed together: each pipe's sole writer is queued",
+        SendFd(first[0], 'a', pipe_a[1]) == 1 && SendFd(second[0], 'b', pipe_b[1]) == 1);
+  close(pipe_a[1]);
+  close(pipe_b[1]);
+  Child a, b;
+  Check("killed together: each receiving end goes to a child of its own",
+        StartChild("--hold-connected", first[1], "", &a) && StartChild("--hold-connected", second[1], "", &b));
+  close(first[1]);
+  close(second[1]);
+  Sleep(500);
+  Check("killed together: the children hold them",
+        ReadPipe(pipe_a[0]) == -1 && ReadPipe(pipe_b[0]) == -1);
+  TerminateProcess(a.process, 9);
+  WaitChild(&a);
+  TerminateProcess(b.process, 9);
+  WaitChild(&b);
+  int released_a = -1, released_b = -1;
+  for (int i = 0; i < 40 && (released_a != 0 || released_b != 0); ++i) {
+    Sleep(100);
+    if (released_a != 0) released_a = ReadPipe(pipe_a[0]);
+    if (released_b != 0) released_b = ReadPipe(pipe_b[0]);
+  }
+  Check("killed together: the first one's writer is released (end of file)", released_a == 0);
+  Check("killed together: so is the second one's, by the sweep due after it", released_b == 0);
+  close(pipe_a[0]);
+  close(pipe_b[0]);
+  close(first[0]);
+  close(second[0]);
+}
+
+// A client in another process connects to this process's listener and sends
+// a descriptor; the accepted end gets it, and its writes reach the client.
+// The hidden client name exists while the connection does and goes with it.
+void NamedConnectFromChild() {
+  std::string path;
+  const int listener = NamedListener(&path);
+  Check("named connect: a listener", listener >= 0);
+  Child child;
+  Check("named connect: a client process starts", StartChild("--connect", -1, path, &child));
+  const int server = listener >= 0 ? accept(listener, nullptr, nullptr) : -1;
+  Check("named connect: the connection is accepted", server >= 0);
+  char byte = 0;
+  int fd = -1;
+  Check("named connect: the client's byte and descriptor arrive",
+        server >= 0 && ReceiveFd(server, &byte, &fd) == 1 && byte == 'n' && fd >= 0);
+  Check("named connect: writing through it reaches the client",
+        fd >= 0 && write(fd, "p", 1) == 1 && send(server, "k", 1, 0) == 1);
+  if (fd >= 0) close(fd);
+  Check("named connect: the client saw it", WaitChild(&child) == 0);
+  // The accepted end's peer is the client's hidden name (natively).
+  gesher::SocketFd state;
+  gesher::ws::Address hidden;
+  const bool named = server >= 0 && gesher::LookupSocket(server, &state) &&
+                     gesher::ws::GetPeerName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
+  Check("named connect: the client end bound a hidden name", named);
+  const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
+  Check("named connect: its file exists while the connection is known",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+  if (server >= 0) close(server);
+  Sleep(100);
+  Check("named connect: and goes once both ends closed",
+        named && GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
+  if (listener >= 0) close(listener);
+  unlink(path.c_str());
+}
+
+// A second broker for an already-served device exits before cleaning hidden
+// names. The existing connection must keep its file and descriptor transport.
+void DuplicateBrokerKeepsNamedConnection() {
+  int sv[2] = {-1, -1};
+  const bool connected = NamedPair(sv);
+  Check("duplicate broker: a named connection", connected);
+  if (!connected) return;
+  gesher::SocketFd state;
+  gesher::ws::Address hidden;
+  const bool named = gesher::LookupSocket(sv[0], &state) &&
+                     gesher::ws::GetSockName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
+  const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
+  Check("duplicate broker: its hidden file exists",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+  wchar_t self[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  std::wstring broker = length > 0 && length < MAX_PATH ? std::wstring(self, length) : std::wstring();
+  const size_t slash = broker.find_last_of(L"\\/");
+  const bool located = slash != std::wstring::npos;
+  if (located) broker = broker.substr(0, slash + 1) + L"binderd.exe";
+  std::wstring command = L"\"" + broker + L"\"";
+  STARTUPINFOW startup = {};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info = {};
+  const bool started = located && CreateProcessW(broker.c_str(), command.data(), nullptr, nullptr, FALSE,
+                                                0, nullptr, nullptr, &startup, &info);
+  Check("duplicate broker: another broker starts for the same device", started);
+  Child duplicate;
+  if (started) {
+    CloseHandle(info.hThread);
+    duplicate.process = info.hProcess;
+  }
+  Check("duplicate broker: the existing owner rejects it", started && WaitChild(&duplicate) == 2);
+  Check("duplicate broker: the live connection's file remains",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+  int pipefd[2] = {-1, -1};
+  const bool pipe_ready = pipe2(pipefd, O_NONBLOCK) == 0;
+  const bool sent = pipe_ready && SendFd(sv[0], 'd', pipefd[1]) == 1;
+  Check("duplicate broker: descriptor send still succeeds", sent);
+  char byte = 0;
+  int received = -1;
+  Check("duplicate broker: the receiver still gets the descriptor",
+        sent && ReceiveFd(sv[1], &byte, &received) == 1 && byte == 'd' && received >= 0);
+  Check("duplicate broker: the descriptor still reaches the same pipe",
+        received >= 0 && write(received, "d", 1) == 1 && ReadPipe(pipefd[0]) == 'd');
+  if (received >= 0) close(received);
+  if (pipefd[0] >= 0) close(pipefd[0]);
+  if (pipefd[1] >= 0) close(pipefd[1]);
+  close(sv[0]);
+  close(sv[1]);
+  Check("duplicate broker: normal close still removes the hidden file",
+        named && GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
 }
 
 }  // namespace
@@ -418,20 +637,30 @@ int main(int argc, char** argv) {
   if (argc >= 2 && strcmp(argv[1], "--quota") == 0) return ChildQuota();
   if (argc >= 2 && strcmp(argv[1], "--hold") == 0 && argc >= 4) return ChildHold(argv);
   if (argc >= 2 && strcmp(argv[1], "--steal") == 0 && argc >= 3) return ChildSteal(argv);
+  if (argc >= 2 && strcmp(argv[1], "--connect") == 0 && argc >= 3) return ChildConnect(argv);
+  if (argc >= 2 && strcmp(argv[1], "--hold-connected") == 0 && argc >= 4) return ChildHoldConnected(argv);
   const char* device = getenv("GESHER_BINDER");
   if (device == nullptr || device[0] == '\0' || !gesher::UnixRightsAvailable()) {
     std::printf("unix rights processes: no descriptor broker ($GESHER_BINDER)\n");
     return 2;
   }
   std::printf("unix rights processes: SCM_RIGHTS between separate processes\n");
-  ReceiverInChild();
+  ReceiverInChild(false);
   ReceiverClosedInChild(SOCK_STREAM, "SOCK_STREAM");
   ReceiverClosedInChild(SOCK_DGRAM, "SOCK_DGRAM");
   ReceiverClosedInChild(SOCK_SEQPACKET, "SOCK_SEQPACKET");
   QuotaPerSender();
-  QueueAuthenticated();
+  QueueAuthenticated(false);
   ReceiverHalfClosed();
-  ReceiverKilled();
+  ReceiverKilled(false);
+  ReceiversKilledTogether();
+  // Named (filesystem) connections (N43).
+  ReceiverInChild(true);
+  ReceiverClosedInChild(SOCK_STREAM, "named SOCK_STREAM", true);
+  QueueAuthenticated(true);
+  NamedConnectFromChild();
+  DuplicateBrokerKeepsNamedConnection();
+  ReceiverKilled(true);
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

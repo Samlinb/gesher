@@ -1,8 +1,11 @@
 # 0088: AF_UNIX credentials and descriptor passing
 
 Status: accepted, 2026-11-20 (the maintainer accepted the credentials' trust
-boundary in section 2). Phases 1, 2 and 3 are implemented for socketpairs;
-section 5 records where the implementation differs from sections 1 and 3.
+boundary in section 2). Phases 1, 2 and 3 are implemented for socketpairs,
+and `SCM_RIGHTS` also for named (filesystem) stream connections (the
+maintainer approved hidden per-connection names and broker slots for them,
+2026-11-30); section 5 records where the implementation differs from
+sections 1 and 3.
 
 ## Context
 
@@ -165,6 +168,9 @@ Each phase is a PR with contract tests:
   message from an unnamed peer has no source address. This retains the same
   logical type and endpoint after duplication and transfer. Datagram
   backpressure and last-peer shutdown still follow the existing transport.
+  Named-stream identity adds a metadata flag and moves the peer-pid field
+  by one bit, requiring Binder wire version 6 as well as rights protocol 9.
+  Both handshakes reject old peers before interpreting their socket metadata.
 - **The broker (phase 2)** is a third kind of binderd connection
   (`binder_wire.h`, `kHelloRights`). binderd knows the caller by the pipe's
   client process id. Tokens are 128 bits from `BCryptGenRandom`. Datagram pairs
@@ -297,8 +303,16 @@ Each phase is a PR with contract tests:
   receiver's connection was reset; any row, `TIME_WAIT` included, counts as
   alive, as an open end reaches it after both sides' `shutdown(SHUT_WR)`).
   It does so when a rights connection ends (at most once a second) and
-  before it refuses a sender over its quota; the table is read outside the
-  broker's lock and applied only to groups deposited before the read. Not released: such queues' sockets in
+  before it refuses a sender over its quota (at most every 100 ms, so that
+  a sender that stays over its quota does not read the table on every
+  send); the table is read outside the broker's lock and applied only to
+  groups deposited before the read. A sweep that the rate limit holds back,
+  that cannot read the table, or that finds a gone receiver's queue with a
+  group deposited after its read, is due again: a broker thread runs it once
+  a second until one completes (at most 30 tries per trigger), so the exit
+  of a receiver's last holder within a second of another exit still
+  releases its queue, without waiting for a later exit or a sender over its
+  quota. Not released: such queues' sockets in
   flight do not release their own queues in turn (the broker closes their
   handles), the groups of datagrams queued for an end whose holder died,
   and a datagram that arrives between a datagram end's drain and its native
@@ -336,18 +350,96 @@ Each phase is a PR with contract tests:
   Windows user without an AppContainer (the AppContainer mode of ADR 0090
   is experimental), so a process could reach another's handles anyway;
   these checks keep the broker from handing them out.
-- **Protocol 8 sections.** The doorbell and stream positions sections are
-  named for the rights version (`...-v8-`): processes and a broker of
-  different versions refuse each other's hello and never share them, so a
-  process of an older install reads its stream pairs without descriptors
-  rather than misreading this broker's. Gesher's processes and binderd come
-  from one install and restart together.
-- **Not done:** `SCM_RIGHTS` on named `AF_UNIX` sockets (native Windows
-  `AF_UNIX`, which has no ancillary data and no per-connection identity the
-  broker could key a queue by) and on `AF_INET` sockets still fails with
-  `EOPNOTSUPP`; so does `SCM_RIGHTS` without a broker (`$GESHER_BINDER`).
-  Linux's garbage collection of sockets in flight that only reach
-  themselves is not done either.
+- **Named stream connections (N43, rights protocol 9).** A named `AF_UNIX`
+  socket is a native Windows `AF_UNIX` stream socket, which carries no
+  ancillary data and has no per-connection identity of its own: a client
+  that bound no name has an empty name at both ends. Before a Gesher client
+  that bound no name connects to a pathname, `connect` binds it to a hidden
+  name: the broker's prefix (its hello: `%LOCALAPPDATA%\Gesher\u\` and a
+  hash of the device) and 24 random hexadecimal digits. Both ends then name
+  the connection (the client end as its own name, the accepted end as its
+  peer's), and the broker gives its two ends slots of their own
+  (`kRightsNamed`, from 65536 up; a socketpair end's slot stays its
+  loopback port), allocated by the first end that asks (`connect` and
+  `accept` ask at once; an end that moved to another process asks on its
+  first use) with their positions at 0. A tagged named end acquires its slots
+  before any nonempty send or receive; registration failure returns its error
+  without transferring bytes. A temporary broker error can then be retried
+  without losing the byte positions that associate descriptors with data.
+  Connections made without hidden-name support keep their ordinary byte-only
+  behavior. Stream queues, positions, the
+  doorbell, boundaries, `MSG_CTRUNC`, receiver close and the per-sender
+  quota then work as on a stream pair, by slot (a queue's key is the
+  receiving slot << 32 | the sending slot). Every queue call names the
+  caller's handle of its end; the broker reads that end's names and
+  accepts only the end of that connection whose slot the call names, else
+  `EPERM`. The hidden name's file stays while the broker knows the
+  connection, so no other socket can bind the name and pass for one of its
+  ends; the broker removes it once both ends retired (their last handles
+  closed). Gesher reports a hidden name as an unnamed address, as Linux does
+  for a client that bound none: `getsockname` of the client, `getpeername`
+  and `accept`'s address at the accepted end have length
+  `sizeof(sa_family_t)`. `recvfrom` at the accepted end reports no source
+  address (length zero) and leaves the caller's address buffer untouched.
+  A named stream end keeps `SO_LINGER` in its
+  description as a pair end does (one set natively before `connect` or on
+  the listener moves there). A receiving end whose last holder was killed is
+  found by its sending end: Windows reports the reset of a connection closed
+  with bytes unread (`POLLERR` at the other end), and the broker asks the
+  sending end through a holder of it it saw (any queue call or `kRightsNamed`
+  of that end), in the same sweeps as for pairs, and when an end retires.
+  While the broker asks, its copy of the end is one more handle: a closing
+  holder that sees exactly two asks again a few times (up to 5 ms), and a
+  sweep that finds its copy the last one retires the end itself, so a close
+  during a sweep still releases what waits for the end.
+  Differences and limits:
+  - a client that bound a name of its own, a client outside Gesher (a
+    Windows program), and a connection made without a broker carry no
+    descriptors (`EOPNOTSUPP`, as before); so does a connection whose
+    `connect` failed and was retried on the same socket (its hidden name was
+    removed with the failure);
+  - one broker round trip per `connect` and per `accept`, one more per close
+    of the last handle of an end (`kRightsRetire`, as for pairs), and one per
+    process an end moves to;
+  - a hidden-bound endpoint closed while its asynchronous connect is pending,
+    or before successful slot registration, can leave an unregistered hidden
+    file until broker restart. The broker cannot infer that no peer exists
+    merely because it has no record: a connection can already be waiting for
+    `accept`, or registration can have failed temporarily. Removing the file
+    then would prevent that legitimate peer from registering later. Immediate
+    hard `connect` failures still remove their hidden name;
+  - the broker keeps a connection whose one end retired until the other does
+    or is found gone; a remaining end whose holders are all killed later, and
+    whose sending end is already closed, is not found (its queue and the
+    connection's slots stay until the broker restarts, which removes the
+    hidden names it left);
+  - registered connections can also remain after ordinary closes without an
+    accepted server endpoint: `connect` allocates both slots; if the client
+    closes before `accept`, and the listener then closes with that connection
+    still pending, no accepted description exists to retire the server slot.
+    Holder exit without `close` on a byte-only connection can leave the same
+    state: the sweep visits outstanding descriptor queues and requires an
+    observable peer reset, not just an absence from its recent-holder list.
+    These cases retain the hidden file and both slots until broker restart,
+    even when no `SCM_RIGHTS` was used. The named range holds 65,536
+    connections; enough retained connections exhaust it and new named slot
+    registrations fail with `ENOBUFS`. These registered-connection lifetime
+    gaps remain unresolved, separately from unregistered hidden-file cleanup;
+    absence from the holder list is not proof of closure, because a live end
+    can be in transit or not yet registered by its new process;
+  - a process holding an end whose connection the broker forgot can still
+    write its positions slot (as section 5 records for positions in
+    general); the broker reuses named slots round the range, last.
+- **Protocol 9 sections.** The doorbell and stream positions sections are
+  named for the rights version (`...-v9-`) and hold a slot for every port
+  and named slot: processes and a broker of different versions refuse each
+  other's hello and never share them, so a process of an older install reads
+  its stream pairs without descriptors rather than misreading this broker's.
+  Gesher's processes and binderd come from one install and restart together.
+- **Not done:** `SCM_RIGHTS` on `AF_INET` sockets and on named connections
+  listed above still fails with `EOPNOTSUPP`; so does `SCM_RIGHTS` without a
+  broker (`$GESHER_BINDER`). Linux's garbage collection of sockets in flight
+  that only reach themselves is not done either.
 
 ## Consequences
 
