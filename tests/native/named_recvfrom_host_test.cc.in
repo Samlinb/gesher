@@ -2,6 +2,7 @@
 // Native stream I/O leaves its address output untouched, as Winsock documents.
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <sys/socket.h>
@@ -44,7 +45,7 @@ bool CopyFromUser(void* out, const void* in, size_t n) {
   return true;
 }
 bool CopyToUser(void* out, const void* in, size_t n) { return CopyFromUser(out, in, n); }
-int GetPeerName(Socket, Address* out) {
+int GetPeerName(Socket, Address* out, const std::shared_ptr<SocketDescription>&) {
   ++fixture::peer_calls;
   if (fixture::peer_error) return errno = fixture::peer_error, -1;
   *out = fixture::peer;
@@ -52,6 +53,9 @@ int GetPeerName(Socket, Address* out) {
   return 0;
 }
 void SetReceivePacketInfo(PacketInfo*) {}
+// The protected runtime's datagram relay: absent here, never to be reached.
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>&) { return false; }
+int RetainedPassCredentials(bool, bool*, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 ptrdiff_t RecvOwned(Socket, Buffer* buffers, size_t count, int, Address* from,
                    std::shared_ptr<SocketDescription>& description, bool,
                    int*, UnixCredentials*, RightsToken*, std::vector<int>*) {
@@ -81,6 +85,11 @@ bool Lookup(int, SocketFd* state) {
 }
 bool WouldBlock(const SocketFd&, int, int) { return false; }
 int ToMsgFlags(int flags) { return flags; }
+// As socket.cc's: an AF_UNIX socketpair end (ADR 0088, N44).
+bool IsUnixPairEnd(const ws::SocketDescription& description) {
+  return description.unix_datagram_pair.load() || description.unix_stream_pair.load() ||
+         description.unix_seqpacket_pair.load();
+}
 
 @RECV_BUFFERS@
 

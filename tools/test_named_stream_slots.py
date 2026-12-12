@@ -25,10 +25,16 @@ def main() -> int:
     path = "compat/posix/src/winsock.cc"
     source = (subprocess.check_output(["git", "show", args.source_ref + ":" + path], cwd=ROOT).decode()
               if args.source_ref else (ROOT / path).read_text())
-    first, after = "bool StreamSlots(", "\nstatic ptrdiff_t SendOwnedBody("
-    if source.count(first) != 1 or source.count(after) != 1:
+    # The function alone, through its closing brace at the top level: what
+    # follows it in winsock.cc (the datagram relay) is not part of the fixture.
+    first, close = "bool StreamSlots(", "\n}\n"
+    if source.count(first) != 1:
         raise ValueError("ambiguous stream-slots boundary")
-    body = source[source.index(first):source.index(after)]
+    start = source.index(first)
+    end = source.find(close, start)
+    if end < 0:
+        raise ValueError("unterminated stream-slots body")
+    body = source[start:end + len(close)]
     template = (ROOT / "tests/native/named_stream_slots_host.cc.in").read_text()
     if template.count("@STREAM_SLOTS@") != 1:
         raise ValueError("ambiguous stream-slots fixture boundary")
