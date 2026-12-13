@@ -254,6 +254,46 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
   return ERROR_SUCCESS;
 }
 
+// Android's per-package parents (data/data, data/user_de/0) are trusted roots:
+// private-data isolation transitions require SYSTEM ownership and a protected
+// DACL on them. Earlier sessions let the guest create them, owned by the
+// runtime identity with an inherited DACL. Convert exactly that case, once,
+// on the pinned directory; PrivateDirectory then validates the result as it
+// validates every other root. Any other owner is left for that validation.
+DWORD AdoptRuntimeDirectory(const std::wstring& path, PSID runtime_user) {
+  const Handle directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (directory.get() == INVALID_HANDLE_VALUE) {
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(directory.get(), &info)) return GetLastError();
+  if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    return ERROR_ACCESS_DENIED;
+  }
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR actual = nullptr;
+  DWORD status = GetSecurityInfo(directory.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+      &owner, nullptr, nullptr, nullptr, &actual);
+  const LocalMemory release(actual);
+  if (status != ERROR_SUCCESS) return status;
+  if (!owner || !runtime_user || !EqualSid(owner, runtime_user)) return ERROR_SUCCESS;
+  PSECURITY_DESCRIPTOR raw = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &raw, nullptr)) return GetLastError();
+  const LocalMemory security(raw);
+  PSID system_owner = nullptr; PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+  if (!GetSecurityDescriptorOwner(raw, &system_owner, &defaulted) || !system_owner ||
+      !GetSecurityDescriptorDacl(raw, &present, &acl, &defaulted) || !present || !acl) {
+    return ERROR_INVALID_SECURITY_DESCR;
+  }
+  return SetSecurityInfo(directory.get(), SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+      system_owner, nullptr, acl, nullptr);
+}
+
 // Only RunProtectedAndroid calls this, after the installed LocalSystem
 // entrypoint validated the fixed installation and its ancestors. The bounded
 // last-startup record is outside the guest runtime/data and is never an input.
@@ -981,7 +1021,10 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   }
   startup_stage_ = "data.protected-directories";
   for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
-                          data_ + L"\\media", data_ + L"\\media\\0"}) {
+                          data_ + L"\\media", data_ + L"\\media\\0",
+                          data_ + L"\\data", data_ + L"\\user_de", data_ + L"\\user_de\\0"}) {
+    status = AdoptRuntimeDirectory(path, identity_->sid());
+    if (status != ERROR_SUCCESS) return status;
     status = PrivateDirectory(path, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
@@ -989,7 +1032,8 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   }
   startup_stage_ = "data.server-acls";
   for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
-                          data_ + L"\\media", data_ + L"\\media\\0"}) {
+                          data_ + L"\\media", data_ + L"\\media\\0",
+                          data_ + L"\\data", data_ + L"\\user_de", data_ + L"\\user_de\\0"}) {
     // Each trusted root intentionally protects its DACL from inheritance.
     // Give the server its explicit lowbox grant on every such boundary.
     status = container::Grant(path, service_profile_->sid.value, FILE_ALL_ACCESS, true);
