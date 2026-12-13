@@ -51,9 +51,16 @@ def main() -> int:
     if descriptions is not None:
         print("Binder FD descriptions SHA256 " + hashlib.sha256(descriptions).hexdigest(), flush=True)
     text = source.decode("utf-8")
+    internal = read("compat/posix/src/internal.h").decode("utf-8")
+    state = read("compat/posix/src/socket_state.cc").decode("utf-8") if "SocketCapabilityOwner" in text else ""
     substitutions = {
+        "@CAPABILITY_OWNER_DECL@": section(internal, "class SocketCapabilityOwner {", "// A pinned transfer owns")
+            if state else "",
+        "@CAPABILITY_OWNER@": section(state, "SocketCapabilityOwner::SocketCapabilityOwner()", "}  // namespace gesher\n")
+            if state else "",
         "@SHARED_DESCRIPTIONS@": str(int(shared_descriptions)),
         "@SOCKET_DESCRIPTIONS@": str(int(b"kSocketFileDescription" in wire)),
+        "@SOCKET_CAPABILITIES@": str(int(b"CaptureSocketTransfer" in source)),
         "@NATIVE_FENCES@": str(int(b"kNativeFenceFileDescription" in wire)),
         "@PIPE@": section(text, "bool ReadExact(HANDLE pipe,", "std::wstring PipeName() {"),
         "@ALLOCATION@": section(text, "struct Allocation {", "std::mutex files_mutex;"),

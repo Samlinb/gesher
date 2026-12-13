@@ -29,11 +29,25 @@ def main() -> int:
     if source.count(first) != 1 or source.count(after) != 1:
         raise ValueError("ambiguous stream-slots boundary")
     body = source[source.index(first):source.index(after)]
+    shared_path = "compat/posix/src/socket_state.cc"
+    if args.source_ref:
+        historical = subprocess.run(["git", "show", args.source_ref + ":" + shared_path], cwd=ROOT,
+                                    text=True, capture_output=True, check=False)
+        shared_source = historical.stdout if historical.returncode == 0 else ""
+    else:
+        shared_source = (ROOT / shared_path).read_text()
+    signature = "bool SharedStreamSlots("
+    if signature in shared_source:
+        start = shared_source.index(signature)
+        shared_body = shared_source[start:shared_source.index("\n}\n", start) + 3]
+    else:
+        shared_body = "bool SharedStreamSlots(Socket, SocketDescription&, uint32_t*, uint32_t*) { return errno = EOPNOTSUPP, false; }"
     template = (ROOT / "tests/native/named_stream_slots_host.cc.in").read_text()
-    if template.count("@STREAM_SLOTS@") != 1:
+    if template.count("@STREAM_SLOTS@") != 1 or template.count("@SHARED_STREAM_SLOTS@") != 1:
         raise ValueError("ambiguous stream-slots fixture boundary")
-    template = template.replace("@STREAM_SLOTS@", body)
+    template = template.replace("@STREAM_SLOTS@", body).replace("@SHARED_STREAM_SLOTS@", shared_body)
     print("STREAM_SLOTS SHA256 " + hashlib.sha256(body.encode()).hexdigest(), flush=True)
+    print("SHARED_STREAM_SLOTS SHA256 " + hashlib.sha256(shared_body.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix="gesher-named-stream-slots-") as temporary:
         folder = Path(temporary)
         generated, executable = folder / "test.cc", folder / "test"

@@ -30,14 +30,26 @@ def main() -> int:
     if source.count(begin) != 1 or source.count(end) != 1:
         raise RuntimeError('Production receive boundary is not unique')
     body = source[source.index(begin):source.index(end, source.index(begin))]
+    name_begin = 'int SharedUnixName(' if 'int SharedUnixName(' in source else 'bool SharedUnixName('
+    name_end = '\n// An end of an AF_UNIX socketpair'
+    names = (source[source.index(name_begin):source.index(name_end, source.index(name_begin))]
+             if name_begin in source else '')
+    public_begin = 'static int WriteSocketName('
+    if public_begin not in source:
+        public_begin = 'int getsockname('
+    public = source[source.index(public_begin):source.index('\nint shutdown(', source.index(public_begin))]
+    pair_begin = source.index('bool IsUnixPairEnd(')
+    pair = source[pair_begin:source.index('\n}\n', pair_begin) + 3]
     template = (ROOT / 'tests/native/named_recvfrom_host_test.cc.in').read_text()
     if template.count('@RECV_BUFFERS@') != 1:
         raise RuntimeError('Receive fixture boundary is not unique')
     print('RECV_BUFFERS SHA256 ' + hashlib.sha256(body.encode()).hexdigest(), flush=True)
+    print('SHARED_UNIX_NAME SHA256 ' + hashlib.sha256(names.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix='gesher-named-recvfrom-') as temporary:
         folder = Path(temporary)
         generated, executable = folder / 'receive.cc', folder / 'receive'
-        generated.write_text(template.replace('@RECV_BUFFERS@', body))
+        generated.write_text(template.replace('@RECV_BUFFERS@', body).replace('@SHARED_UNIX_NAME@', names)
+                             .replace('@PUBLIC_NAMES@', pair + public))
         command = shlex.split(args.cxx) + [
             '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
             '-I' + str(ROOT / 'compat/posix/src'), str(generated), '-o', str(executable),

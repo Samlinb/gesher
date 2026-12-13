@@ -1,0 +1,66 @@
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <vector>
+
+uint32_t g_rights_in_flight = 0;
+struct RightsGroup { uint64_t sender; std::vector<int> entries; };
+@QUOTA@
+@RELEASE@
+
+unsigned checks = 0, failures = 0;
+void Check(bool ok, const char* name) {
+  ++checks;
+  if (!ok) { ++failures; std::fprintf(stderr, "FAIL process quota: %s\n", name); }
+}
+
+int main() {
+  const RightsProcessKey original{123, 100000};
+  const uint64_t first = AttachRightsQuota(original);
+  Check(first != 0, "a real process incarnation receives an identity");
+  Check(AttachRightsQuota(original) == first && g_rights_quota_owners.at(original).sessions == 2,
+        "simultaneous sessions share the same quota");
+  g_rights_sender_in_flight[first] = 3;
+  g_rights_in_flight = 3;
+  RightsGroup one{first, {1, 2}}, two{first, {3}};
+  DetachRightsQuota(first);
+  Check(g_rights_quota_owners.at(original).sessions == 1 && g_rights_sender_in_flight.at(first) == 3,
+        "one disconnect leaves another session and queued accounting intact");
+  DetachRightsQuota(first);
+  Check(g_rights_quota_owners.at(original).sessions == 0 && g_rights_sender_in_flight.at(first) == 3,
+        "last session disconnect does not release successful queued sends");
+  Check(AttachRightsQuota(original) == first && g_rights_sender_in_flight.at(first) == 3,
+        "reconnection retains the original in-flight count");
+  const RightsProcessKey reused_pid{123, 100001};
+  const uint64_t second = AttachRightsQuota(reused_pid);
+  Check(second != 0 && second != first && g_rights_sender_in_flight.count(second) == 0,
+        "a reused pid cannot inherit an older process's quota");
+  ForgetInFlight(&one);
+  Check(g_rights_in_flight == 1 && g_rights_sender_in_flight.at(first) == 1,
+        "actual group release decrements only the original process");
+  DetachRightsQuota(first);
+  Check(g_rights_quota_keys.count(first) == 1, "outstanding group keeps a disconnected identity");
+  ForgetInFlight(&two);
+  Check(g_rights_in_flight == 0 && !g_rights_sender_in_flight.count(first) &&
+        !g_rights_quota_keys.count(first) && !g_rights_quota_owners.count(original),
+        "last group release reclaims the idle identity");
+  Check(g_rights_quota_keys.count(second) == 1 && g_rights_quota_owners.at(reused_pid).sessions == 1,
+        "old process cleanup does not affect its pid's successor");
+  DetachRightsQuota(second);
+  Check(g_rights_quota_keys.empty() && g_rights_quota_owners.empty(), "idle final session leaves no registry entry");
+  const uint64_t third = AttachRightsQuota(original);
+  g_rights_sender_in_flight[third] = 1;
+  g_rights_in_flight = 1;
+  RightsGroup last{third, {1}};
+  ForgetInFlight(&last);
+  Check(g_rights_quota_keys.count(third) == 1, "an active session keeps its identity after its queue empties");
+  Check(AttachRightsQuota(original) == third, "next concurrent session joins the active empty quota");
+  DetachRightsQuota(third);
+  DetachRightsQuota(third);
+  Check(g_rights_quota_keys.empty(), "all references must end before an identity is forgotten");
+  g_rights_next_sender = UINT64_MAX;
+  Check(AttachRightsQuota({456, 200000}) == 0 && g_rights_quota_keys.empty(),
+        "identity exhaustion cannot wrap and reuse an old quota");
+  std::printf("Rights process quota: %u checks, %u failures\n", checks, failures);
+  return failures != 0;
+}

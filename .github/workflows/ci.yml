@@ -609,6 +609,15 @@ jobs:
           python3 tools/test_named_stream_slots.py --sanitize
           python3 tools/test_named_stream_io.py --sanitize
           python3 tools/test_named_recvfrom.py --sanitize
+          python3 tools/test_unix_rights_delivery.py --sanitize
+          python3 tools/test_socket_lifetime_graph.py --sanitize
+          python3 tools/test_socket_shared_lifecycle.py --sanitize
+          python3 tools/test_socket_partial_acquisition.py --sanitize
+          python3 tools/test_socket_control_busy.py --sanitize
+          python3 tools/test_socket_io_broker.py --sanitize
+          python3 tools/test_socket_bound_connect.py --sanitize
+          python3 tools/test_socket_pending_lifetime.py --sanitize
+          python3 tools/test_rights_process_quota.py --sanitize
           python3 tools/test_binder_startup.py
           python3 tools/test_named_sweep_snapshot.py
           python3 tools/test_socket_timeout_contracts.py --sanitize --linux-reference

@@ -9,6 +9,22 @@
 #include "socket_internal.h"
 #include "linux_socket.h"
 #include "netlink_internal.h"
+#include "socket_shared_wire.h"
+
+inline constexpr int ERROR_SUCCESS = 0;
+namespace gesher::socket_shared {
+inline int gate_error = 0;
+class View {
+ public:
+  State state{};
+  State* Data() { return &state; }
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) {}
+  int Error() const { return gate_error; }
+};
+}
 
 namespace ws = gesher::ws;
 using gesher::SocketFd;
@@ -17,7 +33,8 @@ namespace fixture {
 std::shared_ptr<ws::SocketDescription> description;
 ws::Address peer;
 ptrdiff_t receive_result = 1;
-int peer_error = 0, peer_calls = 0, failures = 0, checks = 0;
+int peer_error = 0, peer_calls = 0, local_error = 0, local_calls = 0, failures = 0, checks = 0;
+bool valid_fd = true;
 bool asked_receive_address = false;
 void Check(const char* what, bool ok) {
   ++checks;
@@ -33,13 +50,15 @@ void Reset(bool named = true) {
   std::memcpy(peer.data, path, sizeof(path));
   peer.data_len = sizeof(path);
   receive_result = 1;
-  peer_error = peer_calls = 0;
+  peer_error = peer_calls = local_error = local_calls = 0;
+  valid_fd = true;
+  gesher::socket_shared::gate_error = 0;
   asked_receive_address = false;
 }
 }
 namespace gesher::ws {
 bool CopyFromUser(void* out, const void* in, size_t n) {
-  if (n && (!out || !in)) return false;
+  if (n && (reinterpret_cast<uintptr_t>(out) < 4096 || reinterpret_cast<uintptr_t>(in) < 4096)) return false;
   if (n) std::memcpy(out, in, n);
   return true;
 }
@@ -51,13 +70,23 @@ int GetPeerName(Socket, Address* out) {
   errno = ERANGE;  // a successful query must not replace the receive errno
   return 0;
 }
+int GetSockName(Socket, Address* out) {
+  ++fixture::local_calls;
+  if (fixture::local_error) return errno = fixture::local_error, -1;
+  *out = fixture::peer;
+  return 0;
+}
 void SetReceivePacketInfo(PacketInfo*) {}
 ptrdiff_t RecvOwned(Socket, Buffer* buffers, size_t count, int, Address* from,
                    std::shared_ptr<SocketDescription>& description, bool,
                    int*, UnixCredentials*, RightsToken*, std::vector<int>*) {
   fixture::asked_receive_address = from != nullptr;
   // Winsock ignores source output on stream sockets; datagrams return it.
-  if (from && !description->unix_named_stream) *from = fixture::peer;
+  const auto* shared = description->shared ? description->shared->Data() : nullptr;
+  const bool unix_stream = description->unix_named_stream ||
+      (shared && shared->native_family == gesher::socket_shared::kNativeUnix &&
+       shared->native_type == gesher::socket_shared::kNativeStream);
+  if (from && !unix_stream) *from = fixture::peer;
   if (fixture::receive_result > 0 && count && buffers[0].len)
     static_cast<char*>(buffers[0].data)[0] = 'x';
   errno = fixture::receive_result < 0 ? EAGAIN : E2BIG;
@@ -65,6 +94,7 @@ ptrdiff_t RecvOwned(Socket, Buffer* buffers, size_t count, int, Address* from,
 }
 }
 namespace gesher {
+int ErrnoFromWin32(int) { return EIO; }
 ssize_t NetlinkRecv(std::shared_ptr<ws::SocketDescription>&, ws::Buffer*, size_t,
                     int, void*, uint32_t*, bool, int*) { return errno = EOPNOTSUPP, -1; }
 bool PeekRights(const ws::RightsToken&, std::vector<int>*, bool) { return false; }
@@ -75,6 +105,7 @@ bool IsHiddenUnixName(const ws::Address& a) {
 }
 }
 bool Lookup(int, SocketFd* state) {
+  if (!fixture::valid_fd) return errno = EBADF, false;
   state->socket = 1;
   state->description = fixture::description;
   return true;
@@ -82,7 +113,12 @@ bool Lookup(int, SocketFd* state) {
 bool WouldBlock(const SocketFd&, int, int) { return false; }
 int ToMsgFlags(int flags) { return flags; }
 
+@SHARED_UNIX_NAME@
 @RECV_BUFFERS@
+namespace public_names {
+static int NetlinkName(gesher::NetlinkState&, sockaddr*, socklen_t*, bool) { return errno = EOPNOTSUPP, -1; }
+@PUBLIC_NAMES@
+}
 
 int main() {
   using namespace fixture;
@@ -110,6 +146,47 @@ int main() {
         size == sizeof(sa_family_t) + peer.data_len && name.sun_family == AF_UNIX &&
         std::strcmp(name.sun_path, "listener.sock") == 0);
   Check("bound source preserves receive errno", errno == E2BIG);
+
+  Reset(); InitName(); size = sizeof(name);
+  description->shared = std::make_shared<gesher::socket_shared::View>();
+  auto* canonical = description->shared->Data();
+  canonical->native_family = gesher::socket_shared::kNativeUnix;
+  canonical->phase = static_cast<uint64_t>(gesher::socket_shared::Phase::kConnected);
+  const char original[] = "original-relative.sock";
+  std::memcpy(canonical->peer_name, original, sizeof(original));
+  canonical->peer_name_size = sizeof(original) + 1;
+  Check("canonical original peer name replaces the renamed native transport path",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + sizeof(original) && std::strcmp(name.sun_path, original) == 0 &&
+        errno == E2BIG);
+  canonical->peer_name_size = 1;
+  InitName(); size = sizeof(name);
+  Check("canonical unnamed peer leaves the caller source buffer untouched",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 && size == 0 &&
+        std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
+
+  Reset(false); InitName(); size = sizeof(name);
+  description->shared = std::make_shared<gesher::socket_shared::View>();
+  canonical = description->shared->Data();
+  canonical->native_family = gesher::socket_shared::kNativeUnix;
+  canonical->native_type = gesher::socket_shared::kNativeStream;
+  canonical->io_flags = gesher::socket_shared::kByteOnlyConnected;
+  std::memcpy(canonical->peer_name, original, sizeof(original));
+  canonical->peer_name_size = sizeof(original) + 1;
+  Check("byte-only Unix stream uses canonical peer spelling without selecting the rights protocol",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + sizeof(original) && std::strcmp(name.sun_path, original) == 0 &&
+        !description->unix_named_stream && !asked_receive_address && peer_calls == 0 && errno == E2BIG);
+  canonical->peer_name_size = 0;
+  InitName(); size = sizeof(name);
+  Check("unregistered native Unix stream queries its real peer after receiving bytes",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + peer.data_len && std::strcmp(name.sun_path, "listener.sock") == 0 &&
+        !asked_receive_address && peer_calls == 1 && errno == E2BIG);
+  receive_result = 0; InitName(); size = sizeof(name);
+  Check("byte-only Unix stream EOF leaves the source buffer untouched",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 0 &&
+        size == 0 && peer_calls == 1 && std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
 
   Reset(); InitName(); size = sizeof(name); receive_result = 0;
   Check("EOF has no source and needs no peer query",
@@ -148,6 +225,95 @@ int main() {
         RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
         asked_receive_address && peer_calls == 0 && name.sun_family == AF_UNIX &&
         std::strcmp(name.sun_path, "listener.sock") == 0);
+
+  namespace shared = gesher::socket_shared;
+  auto Canonical = [&] {
+    Reset(false);
+    description->shared = std::make_shared<shared::View>();
+    auto* state = description->shared->Data();
+    state->native_family = shared::kNativeUnix;
+    state->native_type = shared::kNativeStream;
+    state->phase = static_cast<uint64_t>(shared::Phase::kConnected);
+    std::memcpy(state->local_name, original, sizeof(original));
+    std::memcpy(state->peer_name, original, sizeof(original));
+    state->local_name_size = sizeof(original) + 1;
+    state->peer_name_size = sizeof(original) + 1;
+    local_error = EINVAL;
+    peer_error = ENOTCONN;
+    InitName(); size = sizeof(name);
+    return state;
+  };
+  auto Local = [&] { return public_names::getsockname(1, reinterpret_cast<sockaddr*>(&name), &size); };
+  auto Peer = [&] { return public_names::getpeername(1, reinterpret_cast<sockaddr*>(&name), &size); };
+  canonical = Canonical();
+  Check("public local name survives stale unbound provider context",
+        Local() == 0 && local_calls == 0 && size == sizeof(sa_family_t) + sizeof(original) &&
+        std::strcmp(name.sun_path, original) == 0);
+  InitName(); size = sizeof(name);
+  Check("public peer name survives stale unconnected provider context",
+        Peer() == 0 && peer_calls == 0 && size == sizeof(sa_family_t) + sizeof(original) &&
+        std::strcmp(name.sun_path, original) == 0);
+  InitName(); size = sizeof(name);
+  Check("recvfrom canonical peer survives stale unconnected provider context",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        byte == 'x' && peer_calls == 0 && std::strcmp(name.sun_path, original) == 0 && errno == E2BIG);
+  canonical->local_name_size = 1;
+  InitName(); size = sizeof(name);
+  Check("public hidden local binding is the unnamed Unix address",
+        Local() == 0 && local_calls == 0 && size == sizeof(sa_family_t) && name.sun_family == AF_UNIX);
+
+  for (auto phase : {shared::Phase::kPreparing, shared::Phase::kConnecting,
+                     shared::Phase::kFailed, shared::Phase::kRetired}) {
+    canonical = Canonical();
+    canonical->phase = static_cast<uint64_t>(phase);
+    Check("proposed or failed connection never publishes a successful peer",
+          Peer() == -1 && errno == ENOTCONN && peer_calls == 0 && size == sizeof(name) &&
+          std::memcmp(&name, &unchanged, sizeof(name)) == 0);
+    Check("a non-connected endpoint still keeps its actual bound local name", Local() == 0 && local_calls == 0);
+  }
+  canonical = Canonical();
+  canonical->phase = static_cast<uint64_t>(shared::Phase::kUnmanaged);
+  Check("unmanaged endpoint without positive connection proof asks native provider",
+        Peer() == -1 && errno == ENOTCONN && peer_calls == 1);
+  canonical->io_flags = shared::kByteOnlyConnected;
+  Check("positively associated byte-only peer uses its canonical name",
+        Peer() == 0 && peer_calls == 1 && !description->unix_named_stream &&
+        std::strcmp(name.sun_path, original) == 0);
+  canonical = Canonical(); canonical->peer_name_size = 0;
+  Check("unknown canonical peer retains native failure", Peer() == -1 && errno == ENOTCONN && peer_calls == 1);
+  canonical = Canonical(); canonical->peer_name_size = sizeof(canonical->peer_name) + 2;
+  Check("corrupt canonical name cannot leak a transport address", Peer() == -1 && errno == EIO && peer_calls == 0);
+  Canonical(); shared::gate_error = 5;
+  Check("failed canonical name gate never falls back to provider context", Peer() == -1 && errno == EIO && peer_calls == 0);
+  for (bool closing : {false, true}) {
+    Canonical(); description->native_closed = !closing; description->native_closing = closing;
+    Check("closed or closing descriptor cannot publish its retained local name",
+          Local() == -1 && errno == EBADF && local_calls == 0);
+    Check("closed or closing descriptor cannot publish its retained peer name",
+          Peer() == -1 && errno == EBADF && peer_calls == 0);
+  }
+  Reset(false); description->unix_datagram_pair = true; peer_error = ENOTCONN;
+  Check("disconnected datagram pair retains native getpeername failure", Peer() == -1 && errno == ENOTCONN);
+  Canonical(); valid_fd = false;
+  Check("invalid descriptor fails before canonical lookup", Peer() == -1 && errno == EBADF && peer_calls == 0);
+  for (bool peer_name : {false, true}) {
+    Canonical();
+    const auto query = peer_name ? public_names::getpeername : public_names::getsockname;
+    Check("name output rejects missing length", query(1, reinterpret_cast<sockaddr*>(&name), nullptr) == -1 && errno == EFAULT);
+    Check("name output rejects inaccessible length", query(1, reinterpret_cast<sockaddr*>(&name), reinterpret_cast<socklen_t*>(1)) == -1 && errno == EFAULT);
+    size = static_cast<socklen_t>(-1);
+    Check("name output rejects signed-negative capacity", query(1, reinterpret_cast<sockaddr*>(&name), &size) == -1 && errno == EINVAL);
+    size = 1;
+    Check("name output rejects inaccessible destination", query(1, reinterpret_cast<sockaddr*>(1), &size) == -1 && errno == EFAULT);
+    size = 0;
+    Check("zero capacity permits no address bytes and reports full size",
+          query(1, nullptr, &size) == 0 && size == sizeof(sa_family_t) + sizeof(original));
+    InitName(); size = 1;
+    Check("short public name buffer preserves its unrequested suffix",
+          query(1, reinterpret_cast<sockaddr*>(&name), &size) == 0 && size == sizeof(sa_family_t) + sizeof(original) &&
+          std::memcmp(reinterpret_cast<const char*>(&name) + 1,
+                      reinterpret_cast<const char*>(&unchanged) + 1, sizeof(name) - 1) == 0);
+  }
   std::printf("RecvBuffers source contracts: %d checks, %d failures\n", checks, failures);
   return failures != 0;
 }

@@ -40,6 +40,9 @@ bool owns_pipe = false, first_flag = false, cleaned_before_ownership = false;
 void Log(const char*, ...) {}
 void Winsock() {}
 void Serve(HANDLE) {}
+int g_socket_broker = 0;
+bool NewIdentity(int*) { return true; }
+void SocketLifetimeThread() {}
 DWORD GetLastError() { return last_error; }
 HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*) { return nullptr; }
 void* MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, DWORD) { return nullptr; }

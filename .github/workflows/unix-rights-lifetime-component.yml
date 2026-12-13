@@ -1,0 +1,116 @@
+name: unix-rights-lifetime-component
+on:
+  push:
+    branches: [fix/named-unix-shared-lifetime]
+  pull_request:
+    paths:
+      - 'compat/posix/**'
+      - 'compat/binder/**'
+      - 'compat/framework/app_container.cc'
+      - 'compat/framework/app_container.h'
+      - 'cmake/toolchain-llvm-mingw.cmake'
+      - 'aosp.lock'
+      - 'tests/native/unix_rights*'
+      - 'tests/native/unix_seqpacket*'
+      - 'probes/binder/binder_probe.cc'
+      - 'tools/unix-rights-retirement/**'
+      - 'tools/revocable-component/job_runner.cc'
+      - 'tools/pipe-component/prepare-inputs.py'
+      - '.github/workflows/unix-rights-lifetime-component.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: unix-rights-lifetime-component-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  LLVM_MINGW_TAG: '20261006'
+  LLVM_MINGW_NAME: llvm-mingw-20261006-ucrt-ubuntu-22.04-x86_64
+jobs:
+  linux-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the complete public Linux oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S tools/unix-rights-retirement -B linux-contract
+          cmake --build linux-contract --parallel 4
+          for probe in last_close transferred_close socket_identity linger_contract path_contract; do
+            timeout 30s "linux-contract/$probe"
+          done
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: toolchain
+        with:
+          path: ~/toolchain
+          key: ${{ env.LLVM_MINGW_NAME }}
+      - name: Fetch the repository's pinned compiler
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/toolchain"
+          curl --fail --location --retry 3 --max-time 240 \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW_NAME.tar.xz" \
+            --output "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          sha256sum "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$HOME/toolchain"
+      - name: Fetch the two pinned AOSP component inputs
+        run: python3 tools/pipe-component/prepare-inputs.py component-inputs
+      - name: Build the production POSIX and Binder implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends ninja-build
+          cmake -S tools/unix-rights-retirement -B component-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-llvm-mingw.cmake" \
+            -DLLVM_MINGW="$HOME/toolchain/$LLVM_MINGW_NAME" \
+            -DAOSP_DIR="$PWD/component-inputs"
+          timeout 600s cmake --build component-build --parallel 4
+          python3 tools/unix-rights-retirement/artifact.py --build component-build \
+            --inputs component-inputs --toolchain "$HOME/toolchain/$LLVM_MINGW_NAME" --output fixture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unix-rights-${{ github.sha }}-a${{ github.run_attempt }}
+          path: fixture/
+          if-no-files-found: error
+          retention-days: 14
+  windows:
+    needs: compile
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    # All independent fixtures keep their own strict deadlines and run once.
+    # Allow their bounded worst-case totals so one failure cannot hide others.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: unix-rights-${{ github.sha }}-a${{ github.run_attempt }}
+          path: fixture
+      - name: Run the owned Unix socket and Binder contracts without retries
+        shell: pwsh
+        run: tools/unix-rights-retirement/run.ps1 -Dir fixture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unix-rights-logs-${{ matrix.os }}-${{ github.sha }}-a${{ github.run_attempt }}
+          path: component-logs/
+          if-no-files-found: error
+          retention-days: 14

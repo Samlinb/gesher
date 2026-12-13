@@ -371,15 +371,11 @@ int ioctl(int fd, unsigned long request, ...) {
     int result;
     if (gesher::sock::InterfaceIoctl(request, argp, &result)) return result;
     if (request == FIONBIO) {
-      gesher::record_locks::DescriptorGuard descriptor_guard;
       gesher::SocketFd current;
       if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
       std::lock_guard<std::mutex> lock(state.description->status_mutex);
       const bool on = *argp != 0;
-      if (!state.description->native_nonblocking_datagram &&
-          gesher::ws::SetNonBlocking(state.socket, on) < 0) return -1;
-      state.description->nonblocking.store(on);
-      return 0;
+      return gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on);
     }
     return errno = ENOTTY, -1;
   }
@@ -468,15 +464,12 @@ int fcntl(int fd, int cmd, ...) {
           return O_RDWR | (state.description->nonblocking.load() ? O_NONBLOCK : 0);
         case F_SETFL:
           {
-            gesher::record_locks::DescriptorGuard descriptor_guard;
             gesher::SocketFd current;
             if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
             std::lock_guard<std::mutex> lock(state.description->status_mutex);
             const bool on = (arg & O_NONBLOCK) != 0;
             if (on != state.description->nonblocking.load()) {
-              if (!state.description->native_nonblocking_datagram &&
-                  gesher::ws::SetNonBlocking(state.socket, on) < 0) return -1;
-              state.description->nonblocking.store(on);
+              if (gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on) < 0) return -1;
             }
           }
           return 0;

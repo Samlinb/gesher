@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
 namespace pipe_fault {
 inline std::atomic<HANDLE> descriptor{nullptr};
@@ -51,6 +52,9 @@ bool BoundaryWriteFile(HANDLE handle, const void* input, DWORD wanted, DWORD* wr
 #include "binder_wire.h"
 #include "binder_file_descriptions.h"
 #include "binder_sg.h"
+#if BINDER_OUTPUT_CANONICAL
+#include "binder_output_socket_boundary.h"
+#endif
 
 #ifndef BINDER_OUTPUT_COUNTING
 #define BINDER_OUTPUT_COUNTING 1
@@ -181,6 +185,62 @@ struct Resource {
 #endif
   }
 };
+
+#if BINDER_OUTPUT_CANONICAL
+struct SocketResource {
+  HANDLE native = nullptr, peer = nullptr, section = nullptr;
+  std::shared_ptr<socket_shared::View> view;
+  SocketResource() {
+    Check(socket_boundary::CreateState(&section, &view), "create actual canonical section and gate");
+#ifdef _WIN32
+    WSADATA startup{};
+    Check(WSAStartup(MAKEWORD(2, 2), &startup) == 0, "initialize native socket boundary");
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    Check(listener != INVALID_SOCKET && bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
+          listen(listener, 1) == 0, "create real loopback transfer listener");
+    int length = sizeof(address);
+    Check(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0, "read real loopback listener address");
+    const SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Check(client != INVALID_SOCKET && connect(client, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0,
+          "connect actual transferred native socket");
+    const SOCKET accepted = accept(listener, nullptr, nullptr);
+    Check(accepted != INVALID_SOCKET && closesocket(listener) == 0, "accept real native transfer peer");
+    native = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(client));
+    peer = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(accepted));
+#else
+    int pair[2];
+    Check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "create actual canonical transfer socket pair");
+    native = HostHandle(pair[0]);
+    peer = HostHandle(pair[1]);
+#endif
+    view->Data()->flags |= socket_shared::kNonblocking;
+  }
+  ~SocketResource() {
+    if (native) Check(CloseNativeSocket(native), "close original native socket once");
+    if (peer) Check(CloseNativeSocket(peer), "close actual native transfer peer once");
+    view.reset();
+    if (section) CloseHandle(section);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+  }
+  void Verify(HANDLE adopted) const {
+    const char sent = 's';
+    char received = 0;
+#ifdef _WIN32
+    Check(send(static_cast<SOCKET>(reinterpret_cast<uintptr_t>(peer)), &sent, 1, 0) == 1 &&
+          recv(static_cast<SOCKET>(reinterpret_cast<uintptr_t>(adopted)), &received, 1, 0) == 1 && received == sent,
+          "adopted canonical native socket transfers actual bytes after staging retirement");
+#else
+    Check(send(HostFd(peer), &sent, 1, MSG_NOSIGNAL) == 1 && recv(HostFd(adopted), &received, 1, 0) == 1 && received == sent,
+          "adopted canonical native socket transfers actual bytes after staging retirement");
+#endif
+  }
+};
+#endif
 
 template<class T> T At(const std::vector<uint8_t>& bytes, size_t offset) {
   Check(offset <= bytes.size() && sizeof(T) <= bytes.size() - offset, "independent reply reader bounds");
@@ -750,6 +810,122 @@ void FileAndFailureContracts() {
   }
 }
 
+#if BINDER_OUTPUT_CANONICAL
+Payload SocketPayload(const SocketResource& socket) {
+  Payload payload;
+  flat_binder_object object{};
+  object.hdr.type = BINDER_TYPE_FD;
+  object.binder = reinterpret_cast<uintptr_t>(socket.native);
+  object.flags = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(socket.view->GateHandle()));
+  object.cookie = (reinterpret_cast<uintptr_t>(socket.view->GateHandle()) & 0xffffffff00000000ull) | 0x12345678u;
+  payload.data = Pattern(sizeof(object) + 19, 54);
+  std::memcpy(payload.data.data(), &object, sizeof(object));
+  payload.offsets = {0};
+  payload.descriptions.push_back({0, reinterpret_cast<uintptr_t>(socket.section), wire::kSocketFileDescription, 0});
+  return payload;
+}
+
+SocketHandles SocketStaging(const std::vector<uint8_t>& data, const std::vector<wire::FileDescription>& descriptions) {
+  Check(descriptions.size() == 1 && descriptions[0].kind == wire::kSocketFileDescription &&
+        descriptions[0].object_offset == 0, "canonical socket side table survives translation");
+  const auto object = At<flat_binder_object>(data, 0);
+  const uint64_t metadata = static_cast<uint64_t>(object.flags) | (object.cookie & 0xffffffff00000000ull);
+  Check(object.hdr.type == BINDER_TYPE_FD && (object.cookie & 0xffffffffu) == 0x12345678u,
+        "canonical gate metadata preserves the application's low cookie bits");
+  SocketHandles result{reinterpret_cast<HANDLE>(static_cast<uintptr_t>(object.binder)),
+                       reinterpret_cast<HANDLE>(static_cast<uintptr_t>(descriptions[0].shared_handle)),
+                       reinterpret_cast<HANDLE>(static_cast<uintptr_t>(metadata))};
+  Check(HandleOpen(result.native) && HandleOpen(result.section) && HandleOpen(result.gate),
+        "canonical native section and gate staging are all real open handles");
+  return result;
+}
+
+void CanonicalSocketOwnershipContracts() {
+  for (bool accepted : {false, true}) {
+    SocketResource socket;
+    Pair pair;
+    const auto payload = SocketPayload(socket);
+    pair.Send(payload, 0x321, TF_ONE_WAY);
+    auto delivery = DecodeDelivery(pair.receiver.WriteRead({}, 4096, true, true),
+                                  BR_TRANSACTION, 0x321, TF_ONE_WAY, pair.source.proc->uid);
+    const auto staged = SocketStaging(delivery.payload.data, delivery.payload.descriptions);
+    Check(staged.native != socket.native && staged.section != socket.section && staged.gate != socket.view->GateHandle(),
+          "canonical staging owns distinct native section and gate duplicates");
+    bool same_section = false, same_gate = false;
+    Check(socket_shared::SameObject(staged.section, socket.section, &same_section) == ERROR_SUCCESS && same_section &&
+          socket_shared::SameObject(staged.gate, socket.view->GateHandle(), &same_gate) == ERROR_SUCCESS && same_gate,
+          "canonical staging preserves exact section and gate object identity");
+    SocketHandles adopted;
+    if (accepted) {
+      Check(pair.receiver.Claim(delivery.id) == 0, "canonical delivery is claimed before publication");
+      adopted.section = DuplicateForReceiver(staged.section);
+      adopted.gate = DuplicateForReceiver(staged.gate);
+      adopted.native = DuplicateForReceiver(staged.native);
+    }
+    Check(pair.receiver.Finish(delivery.id, accepted) == 0, "canonical socket finish or abort completes");
+    Check(!HandleOpen(staged.native) && !HandleOpen(staged.section) && !HandleOpen(staged.gate),
+          "finish or abort closes the complete canonical staging triplet");
+    Check(HandleOpen(socket.native) && HandleOpen(socket.section) && HandleOpen(socket.view->GateHandle()),
+          "canonical finish preserves every original sender handle");
+    if (accepted) {
+      std::shared_ptr<socket_shared::View> adopted_view;
+      Check(socket_shared::View::Map(adopted.section, adopted.gate, &adopted_view) == ERROR_SUCCESS &&
+            adopted_view->Id() == socket.view->Id() &&
+            (socket_shared::Read(&adopted_view->Data()->flags) & socket_shared::kNonblocking),
+            "adopted socket observes the same canonical endpoint and options");
+      adopted_view->Data()->linger = (uint64_t{1} << 32) | 47;
+      Check(socket_shared::Read(&socket.view->Data()->linger) == ((uint64_t{1} << 32) | 47),
+            "actual mapped socket options remain shared after transfer");
+      pair.receiver.Free(delivery.id);
+      socket.Verify(adopted.native);
+      Check(pair.receiver.Finish(delivery.id, true) == -EINVAL && HandleOpen(adopted.native) &&
+            HandleOpen(adopted.section) && HandleOpen(adopted.gate),
+            "late finish never closes the receiver's independently adopted triplet");
+      adopted_view.reset();
+      CloseSocketHandles(adopted);
+    }
+    Check(pair.target.proc->buffers.empty(), "canonical socket buffer ownership is fully retired");
+  }
+  {
+    SocketResource socket;
+    Pair pair;
+    auto payload = SocketPayload(socket);
+    payload.data.resize(65536, 0x51);
+    pair.Send(payload, 0x322, TF_ONE_WAY);
+    SocketHandles staged;
+    {
+      std::lock_guard<std::mutex> lock(g_lock);
+      Check(pair.target.proc->buffers.size() == 1, "canonical output owns a real pending buffer");
+      const Buffer* buffer = pair.target.proc->buffers.begin()->second;
+      staged = SocketStaging(buffer->data, buffer->descriptions);
+    }
+    SetWriteFault(pair.receiver.server_handle, 7, 79);
+    WireReply request;
+    request.Put<uint32_t>(wire::kWriteRead);
+    request.Put<uint64_t>(4096);
+    request.Put<uint32_t>(1);
+    request.Put<uint32_t>(1);
+    Check(WriteMessage(pair.receiver.client, request), "submit actual canonical output before transport failure");
+    std::vector<uint8_t> incomplete;
+    Check(!ReadMessage(pair.receiver.client, &incomplete), "canonical partial output never becomes a complete reply");
+    pair.receiver.Close();
+    SetWriteFault(nullptr);
+    Check(pair.target.proc->threads.empty() && pair.target.proc->buffers.empty(),
+          "canonical transport failure retires its pending thread and buffer");
+    Check(!HandleOpen(staged.native) && !HandleOpen(staged.section) && !HandleOpen(staged.gate),
+          "canonical transport failure releases native section and gate staging");
+    Check(HandleOpen(socket.native) && HandleOpen(socket.section) && HandleOpen(socket.view->GateHandle()),
+          "canonical transport failure preserves the sender's complete ownership");
+    socket.Verify(socket.native);
+  }
+  // The automatic lifetime collector lies outside this output-only core.
+  // Release its metadata observers after every owned staging check completed.
+  g_socket_observers.clear();
+  RetryQuarantinedSocketHandles();
+  Check(g_socket_quarantine.empty(), "canonical output cleanup leaves no quarantined owner");
+}
+#endif
+
 Out Request(uint64_t limit, bool first, bool nonblocking) {
   Out input;
   input.Put(limit);
@@ -990,6 +1166,9 @@ int main(int argc, char** argv) {
   TransactionContracts();
   NestedAndErrorContracts();
   FileAndFailureContracts();
+#if BINDER_OUTPUT_CANONICAL
+  CanonicalSocketOwnershipContracts();
+#endif
   OutputOwnershipContracts(mode != "reference");
   Check(g_procs.empty(), "all direct broker process owners retire");
   std::printf("BINDER_OUTPUT_PASS checks=%u\n", checks);

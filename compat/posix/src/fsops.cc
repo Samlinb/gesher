@@ -173,10 +173,18 @@ int Rename(const char* oldpath, const char* newpath, unsigned flags) {
       !gesher::CheckExternalStorageAccess(to, gesher::AccessKind::kWrite)) {
     return -1;
   }
-  HANDLE h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                         nullptr);
+  HANDLE h = INVALID_HANDLE_VALUE;
+  // As with PosixDelete, wait out a transient native sharing collision. The
+  // Unix socket broker pins a target against replacement only while issuing
+  // one nonblocking connect, never for a listener's or connection's lifetime.
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    h = CreateFileW(from.c_str(), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                     nullptr);
+    if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+    Sleep(10);
+  }
   if (h == INVALID_HANDLE_VALUE) return gesher::FailWithLastError();
   if (!gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kWrite)) {
     CloseHandle(h);
@@ -241,15 +249,25 @@ int Rename(const char* oldpath, const char* newpath, unsigned flags) {
   rename->RootDirectory = nullptr;
   rename->FileNameLength = static_cast<DWORD>(target.size() * sizeof(wchar_t));
   memcpy(rename->FileName, target.c_str(), (target.size() + 1) * sizeof(wchar_t));
-  BOOL ok = SetFileInformationByHandle(h, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22), rename,
-                                       static_cast<DWORD>(bytes));
-  DWORD last = GetLastError();
+  BOOL ok = FALSE;
+  DWORD last = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    ok = SetFileInformationByHandle(h, static_cast<FILE_INFO_BY_HANDLE_CLASS>(22), rename,
+                                    static_cast<DWORD>(bytes));
+    last = GetLastError();
+    if (ok || last != ERROR_SHARING_VIOLATION) break;
+    Sleep(10);  // the replacement target can have the same brief admission pin
+  }
   CloseHandle(h);
   if (!ok && last != ERROR_NOT_SAME_DEVICE && last != ERROR_ALREADY_EXISTS) {
     // Volumes without POSIX renames (FAT) or older Windows: the classic one.
     DWORD move = (flags & kRenameNoReplace) != 0 ? 0 : MOVEFILE_REPLACE_EXISTING;
-    ok = MoveFileExW(from.c_str(), to.c_str(), move);
-    last = GetLastError();
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      ok = MoveFileExW(from.c_str(), to.c_str(), move);
+      last = GetLastError();
+      if (ok || last != ERROR_SHARING_VIOLATION) break;
+      Sleep(10);
+    }
   }
   if (!ok) {
     SetLastError(last);
