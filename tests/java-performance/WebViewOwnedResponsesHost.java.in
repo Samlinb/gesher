@@ -78,6 +78,9 @@ public final class WebViewOwnedResponsesHost {
     private final Geolocation mGeolocation = new Geolocation();
     private void retirePagePorts() {}
     private void removeListeners() {}
+    // FileOriginCors (setAllowUniversalAccessFromFileURLs) is not exercised here.
+    private boolean fileOriginEvent(int type, long id, int arg, String a, String b) { return false; }
+    private void stopFileOriginCors(WebView2Host host) {}
     private void devTools(String method, String params, Object callback) {
         if (mHost != null) mHost.commands.add(method);
     }

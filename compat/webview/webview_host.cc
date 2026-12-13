@@ -2949,6 +2949,8 @@ void Host::CallDevTools(const std::wstring& method, const std::wstring& params_j
         method.c_str(), params_json.empty() ? L"{}" : params_json.c_str(),
         GESHER_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
                         [weak, callback_id](HRESULT error, LPCWSTR json) -> HRESULT {
+                          // Callback id 0: nobody waits for the result.
+                          if (callback_id == 0) return S_OK;
                           if (auto impl = weak.lock()) {
                             impl->Report(kDevToolsResult, callback_id,
                                          static_cast<int32_t>(error),
@@ -2957,7 +2959,9 @@ void Host::CallDevTools(const std::wstring& method, const std::wstring& params_j
                           return S_OK;
                         })
             .get());
-    if (FAILED(hr)) impl->Report(kDevToolsResult, callback_id, static_cast<int32_t>(hr), L"null");
+    if (FAILED(hr) && callback_id != 0) {
+      impl->Report(kDevToolsResult, callback_id, static_cast<int32_t>(hr), L"null");
+    }
   });
 }
 
@@ -3025,6 +3029,23 @@ void Host::AuthReady(bool ready) {
   });
 }
 
+// Continues a Fetch.requestPaused unchanged, by the "requestId" of its JSON.
+static void ContinuePausedRequest(Impl* impl, const std::wstring& json) {
+  if (!impl->webview) return;
+  const std::wstring key = L"\"requestId\":\"";
+  size_t at = json.find(key);
+  if (at == std::wstring::npos) return;
+  at += key.size();
+  size_t end = json.find(L'"', at);
+  if (end == std::wstring::npos) return;
+  std::wstring params = L"{\"requestId\":" + JsonString(json.substr(at, end - at)) + L"}";
+  impl->webview->CallDevToolsProtocolMethod(
+      L"Fetch.continueRequest", params.c_str(),
+      GESHER_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+                      [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; })
+          .get());
+}
+
 void Host::ListenDevTools(const std::wstring& event) {
   std::weak_ptr<Impl> weak = impl_;
   Do(impl_, [event, weak](Impl* impl) {
@@ -3044,6 +3065,13 @@ void Host::ListenDevTools(const std::wstring& event) {
                           if (!impl) return S_OK;
                           CoString json;
                           args->get_ParameterObjectAsJson(json.Put());
+                          if (event == L"Fetch.requestPaused"
+                              && (impl->listener == nullptr || impl->destroyed || impl->closing)) {
+                            // Report drops it now: continue the request here, or it would
+                            // stay paused (a bridge call's XHR would then hold the destroy).
+                            ContinuePausedRequest(impl.get(), json.str());
+                            return S_OK;
+                          }
                           impl->Report(kDevToolsEvent, 0, 0, event, json.str());
                           return S_OK;
                         })

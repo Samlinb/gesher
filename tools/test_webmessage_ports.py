@@ -122,6 +122,8 @@ final class GesherWebViewProvider {
     static final class MessageListener {}
     final java.util.Map<String,MessageListener> mMessageListeners = new java.util.HashMap<>();
     void removeListeners() {}
+    // FileOriginCors is exercised by the WebView2 probe and FileOriginCorsTest.
+    void stopFileOriginCors(WebView2Host host) {}
 ''' + methods + "\n}\n"
         path = package / "GesherWebViewProvider.java"; path.write_text(adapter); inputs.append(str(path))
         inputs.append(str(ROOT / "tests/webmessage/PagePortBoundaryTest.java"))
