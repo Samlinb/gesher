@@ -215,16 +215,16 @@ void RightsStagingContracts() {
     Require(deposited.Get(&status)&&status==0&&deposited.Get(&token[0])&&deposited.Get(&token[1]),"receive deposited rights token");
     WireReply claim;claim.Put<uint32_t>(wire::kRightsClaim);claim.Put(token[0]);claim.Put(token[1]);claim.Put<uint64_t>(0);
     Require(WriteMessage(client.get(),claim)&&ReadMessage(client.get(),&bytes),"claim actual staged capabilities");
-    In delivered{bytes.data(),bytes.data()+bytes.size()};uint32_t count=0,kind=1;uint64_t staging[3]{},metadata=1;
-    Require(delivered.Get(&status)&&status==0&&delivered.Get(&count)&&count==1&&delivered.Get(&staging[0])&&
-        delivered.Get(&metadata)&&!metadata&&delivered.Get(&staging[1])&&delivered.Get(&kind)&&!kind&&
-        delivered.Get(&staging[2])&&delivered.p==delivered.end,"receive three real staging handles");
+    In delivered{bytes.data(),bytes.data()+bytes.size()};uint32_t count=0,kind=1;uint64_t staging[3]{},metadata=1,delivery=0;
+    Require(delivered.Get(&status)&&status==0&&delivered.Get(&delivery)&&delivery!=0&&delivered.Get(&count)&&count==1&&
+        delivered.Get(&staging[0])&&delivered.Get(&metadata)&&!metadata&&delivered.Get(&staging[1])&&
+        delivered.Get(&kind)&&!kind&&delivered.Get(&staging[2])&&delivered.p==delivered.end,"receive three real staging handles");
     std::array<FixtureHandle,3> captured;
     if(acknowledge){
       for(size_t i=0;i<captured.size();++i){HANDLE own=nullptr;
         Require(DuplicateHandle(GetCurrentProcess(),reinterpret_cast<HANDLE>(static_cast<uintptr_t>(staging[i])),
             GetCurrentProcess(),&own,0,FALSE,DUPLICATE_SAME_ACCESS),"capture separate receiver-owned capability");captured[i].reset(own);}
-      WireReply finish;finish.Put<uint32_t>(wire::kRightsFinish);
+      WireReply finish;finish.Put<uint32_t>(wire::kRightsFinish);finish.Put<uint64_t>(delivery);
       Require(WriteMessage(client.get(),finish)&&ReadMessage(client.get(),&bytes)&&bytes.size()==sizeof(int32_t),"ack captured rights");
       std::memcpy(&status,bytes.data(),sizeof(status));Require(status==0,"finish closes broker staging");
     }
@@ -269,7 +269,7 @@ void LocalRightsContracts() {
   auto group = std::make_shared<RightsGroup>();
   group->token[0] = 31; group->token[1] = 47; group->sender = 1; group->sender_pid = sender;
   group->sender_live = [&] { return sender_live; }; group->managed = true;
-  group->entries.push_back({duplicate(second->object), 0, nullptr, 2, second});
+  group->entries.push_back({duplicate(second->object), 0, nullptr, 2, {}, second});
   g_rights_groups[{31,47}] = group; g_rights_in_flight = 1; g_rights_sender_in_flight[1] = 1;
   LocalRights token{{31,47},1,0};
   Require(!outsider.enqueue(token, first), "another authenticated sender cannot bind a stolen group token");
@@ -306,7 +306,7 @@ void LocalRightsContracts() {
   auto cycle = [&](uint64_t key, auto carrier, auto carried) {
     auto value = std::make_shared<RightsGroup>(); value->token[0] = key; value->sender = key;
     value->carrier = carrier; value->managed = true;
-    value->entries.push_back({duplicate(carried->object),0,nullptr,2,carried});
+    value->entries.push_back({duplicate(carried->object),0,nullptr,2,{},carried});
     g_rights_groups[{key,0}] = value; ++g_rights_in_flight; g_rights_sender_in_flight[key] = 1;
   };
   cycle(51, first, second); cycle(52, second, first);
