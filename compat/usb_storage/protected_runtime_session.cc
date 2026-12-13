@@ -1356,6 +1356,7 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
     if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &user)) return GetLastError();
     desktop_sid.reset(user);
     spec.capabilities = {}; spec.desktop_user = user;
+    spec.token_query_reader = identity_->sid();
     spec.session_objects = spec.app_container_objects = spec.expected_package_objects = nullptr;
     // Initialize hands these same handles over once the guest authenticates.
     // Inherit them at creation too, so a bootstrap failure before that point

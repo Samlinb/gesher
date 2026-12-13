@@ -1239,6 +1239,14 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
   if (spec.namespace_create_result) *spec.namespace_create_result = {};
   if (!desktop_token || desktop_token == INVALID_HANDLE_VALUE || !result || *result ||
       !ValidSpec(spec, desktop_mode || private_broker)) return ERROR_INVALID_PARAMETER;
+  if (spec.token_query_reader) {
+    constexpr SID_IDENTIFIER_AUTHORITY accounts{SECURITY_NT_AUTHORITY};
+    if (!desktop_mode || !IsValidSid(spec.token_query_reader) ||
+        std::memcmp(GetSidIdentifierAuthority(spec.token_query_reader), &accounts, sizeof(accounts)) != 0 ||
+        *GetSidSubAuthorityCount(spec.token_query_reader) != SECURITY_SERVICE_ID_RID_COUNT ||
+        *GetSidSubAuthority(spec.token_query_reader, 0) != SECURITY_SERVICE_ID_BASE_RID ||
+        EqualSid(spec.token_query_reader, spec.desktop_user)) return ERROR_INVALID_PARAMETER;
+  }
   stage("launch.system-caller");
   if (!LocalSystemWorker()) return ERROR_ACCESS_DENIED;
 
@@ -1427,8 +1435,17 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     // broker runs as its private account. Grant query/read-control only; token
     // duplication, assignment, adjustment and every process-control right stay
     // outside this self-query grant.
-    const std::wstring token_policy = std::wstring(L"O:SYG:SYD:P(A;;0x000f01ff;;;SY)") +
+    std::wstring token_policy = std::wstring(L"O:SYG:SYD:P(A;;0x000f01ff;;;SY)") +
         ((private_broker || desktop_mode) ? L"(A;;0x00020008;;;" + std::wstring(sid_text) + L")" : L"");
+    if (spec.token_query_reader) {
+      wchar_t* reader_text = nullptr;
+      if (!ConvertSidToStringSidW(spec.token_query_reader, &reader_text)) return GetLastError();
+      const LocalMemory own_reader(reader_text);
+      // The protected broker authenticates this retained desktop process and
+      // its pipe token. Inspection grants no duplication or adjustment rights.
+      static_assert(TOKEN_QUERY == 0x00000008);
+      token_policy += L"(A;;0x00000008;;;" + std::wstring(reader_text) + L")";
+    }
     status = MakeDescriptor(token_policy.c_str(), &token_descriptor);
     if (status != ERROR_SUCCESS) return status;
     PSID token_owner = nullptr; BOOL token_defaulted = FALSE;

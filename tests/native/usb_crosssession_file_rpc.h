@@ -60,6 +60,23 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   Require(GetProcessId(peer.get())==input.peer_pid&&
       HeldSession(peer.get())==input.desktop_session&&
       WaitForSingleObject(peer.get(),0)==WAIT_TIMEOUT,"crosssession-retained-live-desktop-peer");
+  PSID expected_desktop=nullptr;
+  Require(ConvertStringSidToSidW(input.desktop_sid,&expected_desktop),"crosssession-desktop-peer-account");
+  Local release_desktop(expected_desktop);
+  gesher::process_identity::Process generation;
+  Require(gesher::process_identity::ReadLiveProcess(peer.get(),&generation)&&
+      generation.pid==input.peer_pid&&generation.principal.session==input.desktop_session&&
+      generation.principal.account.Matches(expected_desktop)&&!generation.principal.container.size,
+      "crosssession-query-desktop-peer-token");
+  constexpr DWORD forbidden_access[]={TOKEN_QUERY|TOKEN_DUPLICATE,TOKEN_QUERY|TOKEN_ASSIGN_PRIMARY,
+      TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,TOKEN_QUERY|TOKEN_ADJUST_DEFAULT,
+      TOKEN_QUERY|READ_CONTROL,TOKEN_QUERY|WRITE_DAC,TOKEN_QUERY|WRITE_OWNER};
+  for(DWORD access:forbidden_access) {
+    HANDLE raw=nullptr;
+    const BOOL opened=OpenProcessToken(peer.get(),access,&raw);
+    const DWORD error=GetLastError();Handle forbidden(raw);
+    Require(!opened&&error==ERROR_ACCESS_DENIED,"crosssession-token-query-does-not-grant-control",error);
+  }
   auto own=RuntimeSid();
   wchar_t* own_sid=nullptr;Require(ConvertSidToStringSidW(own.data(),&own_sid),"crosssession-private-sid");
   Local release_sid(own_sid);
@@ -77,6 +94,8 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   Require(GetNamedPipeClientProcessId(server.get(),&actual_pid)&&actual_pid==input.peer_pid&&
       WaitForSingleObject(peer.get(),0)==WAIT_TIMEOUT,"crosssession-actual-NPFS-client-identity");
   Offer offer;Transfer(server.get(),&offer,false);
+  Require(gesher::process_identity::MatchPipeSender(server.get(),peer.get(),generation),
+      "crosssession-match-real-desktop-pipe-principal");
   Require(offer.file&&offer.file<=INTPTR_MAX&&offer.pid==input.peer_pid&&offer.session==input.desktop_session,
       "crosssession-bounded-file-offer",ERROR_INVALID_DATA);
   HANDLE captured=nullptr;
@@ -118,7 +137,8 @@ DWORD Client() {
       nullptr,OPEN_EXISTING,0,nullptr));Require(file.get()!=INVALID_HANDLE_VALUE,"crosssession-open-original-desktop-file");
   Handle pipe;const ULONGLONG deadline=GetTickCount64()+8000;
   do {
-    pipe.reset(CreateFileW(input.pipe,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr));
+    pipe.reset(CreateFileW(input.pipe,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+        SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr));
     if(pipe.get()!=INVALID_HANDLE_VALUE)break;
     const DWORD error=GetLastError();
     Require(error==ERROR_FILE_NOT_FOUND||error==ERROR_PIPE_BUSY,"crosssession-client-connect",error);
@@ -187,14 +207,36 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
   storage::AuthorityLaunchSpec app_spec{config.image.c_str(),config.directory.c_str(),L"--crosssession-file-client",
       environment,{},sid,identity.session(),nullptr,desktop_job};
   app_spec.standard_handles={client_input.get(),null.get(),null.get()};
+  app_spec.token_query_reader=identity.sid();
   std::unique_ptr<storage::AuthorityLaunch> app,broker;
+  alignas(DWORD) BYTE everyone[SECURITY_MAX_SID_SIZE]{};DWORD everyone_size=sizeof(everyone);
+  Require(CreateWellKnownSid(WinWorldSid,nullptr,everyone,&everyone_size),"crosssession-broad-reader-SID");
+  auto invalid_reader=app_spec;invalid_reader.token_query_reader=everyone;
+  Require(storage::AuthorityLaunch::CreateDesktop(desktop,invalid_reader,&app,nullptr,true)==ERROR_INVALID_PARAMETER&&!app,
+      "crosssession-reject-broad-token-query-reader",ERROR_INVALID_DATA);
+  PSID all_services=nullptr;
+  Require(ConvertStringSidToSidW(L"S-1-5-80-0",&all_services),"crosssession-all-services-SID");
+  Local release_all_services(all_services);
+  invalid_reader.token_query_reader=all_services;
+  Require(storage::AuthorityLaunch::CreateDesktop(desktop,invalid_reader,&app,nullptr,true)==ERROR_INVALID_PARAMETER&&!app,
+      "crosssession-reject-all-services-token-query-reader",ERROR_INVALID_DATA);
+  invalid_reader.token_query_reader=sid;
+  Require(storage::AuthorityLaunch::CreateDesktop(desktop,invalid_reader,&app,nullptr,true)==ERROR_INVALID_PARAMETER&&!app,
+      "crosssession-reject-desktop-account-as-broker-reader",ERROR_INVALID_DATA);
   const char* desktop_stage="crosssession-create-WTS-client";
   const DWORD desktop_created=storage::AuthorityLaunch::CreateDesktop(desktop,app_spec,&app,&desktop_stage,true);
   Check(desktop_created,desktop_stage?desktop_stage:"crosssession-create-WTS-client");
   const std::wstring broker_arguments=L"--crosssession-file-broker "+Quote(config_path)+L" "+std::to_wstring(GetCurrentProcessId());
   auto broker_spec=app_spec;broker_spec.arguments=broker_arguments;
   broker_spec.desktop_user=identity.sid();broker_spec.job=broker_job.get();
-  broker_spec.standard_handles={};
+  broker_spec.standard_handles={};broker_spec.token_query_reader=nullptr;
+  PSID other_service=nullptr;
+  Require(ConvertStringSidToSidW(L"S-1-5-80-1-2-3-4-5",&other_service),"crosssession-distinct-service-SID");
+  Local release_other_service(other_service);
+  Require(!EqualSid(other_service,identity.sid()),"crosssession-distinct-service-reader",ERROR_INVALID_DATA);
+  auto invalid_broker=broker_spec;invalid_broker.token_query_reader=other_service;
+  Require(storage::AuthorityLaunch::CreatePrivateBroker(identity,invalid_broker,&broker)==ERROR_INVALID_PARAMETER&&!broker,
+      "crosssession-reject-reader-on-private-broker-launch",ERROR_INVALID_DATA);
   Check(storage::AuthorityLaunch::CreatePrivateBroker(identity,broker_spec,&broker),"crosssession-create-native-broker");
   rpc::Config app_config,broker_config;
   Handle broker_receipt(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(rpc::Diagnostic),nullptr));

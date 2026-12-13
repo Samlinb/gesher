@@ -121,6 +121,10 @@ struct AuthorityLaunchSpec {
   // Optional authority-created compiler stdio only. Duplicated into an exact
   // HANDLE_LIST; no other service handle is inherited. Empty preserves default.
   std::array<HANDLE, 3> standard_handles{};
+  // Optional exact private broker service account for an approved desktop client.
+  // Grants TOKEN_QUERY on that child's token only, so the broker can compare
+  // the retained process with the pipe sender. Borrowed authority input.
+  PSID token_query_reader = nullptr;
 };
 
 class AuthorityLaunch {

@@ -13,6 +13,7 @@
 #include "../../compat/usb_storage/windows_machine_environment.h"
 #include "../../compat/posix/include/gesher/ofd_shared.h"
 #include "../../compat/posix/include/gesher/file_description.h"
+#include "../../compat/posix/include/gesher/windows_process_identity.h"
 #include "usb_lowbox_iat_trace.h"
 #include "usb_user32_cfg_trace.h"
 #include "usb_heap_control_wire.h"
