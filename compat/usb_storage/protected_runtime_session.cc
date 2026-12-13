@@ -1992,6 +1992,7 @@ DWORD Session::GrantAppFiles(Entry& entry) {
     if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &user)) return GetLastError();
     LocalMemory own_user(user);
     status = container::Grant(code, user, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true);
+    if (status == ERROR_SUCCESS) status = GrantPrivateSystemViewReader(system_view_, user);
     if (status == ERROR_SUCCESS) status = DesktopGrants(package, true);
     if (status == ERROR_SUCCESS) status = GrantProtectedStoragePolicy(data_, package, user);
     if (status == ERROR_SUCCESS && GetFileAttributesW(properties.c_str()) != INVALID_FILE_ATTRIBUTES)

@@ -255,4 +255,18 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   step("data.private-system-view.trust-state-directory");CaDirectory(native_target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
   *view=target;*lifetime=std::move(pins);return ERROR_SUCCESS;
 } catch(const Failure& failure){return failure.code;}catch(...){return ERROR_NOT_ENOUGH_MEMORY;}
+DWORD GrantPrivateSystemViewReader(const std::wstring& view, PSID reader) try {
+  Need(!view.empty() && reader && IsValidSid(reader), ERROR_INVALID_PARAMETER);
+  private_assets::Snapshot assets;
+  Check(private_assets::Pin(view, Omit, &assets));
+  // Each published entry has its own protected DACL, as for the capability.
+  for (const auto& entry : assets.entries) {
+    const auto path=L"\\\\?\\"+assets.path+(entry.relative.empty()?L"":L"\\"+entry.relative);
+    Check(appcontainer::Grant(path, reader, read_only, entry.directory));
+  }
+  const auto native=L"\\\\?\\"+assets.path;
+  for (const auto* leaf : {L"\\etc\\security\\cacerts", L"\\etc\\security\\.gesher-trust-state"})
+    Check(appcontainer::Grant(native+leaf, reader, read_only, true));
+  return ERROR_SUCCESS;
+} catch(const Failure& failure){return failure.code;}catch(...){return ERROR_NOT_ENOUGH_MEMORY;}
 }
