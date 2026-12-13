@@ -110,9 +110,13 @@ HANDLE Connect() {
   const std::wstring name = std::wstring(wire::kPipePrefix) + Widen(device.c_str());
   HANDLE pipe = INVALID_HANDLE_VALUE;
   if (const auto* endpoint = ProtectedBinderEndpoint()) pipe = OpenProtectedBinder(*endpoint);
+  // The unprotected broker binds, listens and connects managed AF_UNIX
+  // endpoints while impersonating this caller, so filesystem names are
+  // created and checked as the caller. An identification-level token makes
+  // those native Winsock calls fail (WSAENOTSOCK).
   else for (int attempt = 0; attempt < 50 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
     pipe = CreateFileW(name.c_str(), wire::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
-                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+                       SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
       if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
       WaitNamedPipeW(name.c_str(), 100);
