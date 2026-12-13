@@ -231,17 +231,19 @@ void Translator::Translate(const WindowEvent& event, int64_t now_ns,
     case WindowEvent::kMouseMove:
     case WindowEvent::kWheel:
     case WindowEvent::kMouseLeave:
+      if (ArrowMouse(event, now_ns, out)) break;
       Mouse(event, now_ns, out);
       break;
     case WindowEvent::kKeyDown:
     case WindowEvent::kKeyUp:
+      if (ArrowKey(event, now_ns, out)) break;
       Key(event, now_ns, out);
       break;
     case WindowEvent::kTouchDown:
     case WindowEvent::kTouchMove:
     case WindowEvent::kTouchUp:
     case WindowEvent::kTouchCancel:
-      TouchEvent(event, now_ns, out);
+      WindowTouch(event, now_ns, out);
       break;
     case WindowEvent::kPinchBegin:
     case WindowEvent::kPinchUpdate:
@@ -258,6 +260,7 @@ void Translator::Translate(const WindowEvent& event, int64_t now_ns,
       if (!e.has_focus) {
         key_history_.Reset();
         if (pinching_) CancelPinch(now_ns, 0, out);
+        LiftArrows(now_ns, out);
       }
       e.event_time = now_ns;
       out->push_back(e);
@@ -438,6 +441,66 @@ void Translator::Key(const WindowEvent& event, int64_t t, std::vector<AndroidEve
   e.down_time = press.down_time;
   e.repeat_count = press.repeat_count;
   out->push_back(e);
+}
+
+void Translator::SetArrowTouch(const ArrowTouchConfig& config, int64_t now_ns,
+                               std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  arrows_.Configure(config, &contacts);
+  Contacts(true, &contacts, now_ns, out);
+}
+
+bool Translator::Contacts(bool taken, std::vector<WindowEvent>* contacts, int64_t t,
+                          std::vector<AndroidEvent>* out) {
+  for (const WindowEvent& contact : *contacts) {
+    if (contact.type == WindowEvent::kTouchDown && hovering_) {
+      // The mouse's hover ends where a finger comes down.
+      hovering_ = false;
+      out->push_back(MouseMotion(AMOTION_EVENT_ACTION_HOVER_EXIT, last_x_, last_y_, t,
+                                 MetaState(contact.modifiers)));
+    }
+    TouchEvent(contact, t, out);
+    if (contact.type == WindowEvent::kTouchDown
+        && std::none_of(touches_.begin(), touches_.end(), [&](const Touch& touch) {
+             return touch.windows_id == contact.pointer;
+           })) {
+      arrows_.Rejected(contact.pointer);  // every pointer in use
+    }
+  }
+  contacts->clear();
+  return taken;
+}
+
+bool Translator::ArrowKey(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  // A finger goes down only between other gestures: not while a mouse button,
+  // a pen or a pinch holds the input.
+  const bool can_start = buttons_ == 0 && !pinching_ && (touches_.empty() || touch_tool_ != 2);
+  return Contacts(arrows_.Key(event, can_start, &contacts), &contacts, t, out);
+}
+
+bool Translator::ArrowMouse(const WindowEvent& event, int64_t t,
+                            std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  // A left button already down is the mouse's gesture, not a second finger.
+  if (buttons_ != 0 && !arrows_.mouse_down()) return false;
+  return Contacts(arrows_.Mouse(event, &contacts), &contacts, t, out);
+}
+
+void Translator::LiftArrows(int64_t t, std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  arrows_.Lift(&contacts);
+  Contacts(true, &contacts, t, out);
+}
+
+void Translator::WindowTouch(const WindowEvent& event, int64_t t,
+                             std::vector<AndroidEvent>* out) {
+  // The window's own contacts never use the joystick's pointer ids.
+  if (event.pointer == ArrowJoystick::kArrowPointer
+      || event.pointer == ArrowJoystick::kMousePointer) return;
+  TouchEvent(event, t, out);
+  // A canceled gesture (every contact) took the joystick's fingers with it.
+  if (event.type == WindowEvent::kTouchCancel) arrows_.Forget();
 }
 
 AndroidEvent Translator::TouchMotion(int32_t action, int64_t t, int32_t meta) const {

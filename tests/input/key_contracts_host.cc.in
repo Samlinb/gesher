@@ -52,6 +52,10 @@ class Translator {
  void Key(const WindowEvent&,int64_t,std::vector<AndroidEvent>*);
  void Translate(const WindowEvent&,int64_t,std::vector<AndroidEvent>*);
  void Mouse(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
+ bool ArrowKey(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) { return false; }
+ bool ArrowMouse(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) { return false; }
+ void LiftArrows(int64_t,std::vector<AndroidEvent>*) {}
+ void WindowTouch(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
  void TouchEvent(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
  void PinchEvent(const WindowEvent&,int64_t,std::vector<AndroidEvent>*) {}
  void CancelPinch(int64_t,int32_t,std::vector<AndroidEvent>*) {}

@@ -682,6 +682,14 @@
       "en": "{0}: one window for the app, from its next start",
       "he": "{0}: חלון אחד לאפליקציה, מההפעלה הבאה שלה"
     },
+    "keys_touch_saved": {
+      "en": "{0}: arrow keys as a touch joystick (anchor {1}%, {2}%, radius {3}%), from the app's next start",
+      "he": "{0}: החיצים כג'ויסטיק מגע (עוגן {1}%, {2}%, טווח {3}%), מההפעלה הבאה של האפליקציה"
+    },
+    "keys_dpad_saved": {
+      "en": "{0}: arrow keys as DPAD keys, from the app's next start",
+      "he": "{0}: החיצים כמקשי כיוון, מההפעלה הבאה של האפליקציה"
+    },
     "window_close_task": {
       "en": "Close this task",
       "he": "סגירת המשימה הזו"

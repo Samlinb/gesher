@@ -69,6 +69,11 @@ import java.util.Properties;
  *     windows PACKAGE separate|shared
  *                       Whether the app's tasks are windows of their own, or share one
  *                       window (the default; ADR 0088), from the app's next start.
+ *     keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS] | keys PACKAGE keys
+ *                       The app's arrow keys as a touch joystick (percent of the window:
+ *                       the anchor, default 20 75, and the radius of its shorter side,
+ *                       default 12), or as DPAD keys (the default), from the app's next
+ *                       start (docs/input.md).
  *     special-access PACKAGE [OP allow|deny]
  *                       (run by the Control Center) the installed app's special access
  *                       switches (All files access, Display over other apps...: the app-ops
@@ -391,6 +396,7 @@ public final class Launcher {
                 System.out.println("app-isolation\t" + rest.get(0) + "\t" + state);
                 return "cancelled".equals(state) ? 1223 : 0;
             }
+            case "keys": return keys(rest);
             case "special-access": return specialAccess(rest);
             case "device-admin": return deviceAdmin(rest);
             case "accounts": return accounts(rest);
@@ -536,6 +542,40 @@ public final class Launcher {
         }
         com.gesher.app.window.AppWindows.save(pkg, separate);
         log(text(separate ? "windows_separate_saved" : "windows_shared_saved", pkg));
+        return 0;
+    }
+
+    /**
+     * {@code keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys}: the app's arrow keys as a
+     * touch joystick, or as DPAD keys (the default), saved for the app's next start.
+     */
+    private static int keys(List<String> args) throws Exception {
+        if (args.size() < 2) return usage();
+        String pkg = args.get(0);
+        com.gesher.app.input.ArrowTouchSetting.Value value;
+        if ("keys".equals(args.get(1)) && args.size() == 2) {
+            value = new com.gesher.app.input.ArrowTouchSetting.Value(false, 0, 0, 0);
+        } else if ("touch".equals(args.get(1)) && (args.size() == 2 || args.size() == 5)) {
+            int x = com.gesher.app.input.ArrowTouchSetting.DEFAULT_ANCHOR_X;
+            int y = com.gesher.app.input.ArrowTouchSetting.DEFAULT_ANCHOR_Y;
+            int r = com.gesher.app.input.ArrowTouchSetting.DEFAULT_RADIUS;
+            if (args.size() == 5) {
+                try {
+                    x = Integer.parseInt(args.get(2));
+                    y = Integer.parseInt(args.get(3));
+                    r = Integer.parseInt(args.get(4));
+                } catch (NumberFormatException e) {
+                    return usage();
+                }
+                if (!com.gesher.app.input.ArrowTouchSetting.Value.valid(x, y, r)) return usage();
+            }
+            value = new com.gesher.app.input.ArrowTouchSetting.Value(true, x, y, r);
+        } else {
+            return usage();
+        }
+        com.gesher.app.input.ArrowTouchSetting.save(pkg, value);
+        log(value.enabled ? text("keys_touch_saved", pkg, value.anchorX, value.anchorY, value.radius)
+                : text("keys_dpad_saved", pkg));
         return 0;
     }
 
@@ -704,6 +744,7 @@ public final class Launcher {
                 + " true|false]... [--proxy host:port|socks5://host:port|direct|windows]"
                 + " [--window | --hidden-window | --headless [--keep-task]] [--detach | --wait]"
                 + " | proxy [[PACKAGE] host:port|socks5://host:port|direct|windows] | windows PACKAGE separate|shared"
+                + " | keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys"
                 + " | special-access PACKAGE [OP allow|deny] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
                 + " | protected-launch APK | shutdown | apk-icon APK | apk-info APK OUT [SNAPSHOT_DIR]"
                 + " | app-isolation PACKAGE [isolated|unisolated]"

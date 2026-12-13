@@ -225,6 +225,109 @@ void TestKeyContracts() {
         "translate: focus loss clears key history");
 }
 
+// The arrow keys as a touch joystick (arrow_joystick.h) through the translator:
+// off they are DPAD keys; on, a finger on SOURCE_TOUCHSCREEN that the left
+// button joins as a second finger, lifted when the window loses focus.
+void TestArrowJoystick() {
+  Translator t(TranslateOptions{});
+  std::vector<AndroidEvent> out;
+  WindowEvent right = Event(WindowEvent::kKeyDown);
+  right.key = 0x27;
+  right.scan = 0x14D;
+  t.Translate(right, 1, &out);
+  check(out.size() == 1 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_RIGHT,
+        "arrow joystick: off by default (Right is DPAD_RIGHT)");
+  right.type = WindowEvent::kKeyUp;
+  t.Translate(right, 2, &out);
+  out.clear();
+
+  t.SetClientSize(1000, 500);
+  ArrowTouchConfig on;
+  on.enabled = true;
+  t.SetArrowTouch(on, 3, &out);
+  check(out.empty(), "arrow joystick: turning it on sends nothing");
+  right.type = WindowEvent::kKeyDown;
+  t.Translate(right, 4, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kMotion &&
+            out[0].source == AINPUT_SOURCE_TOUCHSCREEN &&
+            out[0].action == AMOTION_EVENT_ACTION_DOWN && Near(out[0].coords[0].getX(), 200) &&
+            Near(out[0].coords[0].getY(), 375) && out[1].action == AMOTION_EVENT_ACTION_MOVE &&
+            Near(out[1].coords[0].getX(), 260) && Near(out[1].coords[0].getY(), 375),
+        "arrow joystick: Right puts a finger down at the anchor and drags it right");
+  out.clear();
+  WindowEvent ctrlUp = Event(WindowEvent::kKeyDown);
+  ctrlUp.key = 0x26;
+  ctrlUp.scan = 0x148;
+  ctrlUp.modifiers = gesher::kModifierCtrlLeft;
+  t.Translate(ctrlUp, 5, &out);
+  check(out.size() == 1 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_UP,
+        "arrow joystick: Ctrl+Up stays a DPAD key");
+  out.clear();
+  ctrlUp.modifiers = 0;
+  ctrlUp.repeat = 1;
+  t.Translate(ctrlUp, 5, &out);
+  ctrlUp.type = WindowEvent::kKeyUp;
+  ctrlUp.repeat = 0;
+  t.Translate(ctrlUp, 5, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kKey && out[1].kind == AndroidEvent::kKey &&
+            out[1].action == AKEY_EVENT_ACTION_UP && out[1].key_code == AKEYCODE_DPAD_UP,
+        "arrow joystick: Up stays a DPAD key to its release after Ctrl is let go");
+  out.clear();
+  WindowEvent click = Event(WindowEvent::kMouseDown, 700, 100);
+  click.button = 1;
+  t.Translate(click, 6, &out);
+  check(out.size() == 1 && out[0].source == AINPUT_SOURCE_TOUCHSCREEN &&
+            out[0].action == (AMOTION_EVENT_ACTION_POINTER_DOWN |
+                              (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)) &&
+            out[0].pointer_count == 2 && Near(out[0].coords[1].getX(), 700),
+        "arrow joystick: the left button is a second finger while the arrow one is down");
+  out.clear();
+  WindowEvent blur = Event(WindowEvent::kFocus);
+  blur.button = 0;
+  t.Translate(blur, 7, &out);
+  check(out.size() == 3 && out[0].action == (AMOTION_EVENT_ACTION_POINTER_UP |
+                                             (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)) &&
+            out[1].action == AMOTION_EVENT_ACTION_UP && out[2].kind == AndroidEvent::kFocus,
+        "arrow joystick: losing focus lifts both fingers before the focus change");
+  out.clear();
+  right.type = WindowEvent::kKeyUp;
+  t.Translate(right, 8, &out);
+  check(out.empty(), "arrow joystick: a lifted arrow's release sends nothing");
+
+  // A hovering mouse leaves before the finger comes down; a mouse button
+  // already down keeps the arrows DPAD keys.
+  Translator h(TranslateOptions{});
+  h.SetClientSize(1000, 500);
+  h.SetArrowTouch(on, 10, &out);
+  WindowEvent hover = Event(WindowEvent::kMouseMove, 30, 40);
+  h.Translate(hover, 11, &out);
+  out.clear();
+  WindowEvent left = Event(WindowEvent::kKeyDown);
+  left.key = 0x25;
+  left.scan = 0x14B;
+  h.Translate(left, 12, &out);
+  check(out.size() == 3 && out[0].action == AMOTION_EVENT_ACTION_HOVER_EXIT &&
+            out[0].source == AINPUT_SOURCE_MOUSE && out[1].action == AMOTION_EVENT_ACTION_DOWN &&
+            out[1].source == AINPUT_SOURCE_TOUCHSCREEN,
+        "arrow joystick: HOVER_EXIT before the finger comes down");
+  left.type = WindowEvent::kKeyUp;
+  h.Translate(left, 13, &out);
+  out.clear();
+  WindowEvent press = Event(WindowEvent::kMouseDown, 30, 40);
+  press.button = 1;
+  h.Translate(press, 14, &out);
+  out.clear();
+  left.type = WindowEvent::kKeyDown;
+  h.Translate(left, 15, &out);
+  left.type = WindowEvent::kKeyUp;
+  h.Translate(left, 16, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_LEFT && out[1].kind == AndroidEvent::kKey,
+        "arrow joystick: with a mouse button down the arrows stay DPAD keys");
+}
+
 void TestMouseCancellation() {
   Translator translator(TranslateOptions{});
   std::vector<AndroidEvent> out;
@@ -661,6 +764,7 @@ int main() {
   TestMouseCancellation();
   TestCaptureWindowRouting();
   TestKeyContracts();
+  TestArrowJoystick();
   TestKeyMap();
   TestChannel();
   ProbeTouchpadDirectManipulation(check);

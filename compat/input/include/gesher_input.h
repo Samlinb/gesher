@@ -75,6 +75,19 @@ struct gesher_input_stats {
 };
 void gesher_input_get_stats(gesher_input_connection* connection, struct gesher_input_stats* out);
 
+// The arrow keys as a touch joystick (docs/input.md): when `enabled`, the
+// arrow keys drag one finger from the anchor (fractions of the client area)
+// by `radius` (a fraction of its shorter side) instead of sending DPAD keys.
+// Applies from the next event; a change lifts a finger that is down.
+struct gesher_arrow_touch {
+  int32_t enabled;
+  float anchor_x;
+  float anchor_y;
+  float radius;
+};
+void gesher_input_set_arrow_touch(gesher_input_connection* connection,
+                                  const struct gesher_arrow_touch* config);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

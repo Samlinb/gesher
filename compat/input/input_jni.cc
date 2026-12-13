@@ -278,6 +278,16 @@ jint JNICALL WindowInput_showTouchKeyboard(JNIEnv*, jclass, jlong ptr, jboolean 
   return ConnectionOf(ptr)->ShowTouchKeyboard(show);
 }
 
+void JNICALL WindowInput_setArrowTouch(JNIEnv*, jclass, jlong ptr, jboolean enabled,
+                                       jfloat anchorX, jfloat anchorY, jfloat radius) {
+  gesher::input::ArrowTouchConfig c;
+  c.enabled = enabled;
+  c.anchor_x = anchorX;
+  c.anchor_y = anchorY;
+  c.radius = radius;
+  ConnectionOf(ptr)->SetArrowTouch(c);
+}
+
 void JNICALL WindowInput_finishTextEvent(JNIEnv*, jclass, jlong ptr, jint seq) {
   ConnectionOf(ptr)->FinishTextEvent(static_cast<uint32_t>(seq));
 }
@@ -322,6 +332,7 @@ const JNINativeMethod kWindowInputMethods[] = {
     {"nCompleteComposition", "(JZ)V", reinterpret_cast<void*>(&WindowInput_completeComposition)},
     {"nFinishTextEvent", "(JI)V", reinterpret_cast<void*>(&WindowInput_finishTextEvent)},
     {"nShowTouchKeyboard", "(JZ)I", reinterpret_cast<void*>(&WindowInput_showTouchKeyboard)},
+    {"nSetArrowTouch", "(JZFFF)V", reinterpret_cast<void*>(&WindowInput_setArrowTouch)},
     {"nKeyboardLayouts", "()[Ljava/lang/String;",
      reinterpret_cast<void*>(&WindowInput_keyboardLayouts)},
     {"nKeyboardLayout", "(J)J", reinterpret_cast<void*>(&WindowInput_keyboardLayout)},

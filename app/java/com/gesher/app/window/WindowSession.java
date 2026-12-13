@@ -896,6 +896,12 @@ public final class WindowSession extends IWindowSession.Stub {
             log("window \"" + w.title() + "\": no input (" + e + ")");
             w.input = null;
         }
+        // The app's arrow keys as a touch joystick, if the user chose it (docs/input.md):
+        // on its activities' windows, not on dialogs and popups, whose arrows move focus.
+        if (w.input != null && !w.popup
+                && w.attrs.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION) {
+            com.gesher.app.input.ArrowTouchSetting.apply(w.input, ActivityThread.currentPackageName());
+        }
         // Text for the window's editor: Windows' text input (input track, ADR 0039).
         WindowsInputMethod ime = WindowsInputMethod.get();
         if (ime != null && w.input != null) {
