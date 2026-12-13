@@ -37,6 +37,7 @@ target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel3
 
 add_executable(binder_protected_admission_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/binder_protected_admission_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/posix/src/socket_shared.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/brokered_network.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/loopback_relay.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_bootstrap.cc
