@@ -1,10 +1,28 @@
 name: cla
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  # These events execute the default-branch workflow without enabling the
+  # privileged pull_request_target event for public fork contributions.
+  workflow_run:
+    workflows: [ci, arm64-windows]
+    types: [requested, completed]
   issue_comment:
     types: [created]
+  schedule:
+    - cron: '3,23,43 * * * *'
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: 'Recheck one open PR; leave empty to reconcile all open PRs'
+        required: false
+        default: ''
+        type: string
+
+# Serialize signature-file updates and reminder creation. Never cancel a
+# contributor's signature because another PR produced an event.
+concurrency:
+  group: gesher-cla
+  queue: max
 
 permissions:
   contents: write
@@ -15,8 +33,8 @@ permissions:
 jobs:
   cla:
     if: >-
-      github.event_name == 'pull_request_target' ||
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -46,8 +64,10 @@ jobs:
           permission-statuses: write
       - name: Check or record CLA signature
         uses: actions/github-script@v7
+        env:
+          GESHER_BOT_SLUG: ${{ steps.gesher-bot.outputs.app-slug }}
         with:
           github-token: ${{ steps.gesher-bot.outputs.token || github.token }}
           script: |
             const cla = require('./.github/scripts/cla.js');
-            await cla.run({ github, context, core });
+            await cla.run({ github, context, core, appSlug: process.env.GESHER_BOT_SLUG });
