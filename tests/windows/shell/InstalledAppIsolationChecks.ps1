@@ -108,11 +108,24 @@ function Start-InstalledCommand([string] $Label, [string] $Arguments) {
     @{ Process = [Diagnostics.Process]::Start($start); Log = $log }
 }
 
+# The service keeps only its last failed stage. Preserve it with this command's
+# log before a later command (such as the cleanup) can overwrite it.
+function Save-IsolationStage($Run) {
+    try {
+        $source = Join-Path (Get-GesherPrivateRealmForTest '') 'logs\protected-startup.log'
+        if (-not (Test-Path -LiteralPath $source)) { return }
+        $target = [IO.Path]::ChangeExtension($Run.Log, '.protected-startup.log')
+        Copy-Item -LiteralPath $source -Destination $target -Force
+        Write-Host "$([IO.Path]::GetFileName($Run.Log)): $((Get-Content -Raw -LiteralPath $target).Trim())"
+    } catch { Write-Host "Could not preserve the isolation stage: $_" }
+}
+
 function Wait-Command($Run, [string] $Mode) {
     if (-not $Run.Process.WaitForExit(60000)) { throw "Timed out waiting for $($Run.Log)" }
     $text = Get-Content -Raw $Run.Log
     $expectedExit = if ($Mode -eq 'cancelled') { 1223 } else { 0 }
     if ($Run.Process.ExitCode -ne $expectedExit -or $text -notmatch "(?m)^app-isolation`t$packagePattern`t$Mode\r?$") {
+        Save-IsolationStage $Run
         throw "Isolation command did not return $Mode. See $($Run.Log)"
     }
 }
