@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 #include "url_handlers_win.h"
+#include "../windows/dialog_owner.h"
 
 #include <windows.h>
 #include <shlwapi.h>
@@ -58,18 +59,6 @@ void CALLBACK DialLifetimeTimer(HWND, UINT, UINT_PTR, DWORD) {
   }
 }
 
-struct DialOwner { DWORD pid; HWND window; };
-BOOL CALLBACK FindDialOwner(HWND window, LPARAM parameter) {
-  auto* owner = reinterpret_cast<DialOwner*>(parameter);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 }  // namespace
 
 UrlHandler QueryUrlHandler(const wchar_t* scheme, long* last_error) {
@@ -90,14 +79,13 @@ bool ConfirmDial(const wchar_t* package_name, const wchar_t* number, unsigned lo
   message += L"\n\nRequested by: ";
   message += package_name;
   message += L"\n\nThe Windows app may place the call immediately.\nSelect OK to continue, or Cancel.";
-  DialOwner owner{owner_pid, nullptr};
-  if (owner_pid) EnumWindows(FindDialOwner, reinterpret_cast<LPARAM>(&owner));
+  HWND owner = GesherDialogOwner(owner_pid);
   if (!active(context)) return false;
   DialDialog dialog{active, context};
   UINT_PTR timer = SetTimer(nullptr, 0, 100, DialLifetimeTimer);
   if (!timer) return false;
   current_dial = &dialog;
-  int choice = MessageBoxW(owner.window, message.c_str(), kDialTitle,
+  int choice = MessageBoxW(owner, message.c_str(), kDialTitle,
                           MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND);
   current_dial = nullptr;
   KillTimer(nullptr, timer);

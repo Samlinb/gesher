@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <jni.h>
 #include "../locale/ui_locale.h"
+#include "../windows/dialog_owner.h"
 
 static BOOL server_process = FALSE;
 static BOOL standalone_process = FALSE;

@@ -122,6 +122,10 @@ void ConfirmationContracts() {
     DialogTest test;
     test.choice = choice;
     test.owner = owner;
+    // The caller window's thread pumps its messages, as an app window's thread
+    // does: a window whose thread has not for 5 s is hung and owns no dialog.
+    MSG pending;
+    while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&pending);
     dialog_test = &test;
     bool result = dev::ConfirmDial(L"com.gesher.fixture", L"+15551234;ext=9",
         owner ? GetCurrentProcessId() : 0, IsActive, &test);
