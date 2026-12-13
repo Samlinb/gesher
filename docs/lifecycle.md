@@ -43,6 +43,18 @@ top activity is translucent or floating hides nothing.
 - The window's X removes every task of the app (`AppTask.finishAndRemoveTask`),
   except tasks the user minimized; a translucent or floating task's X closes
   only that task.
+- Removing a task (the X, `Activity.finishAndRemoveTask`,
+  `AppTask.finishAndRemoveTask`, and a headless launch's removal of its task
+  without `--keep-task`) also tells the services of the task's package, as
+  Android's `ActiveServices.cleanUpServices`: a started service that declares
+  `android:stopWithTask="true"` is stopped, and any other started service gets
+  `Service.onTaskRemoved(baseIntent)`, once per removed task. Services that are
+  only bound are not told. A task whose last Activity merely finishes (Back on
+  its root) is not a removal (#798). What a service does in `onTaskRemoved` is
+  the app's choice, as on a phone swiped out of Recents: many players stop
+  there, but one that keeps playing by design (for example Media3's
+  `MediaSessionService` while playback is ongoing) goes on with its
+  foreground notification.
 - Covered windows hide as the new task's window shows, before their
   Activities stop. A late activation of a covered window (Gesher's own,
   `AppWindows.MOVE_TASK_FROM_WINDOW`) is ignored for 1 s after the cover; an
