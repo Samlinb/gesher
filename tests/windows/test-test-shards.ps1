@@ -66,15 +66,42 @@ function Assert-TestShardMatrix($Contract, [string[]] $ExpectedShards) {
     }
   }
 }
+function Assert-WindowingTrackOrder([string[]] $Names) {
+  if (@($Names | Where-Object { $_ -eq '35-ime.ps1' }).Count -ne 1 -or
+      $Names[-1] -cne '35-ime.ps1') {
+    throw 'Windowing must run the session-changing IME track exactly once, last'
+  }
+  if (@($Names | Where-Object { $_ -eq '34-windows.ps1' }).Count -ne 1) {
+    throw 'Windowing IME requires the earlier windows track'
+  }
+  $earlier = @($Names | Where-Object { $_ -ne '35-ime.ps1' })
+  if (($earlier -join "`n") -cne (($earlier | Sort-Object) -join "`n")) {
+    throw 'Windowing must preserve name order before the final IME track'
+  }
+}
+function Assert-InputWebViewIsolation([string[]] $Desktop, [string[]] $Windowing) {
+  # On Windows Server 2022, the same runtime and APK pass the WebView prefix
+  # without track 33 and time out in authenticated large POST with track 33.
+  # Preserve separate workers, including the actual runner's selected tracks.
+  if (@($Desktop | Where-Object { $_ -eq '33-input.ps1' }).Count -ne 1 -or
+      '37-webview.ps1' -in $Desktop -or '33-input.ps1' -in $Windowing -or
+      @($Windowing | Where-Object { $_ -eq '37-webview.ps1' }).Count -ne 1) {
+    throw 'Input must run in desktop and WebView in a separate windowing job'
+  }
+}
 Assert-TestShardMatrix $matrixContract $shards
 $runnerSet = (Get-Command (Join-Path $PSScriptRoot 'run-tests.ps1')).Parameters['Shard'].Attributes |
   Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] }
 if (Compare-Object $shards @($runnerSet.ValidValues | Where-Object { $_ -ne 'all' })) { throw 'run-tests.ps1 Shard values differ from test-shards.json' }
 $covered = @()
+$listedPlans = @{}
 foreach ($shard in $shards) {
   $plan = & $planner -Shard $shard
   $listed = @(& (Join-Path $PSHOME 'pwsh') -NoProfile -File "$PSScriptRoot/run-tests.ps1" unused -Shard $shard -ListTracks)
-  if ($LASTEXITCODE -ne 0 -or (Compare-Object $listed $plan.Tracks.Name)) { throw "Runner selection differs for $shard" }
+  if ($LASTEXITCODE -ne 0 -or $listed.Count -ne $plan.Tracks.Count -or
+      ($listed -join "`n") -cne ($plan.Tracks.Name -join "`n")) { throw "Runner selection or order differs for $shard" }
+  $listedPlans[$shard] = $listed
+  if ($shard -eq 'windowing') { Assert-WindowingTrackOrder $listed }
   $covered += $plan.Tracks.Name
   $availableFunctions = @{}
   foreach ($definition in $plan.Helpers) {
@@ -105,9 +132,12 @@ foreach ($shard in $shards) {
       }
     }
   }
-  # These tracks consume data or evidence produced by earlier tracks.
+  # These tracks consume runtime state, native types or evidence from earlier tracks.
   foreach ($pair in @(
-      @('30-graphics.ps1', '32-fonts.ps1'), @('34-windows.ps1', '49-locale.ps1'),
+      @('30-graphics.ps1', '32-fonts.ps1'), @('34-windows.ps1', '35-ime.ps1'),
+      @('34-windows.ps1', '49-locale.ps1'),
+      @('34-windows.ps1', '81-locale2.ps1'), @('49-locale.ps1', '81-locale2.ps1'),
+      @('52-surfaces.ps1', '80-surface-invalidation.ps1'), @('52-surfaces.ps1', '84-ci-processes.ps1'),
       @('41-native-activity.ps1', '47-arm64.ps1'), @('44-native2.ps1', '46-native3.ps1'),
       @('44-native2.ps1', '66-native3-wide.ps1'), @('44-native2.ps1', '69-arm64-fpcr.ps1'),
       @('44-native2.ps1', '75-arm64-fpsr.ps1'), @('44-native2.ps1', '82-net4-resolver.ps1'),
@@ -127,6 +157,7 @@ foreach ($shard in $shards) {
   Write-Host "PASS  $shard covers $($plan.Tracks.Count) tracks with original helpers and ordered prerequisites"
 }
 if (@($covered | Sort-Object -Unique).Count -ne $tracks.Count) { throw 'Incomplete track coverage' }
+Assert-InputWebViewIsolation -Desktop $listedPlans.desktop -Windowing $listedPlans.windowing
 
 $tempBase = [IO.Path]::GetFullPath($(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }))
 $temp = Join-Path $tempBase ('gesher-shards-' + [guid]::NewGuid().ToString('N'))
@@ -138,6 +169,31 @@ function Reject([string] $Name, [scriptblock] $Action) {
   Write-Host "PASS  rejects $Name"
 }
 try {
+  $windowingNames = @((& $planner -Shard windowing).Tracks.Name)
+  $desktopNames = @((& $planner -Shard desktop).Tracks.Name)
+  Reject 'input moved into the WebView job' {
+    Assert-InputWebViewIsolation -Desktop @($desktopNames | Where-Object { $_ -ne '33-input.ps1' }) `
+      -Windowing ($windowingNames + @('33-input.ps1'))
+  }
+  Reject 'WebView moved into the input job' {
+    Assert-InputWebViewIsolation -Desktop ($desktopNames + @('37-webview.ps1')) `
+      -Windowing @($windowingNames | Where-Object { $_ -ne '37-webview.ps1' })
+  }
+  Reject 'missing isolated input coverage' {
+    Assert-InputWebViewIsolation -Desktop @($desktopNames | Where-Object { $_ -ne '33-input.ps1' }) `
+      -Windowing $windowingNames
+  }
+  Reject 'IME before later UI tracks' { Assert-WindowingTrackOrder @($windowingNames | Sort-Object) }
+  Reject 'missing IME track' { Assert-WindowingTrackOrder @($windowingNames | Where-Object { $_ -ne '35-ime.ps1' }) }
+  Reject 'duplicate IME track' { Assert-WindowingTrackOrder ($windowingNames + @('35-ime.ps1')) }
+  Reject 'missing IME prerequisite' { Assert-WindowingTrackOrder @($windowingNames | Where-Object { $_ -ne '34-windows.ps1' }) }
+  $reordered = @($windowingNames)
+  $angleIndex = $reordered.IndexOf('31-angle.ps1')
+  $popupIndex = $reordered.IndexOf('36-popups.ps1')
+  $saved = $reordered[$angleIndex]
+  $reordered[$angleIndex] = $reordered[$popupIndex]
+  $reordered[$popupIndex] = $saved
+  Reject 'reordered earlier UI tracks' { Assert-WindowingTrackOrder $reordered }
   $changed = $contractJson | ConvertFrom-Json
   $changed.matrix = '[native]'
   Reject 'matrix bypasses the planner' { Assert-TestShardMatrix $changed $shards }
