@@ -196,8 +196,13 @@ public final class BluetoothGatt implements BluetoothProfile {
             int result = handle == 0 ? hr[0]
                     : WindowsBluetooth.nativeGattConnect(handle, CONNECT_TIMEOUT_MS, mtu);
             boolean connected = handle != 0 && result >= 0;
-            Log.i(TAG, "connect " + mDevice + ": " + (connected ? "connected, MTU " + mtu[0]
-                    : WindowsBluetooth.hresult(result)));
+            String type = mDevice.getAddressType() == BluetoothDevice.ADDRESS_TYPE_RANDOM
+                    ? "random" : "public";
+            // Native OpenGatt's success codes: which lookup found the device.
+            if (handle != 0 && hr[0] == 1) type += ", found with the other address type";
+            if (handle != 0 && hr[0] == 2) type += ", found without an address type";
+            Log.i(TAG, "connect " + mDevice + " (" + type + "): " + (connected
+                    ? "connected, MTU " + mtu[0] : WindowsBluetooth.hresult(result)));
             synchronized (mLock) {
                 cancelled = generation != mGeneration || mClosed;
                 if (!cancelled && connected) {

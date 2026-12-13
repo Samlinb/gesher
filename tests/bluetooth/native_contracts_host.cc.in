@@ -32,7 +32,8 @@ bool operator==(const GUID& a, const GUID& b) { return std::memcmp(&a, &b, sizeo
 constexpr IID IID_IUnknown{};
 constexpr HRESULT S_OK = 0, E_FAIL = -1, E_POINTER = -2, E_NOINTERFACE = -3,
                   E_ABORT = -4, E_NOTIMPL = -5, E_INVALIDARG = -6;
-constexpr int ERROR_TIMEOUT = 1460, SOL_RFCOMM = 3, SO_BTH_AUTHENTICATE = 1,
+constexpr int ERROR_TIMEOUT = 1460, ERROR_DEVICE_NOT_CONNECTED = 1167,
+              SOL_RFCOMM = 3, SO_BTH_AUTHENTICATE = 1,
               SO_BTH_ENCRYPT = 2, SOCKET_ERROR = -1, TRUE = 1;
 bool SUCCEEDED(HRESULT hr) { return hr >= 0; }
 bool FAILED(HRESULT hr) { return hr < 0; }
@@ -94,6 +95,7 @@ using winrt::Release;
 @ABI@
 @HELPERS@
 @GATT@
+@OPEN_GATT@
 
 // Security options use a recording Winsock stand-in.
 std::vector<int> options;
@@ -357,6 +359,99 @@ void LateConnectReleasesSession() {
   activationFactory = nullptr;
 }
 
+// BluetoothLEDevice's statics: each lookup answers the device set for it (or none),
+// or fails; `asked` records the address types asked for (-1: without one).
+class LEDeviceFactory final : public IBluetoothLEDeviceStatics,
+                              public IBluetoothLEDeviceStatics2 {
+ public:
+  FAKE_INSPECTABLE
+  bool typed = true;
+  int failAt = -1;  // the lookup (0-based) that fails
+  IBluetoothLEDevice* answers[3] = {};  // public, random, without a type
+  std::vector<int> asked;
+  std::vector<std::unique_ptr<Operation<IBluetoothLEDevice*>>> operations;
+  HRESULT QueryInterface(REFIID iid, void** out) override {
+    *out = nullptr;
+    if (iid == IID_IBluetoothLEDeviceStatics) *out = static_cast<IBluetoothLEDeviceStatics*>(this);
+    else if (iid == IID_IBluetoothLEDeviceStatics2 && typed)
+      *out = static_cast<IBluetoothLEDeviceStatics2*>(this);
+    if (!*out) return E_NOINTERFACE;
+    AddRef(); return S_OK;
+  }
+  HRESULT FromIdAsync(HSTRING, IAsyncOperation<IBluetoothLEDevice*>**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT FromBluetoothAddressAsync(UINT64, IAsyncOperation<IBluetoothLEDevice*>** op) override {
+    asked.push_back(-1);
+    return Answer(answers[2], op);
+  }
+  HRESULT GetDeviceSelectorFromPairingState(uint8_t, HSTRING*) override { return E_NOTIMPL; }
+  HRESULT unused1() override { return E_NOTIMPL; }
+  HRESULT unused2() override { return E_NOTIMPL; }
+  HRESULT unused3() override { return E_NOTIMPL; }
+  HRESULT unused4() override { return E_NOTIMPL; }
+  HRESULT unused5() override { return E_NOTIMPL; }
+  HRESULT FromBluetoothAddressWithBluetoothAddressTypeAsync(
+      UINT64, int type, IAsyncOperation<IBluetoothLEDevice*>** op) override {
+    asked.push_back(type);
+    return Answer(answers[type == 1 ? 1 : 0], op);
+  }
+
+ private:
+  HRESULT Answer(IBluetoothLEDevice* device, IAsyncOperation<IBluetoothLEDevice*>** op) {
+    operations.push_back(std::make_unique<Operation<IBluetoothLEDevice*>>());
+    Operation<IBluetoothLEDevice*>* operation = operations.back().get();
+    operation->state = static_cast<int>(operations.size()) - 1 == failAt ? 2 : 1;
+    operation->result = device;
+    *op = operation;  // The caller releases the operation's one reference.
+    return S_OK;
+  }
+};
+
+void OpenGattAsksAgainForMissingDevice() {
+  struct Case {
+    const char* text;
+    int type;
+    int found;  // which lookup answers the device: 0 public, 1 random, 2 untyped, -1 none
+    bool typed;
+    int failAt;
+    std::vector<int> asked;
+    HRESULT hr;
+  };
+  const Case cases[] = {
+      {"OpenGatt asks for the app's address type first", 0, 0, true, -1, {0}, S_OK},
+      {"OpenGatt asks again with the other address type", 0, 1, true, -1, {0, 1},
+       kOpenedOtherType},
+      {"OpenGatt asks again without an address type", 1, 2, true, -1, {1, 0, -1},
+       kOpenedUntyped},
+      {"OpenGatt without the typed statics asks without a type", 1, 2, false, -1, {-1},
+       kOpenedUntyped},
+      {"OpenGatt reports no device after the three lookups", 0, -1, true, -1, {0, 1, -1},
+       HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)},
+      {"OpenGatt returns a failed lookup without asking again", 0, 1, true, 0, {0}, E_ABORT},
+      {"OpenGatt returns a fallback lookup's failure", 0, 2, true, 1, {0, 1}, E_ABORT},
+  };
+  for (const Case& c : cases) {
+    Device device(nullptr);
+    LEDeviceFactory factory;
+    factory.typed = c.typed;
+    factory.failAt = c.failAt;
+    if (c.found >= 0) factory.answers[c.found] = static_cast<IBluetoothLEDevice*>(&device);
+    activationFactory = static_cast<IBluetoothLEDeviceStatics*>(&factory);
+    OpenGattHost host;
+    HRESULT hr = E_FAIL;
+    std::shared_ptr<Gatt> gatt = host.OpenGatt(1, c.type, &hr);
+    activationFactory = nullptr;
+    bool opened = gatt != nullptr;
+    gatt.reset();
+    bool released = factory.refs == 1;
+    for (auto& operation : factory.operations) released = released && operation->refs == 0;
+    Check(factory.asked == c.asked && hr == c.hr && opened == SUCCEEDED(c.hr) &&
+              device.refs == 1 && released,
+          c.text);
+  }
+}
+
 void SecureSocketsRequireBothOptions() {
 #if HAVE_SECURITY_HELPER
   options.clear();
@@ -390,6 +485,7 @@ int main() {
   PendingDiscoveryIsCancelled();
   LateDiscoveryCannotRestoreAttributes();
   LateConnectReleasesSession();
+  OpenGattAsksAgainForMissingDevice();
   SecureSocketsRequireBothOptions();
   return failures == 0 ? 0 : 1;
 }

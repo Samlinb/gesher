@@ -102,6 +102,10 @@ constexpr int kGattInsufficientAuthorization = 0x8;
 constexpr int kGattError = 0x85;     // 133: what Android reports for a lost/unreachable link
 constexpr int kGattFailure = 0x101;  // 257
 
+// OpenGatt's success codes when the app's address type found no device.
+constexpr HRESULT kOpenedOtherType = 1;  // found with the other address type
+constexpr HRESULT kOpenedUntyped = 2;    // found by a lookup without an address type
+
 class Scan {
  public:
   virtual ~Scan() = default;
@@ -187,6 +191,8 @@ class Backend {
   // A device's SDP service classes; `refresh` asks the device again.
   virtual HRESULT RemoteUuids(uint64_t address, bool refresh, std::vector<GUID>* out) = 0;
   virtual std::shared_ptr<Scan> StartScan(bool active, HRESULT* hr) = 0;
+  // *hr is a success code when it opens: S_OK, or kOpenedOtherType / kOpenedUntyped
+  // when only a lookup with the other address type or without one found the device.
   virtual std::shared_ptr<Gatt> OpenGatt(uint64_t address, int addressType, HRESULT* hr) = 0;
   // An RFCOMM socket to `uuid` (SDP lookup) or, when channel > 0, that channel, not yet
   // connected. Secure sockets require authentication and encryption.
