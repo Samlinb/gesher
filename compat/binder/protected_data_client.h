@@ -16,6 +16,10 @@ struct ProtectedDataEndpoint {
   DWORD authority_pid;
   DWORD authority_session;
   DWORD desktop_session;
+  // The shared Binder route may also admit the desktop owner. Per-process
+  // runtime control routes leave this empty and keep their per-client ACL.
+  // Configuration copies the SID before the native startup storage expires.
+  PSID desktop_user = nullptr;
 };
 
 // Open exactly this local pipe, once, synchronously and without inheritance.

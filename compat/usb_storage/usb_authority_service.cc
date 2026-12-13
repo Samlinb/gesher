@@ -484,8 +484,12 @@ DWORD StartProtectedBinder(const std::wstring& directory, DWORD session, HANDLE 
   if (status != ERROR_SUCCESS) return status;
   constexpr uint32_t kSystemUid = 1000;
   constexpr uint64_t kManagerRegistration = 1;
+  struct SidText { wchar_t* value = nullptr; ~SidText() { if (value) LocalFree(value); } } desktop_sid;
+  if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(identity)->User.Sid, &desktop_sid.value)) {
+    return GetLastError();
+  }
   const std::wstring manager_arguments = L"--gesher-protected-services " + data + L" " +
-      std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(session);
+      std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(session) + L" " + desktop_sid.value;
   // The conventional hello claim remains on the wire. The authority's
   // registration, backed by a retained process object and role, is decisive.
   std::wstring manager_environment = L"GESHER_BINDER_UID=" + std::to_wstring(kSystemUid);

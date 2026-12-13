@@ -70,6 +70,12 @@ struct User {
   alignas(TOKEN_USER) BYTE data[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
 };
 
+std::wstring SidText(PSID sid) {
+  struct Text { wchar_t* value = nullptr; ~Text() { if (value) LocalFree(value); } } text;
+  Require(ConvertSidToStringSidW(sid, &text.value), "encode exact fixture account");
+  return text.value;
+}
+
 void PrepareProfile(const wchar_t* image, Profile* profile) {
   const DWORD status = gesher::appcontainer::EnsureProfile(profile->name, profile->name, &profile->sid);
   Require(status == ERROR_SUCCESS, "create isolated AppContainer", status);
@@ -112,15 +118,24 @@ bool Write(HANDLE h, const T& value) {
   return WriteFile(h, &value, sizeof(T), &bytes, nullptr) && bytes == sizeof(T);
 }
 struct Observed { ULONG opener; ULONG worker; };
-ProtectedDataEndpoint Endpoint(std::wstring_view locator, DWORD creator) {
+struct OfferedListener { HANDLE pipe; DWORD expect_rejection; DWORD reserved; };
+void Offer(BinderListenerFactory& factory, HANDLE bootstrap, bool rejected = false) {
+  HANDLE transferred = nullptr;
+  const DWORD status = factory.Take(&transferred);
+  Require(status == ERROR_SUCCESS && transferred, "mint listener in exact broker", status);
+  Require(Write(bootstrap, OfferedListener{transferred, rejected ? 1u : 0u, 0}),
+          "offer listener by target-local handle value");
+}
+ProtectedDataEndpoint Endpoint(std::wstring_view locator, DWORD creator, PSID desktop_user = nullptr) {
   DWORD session = MAXDWORD;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return {locator, 0, 0, 0};
   // The fixture creator and client run in the same desktop session. The
   // production launcher provisions separate authority and desktop sessions.
-  return {locator, creator, session, session};
+  return {locator, creator, session, session, desktop_user};
 }
 
-DWORD Client(const std::wstring& name, ULONG expected_creator, ULONG expected_worker, bool lowbox) {
+DWORD Client(const std::wstring& name, ULONG expected_creator, ULONG expected_worker, bool lowbox,
+             PSID desktop_user = nullptr, bool rejected = false) {
   if (lowbox) {
     const Handle forbidden(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, pipe_modes,
         PIPE_UNLIMITED_INSTANCES, pipe_buffer, pipe_buffer, 0, nullptr));
@@ -129,9 +144,10 @@ DWORD Client(const std::wstring& name, ULONG expected_creator, ULONG expected_wo
   const User owner;
   HANDLE raw = nullptr;
   const DWORD connected = OpenProtectedDataPipeForFixture(
-      Endpoint(name, expected_creator), owner.sid(), &raw);
-  if (connected != ERROR_SUCCESS) return connected;
+      Endpoint(name, expected_creator, desktop_user), owner.sid(), &raw);
   const Handle client(raw);
+  if (rejected) return connected == ERROR_ACCESS_DENIED && !raw ? 0 : 26;
+  if (connected != ERROR_SUCCESS) return connected;
   DWORD flags = 0;
   if (!GetHandleInformation(raw, &flags) || (flags & HANDLE_FLAG_INHERIT)) return 21;
   ULONG creator = 0;
@@ -173,6 +189,11 @@ void RejectImpostor(PSID owner) {
   endpoint.locator = LR"(\\attacker\pipe\gesher-private-binder-data-00000000000000000000000000000000)";
   Require(OpenProtectedDataPipeForFixture(endpoint, owner, &result) == ERROR_INVALID_PARAMETER &&
           !result, "reject remote locator before any open");
+  SetLastError(ERROR_SUCCESS);
+  const Handle invalid(gesher::OpenProtectedBinder({}));
+  const DWORD invalid_error = GetLastError();
+  Require(invalid.get() == INVALID_HANDLE_VALUE && invalid_error == ERROR_INVALID_PARAMETER,
+          "protected POSIX routing reports invalid endpoint", invalid_error);
 
   const Handle impostor(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX |
       FILE_FLAG_FIRST_PIPE_INSTANCE, pipe_modes, 1, pipe_buffer, pipe_buffer, 0, nullptr));
@@ -182,29 +203,39 @@ void RejectImpostor(PSID owner) {
   const auto current = Endpoint(name, GetCurrentProcessId());
   const auto pid = std::to_string(current.authority_pid);
   const auto desktop = std::to_string(current.desktop_session);
-  Require(!gesher::ConfigureProtectedBinderStartup(startup_name, "-2", desktop) &&
-          !gesher::ConfigureProtectedBinderStartup(startup_name, "4294967296", desktop) &&
-          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, "0") &&
-          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, "2 "),
-          "reject invalid native routing and decimal values");
-  Require(gesher::ConfigureProtectedBinderStartup(startup_name, pid, desktop),
+  const std::wstring owner_wide = SidText(owner);
+  std::string desktop_user(owner_wide.begin(), owner_wide.end());
+  Require(!gesher::ConfigureProtectedBinderStartup(startup_name, "-2", desktop, desktop_user) &&
+          !gesher::ConfigureProtectedBinderStartup(startup_name, "4294967296", desktop, desktop_user) &&
+          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, "0", desktop_user) &&
+          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, "2 ", desktop_user) &&
+          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, desktop, "") &&
+          !gesher::ConfigureProtectedBinderStartup(startup_name, pid, desktop, "not-a-sid"),
+          "reject invalid native routing, decimal values and desktop SID");
+  Require(gesher::ConfigureProtectedBinderStartup(startup_name, pid, desktop, desktop_user),
           "provision the exact native routing");
   startup_name.clear();
+  desktop_user.assign(desktop_user.size(), 'x');
   const auto* sealed = gesher::ProtectedBinderEndpoint();
   Require(sealed && sealed->locator == name && sealed->authority_session == 0 &&
           sealed->authority_pid == current.authority_pid &&
-          sealed->desktop_session == current.desktop_session,
+          sealed->desktop_session == current.desktop_session &&
+          sealed->desktop_user && EqualSid(sealed->desktop_user, owner),
           "protected POSIX routing owns its startup snapshot");
   Require(gesher::ConfigureProtectedBinder({}) == ERROR_ALREADY_INITIALIZED,
           "later calls cannot switch the protected route");
+  SetLastError(ERROR_SUCCESS);
   const Handle rejected(gesher::OpenProtectedBinder(*sealed));
-  Require(rejected.get() == INVALID_HANDLE_VALUE, "reject ordinary pipe with exact private name");
+  const DWORD rejected_error = GetLastError();
+  Require(rejected.get() == INVALID_HANDLE_VALUE && rejected_error == ERROR_ACCESS_DENIED,
+          "reject ordinary pipe with exact private name and report access denial", rejected_error);
 }
 DWORD Broker(HANDLE bootstrap) {
   const Handle own(bootstrap);
   for (;;) {
-    HANDLE raw = nullptr;
-    if (!Read(bootstrap, &raw)) return 30;
+    OfferedListener offered{};
+    if (!Read(bootstrap, &offered) || offered.reserved || offered.expect_rejection > 1) return 30;
+    const HANDLE raw = offered.pipe;
     const Handle listener(raw);
     DWORD flags = 0;
     if (!GetHandleInformation(raw, &flags) || (flags & HANDLE_FLAG_INHERIT)) return 31;
@@ -216,8 +247,18 @@ DWORD Broker(HANDLE bootstrap) {
       return 35;
     }
     if (GetLastError() != ERROR_ACCESS_DENIED) return 36;
-    if (!ConnectNamedPipe(raw, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) return 32;
+    if (!ConnectNamedPipe(raw, nullptr)) {
+      const DWORD status = GetLastError();
+      if (status != ERROR_PIPE_CONNECTED &&
+          !(offered.expect_rejection && status == ERROR_NO_DATA)) return 32;
+    }
     char byte = 0;
+    if (offered.expect_rejection) {
+      // A policy-rejected client must close without sending a guest request.
+      if (Read(raw, &byte) || GetLastError() != ERROR_BROKEN_PIPE) return 37;
+      if (!DisconnectNamedPipe(raw)) return 34;
+      continue;
+    }
     Observed proof{0, GetCurrentProcessId()};
     if (!GetNamedPipeClientProcessId(raw, &proof.opener) ||
         !Read(raw, &byte) || byte != 'q' || !Write(raw, proof)) return 33;
@@ -267,10 +308,7 @@ void Test() {
           "the occupied guard cannot capture a real client");
 
   for (DWORD i = 0; i < iterations; ++i) {
-    HANDLE transferred = nullptr;
-    const DWORD taken = factory->Take(&transferred);
-    Require(taken == ERROR_SUCCESS && transferred, "mint listener in exact broker", taken);
-    Require(Write(output.get(), transferred), "offer listener by target-local handle value");
+    Offer(*factory, output.get());
     if (i == 1) {
       Process outsider;
       Spawn(copy.path, L"--outsider " + path + L" " + std::to_wstring(GetCurrentProcessId()),
@@ -297,13 +335,49 @@ void Test() {
       Require(status == ERROR_SUCCESS, "host peer sees creator PID", status);
     }
   }
-  HANDLE retained = nullptr;
-  const DWORD taken = factory->Take(&retained);
-  Require(taken == ERROR_SUCCESS && retained && Write(output.get(), retained),
-          "transfer listener before revocation", taken);
+
+  Require(factory->AllowDesktopUser(owner.sid()) == ERROR_SUCCESS &&
+          factory->AllowDesktopUser(owner.sid()) == ERROR_SUCCESS,
+          "admit the exact desktop account once alongside enrolled packages");
+  User other_account;
+  const UCHAR subauthorities = *GetSidSubAuthorityCount(other_account.sid());
+  Require(subauthorities != 0, "fixture account has an account identifier");
+  *GetSidSubAuthority(other_account.sid(), subauthorities - 1) ^= 1;
+  Require(!EqualSid(owner.sid(), other_account.sid()), "fixture scope names another account");
+  const std::wstring own_scope = SidText(owner.sid());
+  const std::wstring wrong_scope = SidText(other_account.sid());
+  const auto scoped_app = [&](const std::wstring& scope, bool rejected) {
+    Offer(*factory, output.get(), rejected);
+    Process app;
+    Spawn(copy.path, L"--scoped-app " + path + L" " + std::to_wstring(GetCurrentProcessId()) + L" " +
+        std::to_wstring(broker.info.dwProcessId) + L" " + scope + (rejected ? L" deny" : L" allow"),
+        &app, container.sid.value);
+    app.Finish(rejected ? "reject missing or foreign shared desktop scope" :
+                          "isolated client survives desktop admission with exact scope");
+  };
+  scoped_app(own_scope, false);
+  scoped_app(L"-", true);
+  scoped_app(wrong_scope, true);
+  scoped_app(own_scope, false);
+  Offer(*factory, output.get());
+  Require(Client(path, GetCurrentProcessId(), broker.info.dwProcessId, false) == ERROR_SUCCESS,
+          "desktop client retains its own account without a shared scope");
+
+  // A second account is never covered by the first account's route constraint,
+  // and desktop clients cannot use that constraint to admit someone else.
+  Require(factory->AllowDesktopUser(other_account.sid()) == ERROR_SUCCESS,
+          "publish distinct account for exact-scope rejection");
+  scoped_app(own_scope, true);
+  Offer(*factory, output.get(), true);
+  Require(Client(path, GetCurrentProcessId(), broker.info.dwProcessId, false,
+                 other_account.sid(), true) == ERROR_SUCCESS,
+          "desktop route scope cannot accept a foreign account ACE");
+  std::puts("Mixed Binder clients: exact desktop scope preserves isolation and rejects foreign accounts");
+
+  Offer(*factory, output.get());
   Require(factory->Revoke() == ERROR_SUCCESS, "revoke factory and retire worker");
   broker.Finish("retire exact worker with listeners", ERROR_OPERATION_ABORTED);
-  retained = nullptr;
+  HANDLE retained = nullptr;
   Require(factory->Take(&retained) == ERROR_OPERATION_ABORTED && !retained, "deny reissue after revocation");
   Require(factory->AllowAppContainer(container.sid.value) == ERROR_OPERATION_ABORTED,
           "deny further package admission after revocation");
@@ -327,6 +401,15 @@ int wmain(int argc, wchar_t** argv) {
   if (argc == 5 && std::wstring(argv[1]) == L"--app")
     return static_cast<int>(Client(argv[2], std::wcstoul(argv[3], nullptr, 10),
         std::wcstoul(argv[4], nullptr, 10), true));
+  if (argc == 7 && std::wstring_view(argv[1]) == L"--scoped-app") {
+    gesher::appcontainer::Sid desktop;
+    desktop.local = true;
+    if (std::wstring_view(argv[5]) != L"-" && !ConvertStringSidToSidW(argv[5], &desktop.value)) return 27;
+    const std::wstring_view outcome(argv[6]);
+    if (outcome != L"allow" && outcome != L"deny") return 28;
+    return static_cast<int>(Client(argv[2], std::wcstoul(argv[3], nullptr, 10),
+        std::wcstoul(argv[4], nullptr, 10), true, desktop.value, outcome == L"deny"));
+  }
   try { Test(); return 0; }
   catch (const std::exception& e) { std::fprintf(stderr, "factory proof: %s\n", e.what()); return 1; }
 }

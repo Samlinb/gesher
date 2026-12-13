@@ -151,14 +151,14 @@ extern "C" int wmain(int argc, wchar_t** wide_argv) {
   bool runtime_configured = false;
   while (argc > 1 && (values[1] == gesher::kProtectedBinderStartupOption ||
                      values[1] == "--gesher-protected-runtime")) {
-    constexpr int kNativeArguments = 4;
     const bool binder = values[1] == gesher::kProtectedBinderStartupOption;
-    if (argc <= kNativeArguments + 1 || (binder ? binder_configured : runtime_configured)) {
+    const int native_arguments = binder ? 5 : 4;
+    if (argc <= native_arguments + 1 || (binder ? binder_configured : runtime_configured)) {
       std::fprintf(stderr, "dalvikvm: malformed or repeated protected startup option\n");
       return EXIT_FAILURE;
     }
     const bool configured = binder
-        ? gesher::ConfigureProtectedBinderStartup(values[2], values[3], values[4])
+        ? gesher::ConfigureProtectedBinderStartup(values[2], values[3], values[4], values[5])
         : gesher::usb_storage::ConfigureProtectedRuntimeStartup(values[2], values[3], values[4]);
     if (!configured) {
       std::fprintf(stderr, "dalvikvm: invalid protected startup endpoint for %s (error %lu)\n",
@@ -167,8 +167,8 @@ extern "C" int wmain(int argc, wchar_t** wide_argv) {
     }
     if (binder) binder_configured = true;
     else runtime_configured = true;
-    values.erase(values.begin() + 1, values.begin() + 1 + kNativeArguments);
-    argc -= kNativeArguments;
+    values.erase(values.begin() + 1, values.begin() + 1 + native_arguments);
+    argc -= native_arguments;
   }
   if (runtime_configured && !binder_configured) {
     std::fprintf(stderr, "dalvikvm: protected runtime requires the protected Binder route\n");

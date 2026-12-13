@@ -1261,7 +1261,7 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
   DWORD status = BinderListenerFactory::CreateLocator(&locator);
   if (status != ERROR_SUCCESS) return status;
   arguments = L"--gesher-protected-services " + binder_data_ + L" " + std::to_wstring(GetCurrentProcessId()) + L" " +
-      std::to_wstring(options_.desktop_session) + L" --gesher-protected-runtime " + locator + L" " +
+      std::to_wstring(options_.desktop_session) + L" " + desktop_sid_ + L" --gesher-protected-runtime " + locator + L" " +
       std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(options_.desktop_session) + L" " + arguments;
   const std::wstring temporary = Temporary(*entry);
   if (!CreateDirectoryW(temporary.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
@@ -2909,7 +2909,7 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   });
   const std::wstring manager_image = runtime_ + L"\\servicemanager.exe";
   const std::wstring manager_arguments = L"--gesher-protected-services " + binder_data_ + L" " +
-      std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(options_.desktop_session);
+      std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(options_.desktop_session) + L" " + desktop_sid_;
   const AuthorityLaunchSpec manager_spec{manager_image.c_str(), runtime_.c_str(), manager_arguments,
       environment, capabilities, identity_->sid(), identity_->session(), &cleanup_.profile_error, system_job_.get(),
       identity_->session_objects(), identity_->app_container_objects(), service_profile_->package_objects.get()};

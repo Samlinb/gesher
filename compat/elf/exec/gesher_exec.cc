@@ -499,14 +499,15 @@ int main() {
   while (!args.empty() && (args.front() == gesher::kProtectedBinderStartupOption ||
                            args.front() == "--gesher-protected-runtime")) {
     const bool binder_option = args.front() == gesher::kProtectedBinderStartupOption;
-    if (args.size() < 5 || (binder_option ? binder : runtime)) return 1;
+    const size_t native_arguments = binder_option ? 5 : 4;
+    if (args.size() <= native_arguments || (binder_option ? binder : runtime)) return 1;
     const bool configured = binder_option
-        ? gesher::ConfigureProtectedBinderStartup(args[1], args[2], args[3])
+        ? gesher::ConfigureProtectedBinderStartup(args[1], args[2], args[3], args[4])
         : gesher::usb_storage::ConfigureProtectedRuntimeStartup(args[1], args[2], args[3]);
     if (!configured) return 1;
     if (binder_option) binder = true;
     else runtime = true;
-    args.erase(args.begin(), args.begin() + 4);
+    args.erase(args.begin(), args.begin() + native_arguments);
   }
   if (binder != runtime) return 1;
   if (runtime) {

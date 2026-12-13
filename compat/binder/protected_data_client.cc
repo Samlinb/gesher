@@ -107,7 +107,7 @@ PSID AceSid(PACL acl, DWORD index, BYTE type, DWORD mask) {
   return sid_offset + length == ace->Header.AceSize && IsValidSid(sid) ? sid : nullptr;
 }
 
-DWORD VerifyPipeSecurity(HANDLE pipe, PSID authority, const ClientSids& expected) {
+DWORD VerifyPipeSecurity(HANDLE pipe, PSID authority, const ClientSids& expected, PSID desktop_user) {
   PSID owner = nullptr;
   PACL dacl = nullptr, labels = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -139,10 +139,11 @@ DWORD VerifyPipeSecurity(HANDLE pipe, PSID authority, const ClientSids& expected
   for (DWORD i = 2; i < dacl->AceCount; ++i) {
     PSID package = AceSid(dacl, i, ACCESS_ALLOWED_ACE_TYPE, data_pipe::kClientAccess);
     if (!package) return ERROR_ACCESS_DENIED;
-    // An unisolated app's endpoint admits its own desktop account. Accept that
-    // one account ACE for such a client only; every other client ACE must
-    // still be an exact package SID.
+    // A desktop client accepts only its own account. A contained client on
+    // the shared Binder route may also see the exact desktop owner supplied
+    // by native startup, while still requiring its own package and logon.
     if (expected.user && EqualSid(package, expected.user)) { has_user = true; continue; }
+    if (expected.package && desktop_user && EqualSid(package, desktop_user)) continue;
     if (!ExactPackageSid(package)) return ERROR_ACCESS_DENIED;
     if (expected.package && EqualSid(expected.package, package)) has_package = true;
   }
@@ -160,7 +161,11 @@ DWORD VerifyServer(HANDLE pipe, const ProtectedDataEndpoint& endpoint) {
 
 DWORD Open(const ProtectedDataEndpoint& endpoint, PSID owner, HANDLE* result) try {
   if (!result || *result || !owner || !IsValidSid(owner) || endpoint.authority_pid == 0 ||
-      !data_pipe::ValidLocator(endpoint.locator)) return ERROR_INVALID_PARAMETER;
+      !data_pipe::ValidLocator(endpoint.locator) ||
+      (endpoint.desktop_user && (!IsValidSid(endpoint.desktop_user) ||
+          IsWellKnownSid(endpoint.desktop_user, WinLocalSystemSid) ||
+          IsWellKnownSid(endpoint.desktop_user, WinWorldSid) ||
+          IsWellKnownSid(endpoint.desktop_user, WinAuthenticatedUserSid)))) return ERROR_INVALID_PARAMETER;
   ClientSids client{};
   DWORD status = client.Read(endpoint.desktop_session);
   if (status != ERROR_SUCCESS) return status;
@@ -173,7 +178,7 @@ DWORD Open(const ProtectedDataEndpoint& endpoint, PSID owner, HANDLE* result) tr
   if (!GetNamedPipeInfo(pipe.get(), &flags, nullptr, nullptr, nullptr)) return GetLastError();
   if (flags & (PIPE_SERVER_END | PIPE_TYPE_MESSAGE)) return ERROR_INVALID_HANDLE;
   status = VerifyServer(pipe.get(), endpoint);
-  if (status == ERROR_SUCCESS) status = VerifyPipeSecurity(pipe.get(), owner, client);
+  if (status == ERROR_SUCCESS) status = VerifyPipeSecurity(pipe.get(), owner, client, endpoint.desktop_user);
   if (status == ERROR_SUCCESS) status = VerifyServer(pipe.get(), endpoint);
   if (status != ERROR_SUCCESS) return status;
   *result = pipe.release();

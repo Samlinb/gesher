@@ -35,7 +35,7 @@ using ::android::os::IServiceManager;
 int main(int argc, char** argv) {
   const bool protected_binder = argc > 1 && argv[1] == gesher::kProtectedBinderStartupOption;
   if (protected_binder &&
-      (argc != 5 || !gesher::ConfigureProtectedBinderStartup(argv[2], argv[3], argv[4]))) {
+      (argc != 6 || !gesher::ConfigureProtectedBinderStartup(argv[2], argv[3], argv[4], argv[5]))) {
     fputs("servicemanager: invalid protected Binder bootstrap\n", stderr);
     return EXIT_FAILURE;
   }
