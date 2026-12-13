@@ -98,6 +98,8 @@ public final class OrderedBroadcastTest {
     }
     private static Bundle bundle(int n){Bundle b=new Bundle();b.putInt("value",n);return b;}
     private static Bundle oversized(){Bundle b=new Bundle();b.putByteArray("oversize",new byte[262145]);return b;}
+    /** Result extras just inside the 256 KiB limit. */
+    private static Bundle oversizedLimit(){Bundle b=new Bundle();b.putByteArray("large",new byte[255*1024]);return b;}
     private static void finish(Harness h,int c,String d,Bundle b,boolean abort){try{h.finish(c,d,b,abort);}catch(Exception e){throw new AssertionError(e);}}
 
     public static void main(String[] args)throws Exception{
@@ -162,9 +164,41 @@ public final class OrderedBroadcastTest {
         recursiveEnd.action=()->{if(nested.incrementAndGet()<1000)try{reentry.send(recursiveEnd);}catch(Exception e){throw new AssertionError(e);}};
         reentry.send(recursiveEnd);require(nested.get()==1000 && recursiveEnd.calls==1000,"Reentrant final callbacks lost/duplicated work");reentry.quiet();
         Harness quota=new Harness(apk,60000);quota.receiver(0,null);List<Receiver> finals=new ArrayList<>();
-        for(int i=0;i<4;i++){Receiver r=new Receiver();finals.add(r);quota.send(r);}
+        // Android queues a sender's acknowledged sends while a receiver is busy (#808: an
+        // app sends one per activity lifecycle event to its own process that still starts).
+        for(int i=0;i<256;i++){Receiver r=new Receiver();finals.add(r);quota.send(r);}
+        require(quota.queued()==256 && finals.stream().allMatch(r->r.calls==0),"Pending acknowledged sends were rejected or finalized early");
         rejected(()->quota.send(new Receiver()),IllegalStateException.class);
-        for(int i=0;i<4;i++)quota.finish();require(finals.stream().allMatch(r->r.calls==1),"Quota/drain lost final callbacks");quota.quiet();
+        for(int i=0;i<256;i++)quota.finish();require(finals.stream().allMatch(r->r.calls==1),"Quota/drain lost final callbacks");quota.quiet();
+        // Large payloads reach the per-sender byte budget long before the count limit.
+        Harness budget=new Harness(apk,60000);budget.receiver(0,null);List<Receiver> large=new ArrayList<>();
+        int accepted=0;
+        while(accepted<256){
+            Receiver r=new Receiver();
+            try{budget.send(new Intent(ACTION).setPackage(budget.pkg).putExtra("payload",new byte[480*1024]),r,0,null,null,null,null,null);}
+            catch(IllegalStateException full){break;}
+            large.add(r);accepted++;
+        }
+        require(accepted>=32 && accepted<=33 && budget.queued()==accepted,"Byte budget did not bound large pending sends: "+accepted);
+        Receiver small=new Receiver();budget.send(small);
+        require(budget.queued()==accepted+1,"A small send was refused while the byte budget had room");
+        for(int i=0;i<=accepted;i++)budget.finish();
+        require(large.stream().allMatch(r->r.calls==1) && small.calls==1,"Byte budget drain lost final callbacks");budget.quiet();
+        // With a later receiver waiting, an earlier one may replace the results with the
+        // largest ones allowed: such a send is charged them up front.
+        Harness grow=new Harness(apk,60000);grow.receiver(100,null);
+        Receiver keep=grow.receiver(10,null);keep.action=()->finish(grow,keep.code,keep.data,keep.extras,false);
+        List<Receiver> grown=new ArrayList<>();
+        int growing=0;
+        while(growing<256){
+            Receiver r=new Receiver();
+            try{grow.send(r);}catch(IllegalStateException full){break;}
+            grown.add(r);growing++;
+        }
+        require(growing>=39 && growing<=40 && grow.queued()==growing,"Result growth was not charged up front: "+growing);
+        for(int i=0;i<growing;i++)grow.finish(0,"x".repeat(65536),oversizedLimit(),false);
+        require(grown.stream().allMatch(r->r.calls==1 && r.data.length()==65536
+                && r.extras.getByteArray("large").length==255*1024),"Grown results lost final callbacks");grow.quiet();
         Harness mixed=new Harness(apk,60000);Receiver wait=mixed.receiver(0,null),mixedEnd=new Receiver();mixed.send(mixedEnd);
         method(mixed.bc,"broadcastIntent",Intent.class,String.class,String.class,int.class).invoke(mixed.controller,
                 new Intent(ACTION).setComponent(new ComponentName(mixed.pkg,mixed.pkg+".AlarmReceiver")),null,null,Binder.getCallingPid());
