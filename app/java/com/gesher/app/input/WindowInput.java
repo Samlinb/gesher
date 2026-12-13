@@ -218,6 +218,16 @@ public final class WindowInput implements AutoCloseable {
     return ptr != 0 ? nShowTouchKeyboard(ptr, show) : -1;
   }
 
+  /**
+   * The arrow keys as a touch joystick (docs/input.md): when {@code enabled}, they drag one
+   * finger from ({@code anchorX}, {@code anchorY}), fractions of the client area, by
+   * {@code radius}, a fraction of its shorter side, instead of sending DPAD keys.
+   */
+  public synchronized void setArrowTouch(boolean enabled, float anchorX, float anchorY,
+      float radius) {
+    if (mPtr != 0) nSetArrowTouch(mPtr, enabled, anchorX, anchorY, radius);
+  }
+
   /** The session's keyboard layouts: {hkl (hex), BCP 47 locale, display name} each. */
   public static String[][] keyboardLayouts() {
     String[] flat = nKeyboardLayouts();
@@ -319,6 +329,8 @@ public final class WindowInput implements AutoCloseable {
   private static native void nCompleteComposition(long ptr, boolean cancel);
   private static native void nFinishTextEvent(long ptr, int seq);
   private static native int nShowTouchKeyboard(long ptr, boolean show);
+  private static native void nSetArrowTouch(long ptr, boolean enabled, float anchorX, float anchorY,
+      float radius);
   private static native String[] nKeyboardLayouts();
   private static native long nKeyboardLayout(long hwnd);
 }

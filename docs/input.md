@@ -164,6 +164,57 @@ new VirtualKeyboard.InputManager())`) so that `KeyCharacterMap.load`,
 InputManagerGlobal for its strategy and throws a NullPointerException
 without an input service) work in apps.
 
+## Arrow keys as a touch joystick
+
+Many Android games move the player only with an on-screen joystick: they never
+read the DPAD keys the arrow keys send (#798). For such an app the user can
+make the arrow keys a finger on the touchscreen instead:
+
+```
+gesher-app keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]   # percent; default 20 75 12
+gesher-app keys PACKAGE keys                               # DPAD keys again (the default)
+```
+
+The choice is saved per package as `arrows.<package>` in
+`<data>/system/app-keys.properties` (`com.gesher.app.input.ArrowTouchSetting`)
+and applies to the windows the app opens next (all of them from its next
+start).
+`WindowSession.attachInput` gives it to the activity windows'
+(`TYPE_BASE_APPLICATION`) input connections (`WindowInput.setArrowTouch`,
+`gesher_input_set_arrow_touch`); dialogs and popups keep arrow keys, which
+move their focus.
+
+`compat/input/arrow_joystick.h` (`ArrowJoystick`, run by `Translator`):
+
+- The first arrow pressed puts a finger down at the anchor (a fraction of the
+  client area: 20% from the left, 75% from the top by default) and drags it a
+  radius (12% of the client area's shorter side) in the arrow's direction;
+  two arrows make a diagonal of the same length, opposite arrows cancel out.
+  Releasing the last arrow lifts it. Auto-repeat does not move it.
+- While that finger is down, the left mouse button is a second finger (the
+  game's buttons can be clicked while moving), down to the button's release.
+- Ctrl, Alt or Windows with an arrow stays a DPAD key (shortcuts, text
+  editing), as do all arrows while the window has no size, and an arrow
+  pressed while a mouse button, a pen or a pinch holds the input; such an
+  arrow is a DPAD key to its release. The keypad's arrows (Num Lock off) are
+  arrows too.
+- Other mouse buttons, the wheel and a mouse cancel stay the mouse's; a
+  hovering mouse gets HOVER_EXIT before a finger comes down.
+- Losing focus lifts both fingers; the arrows' later releases send nothing,
+  nor does the rest of the left button's press. A canceled touch gesture
+  takes them too: the arrows still held put the finger down again at their
+  next change or auto-repeat, which also follows a resized window. With
+  every pointer in use, a finger that cannot come down is not down.
+- The contacts go through the touch path as the window's own do (reserved
+  Windows pointer ids `0x7fff0001` and `0x7fff0002`, which window contacts
+  never use), so they share Android pointer ids and one gesture with real
+  fingers on a touchscreen.
+
+Tests: `tools/test_arrow_joystick_contracts.py` (the joystick on the host, in
+ci.yml) and `input_probe`'s `TestArrowJoystick` (through `Translator`, on
+Windows). Not yet: a switch in the window menu or the Control Center, and
+keys other than the arrows (WASD, a second stick).
+
 ## Text input (ime track)
 
 Goal: text input like a native Windows app's: any keyboard layout, IMEs

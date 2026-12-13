@@ -36,6 +36,8 @@ Connection::Connection(Window* window, std::shared_ptr<InputChannel> channel,
       options_(std::move(options)),
       translator_(options_.translate) {
   if (options_.max_in_flight < 1) options_.max_in_flight = 32;
+  // Later sizes come as kResize (Handle).
+  translator_.SetClientSize(window_->width(), window_->height());
   // The window's input method side: text and compositions for its editor.
   ime_ = ImeWindow::Attach(window_->hwnd());
   wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -85,6 +87,15 @@ void Connection::FinishTextEvent(uint32_t seq) {
   if (wake_fd_ >= 0) eventfd_write(wake_fd_, 1);
 }
 
+void Connection::SetArrowTouch(const ArrowTouchConfig& config) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    arrow_touch_ = config;
+    arrow_touch_changed_ = true;
+  }
+  if (wake_fd_ >= 0) eventfd_write(wake_fd_, 1);
+}
+
 void Connection::Inject(const WindowEvent& event) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -123,13 +134,24 @@ void Connection::Run() {
   for (;;) {
     {
       std::deque<WindowEvent> injected;
+      bool arrow_touch_changed;
+      ArrowTouchConfig arrow_touch;
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stop_) break;
         injected.swap(injected_);
+        arrow_touch_changed = arrow_touch_changed_;
+        arrow_touch_changed_ = false;
+        arrow_touch = arrow_touch_;
       }
       eventfd_t ignored;
       eventfd_read(wake_fd_, &ignored);  // nonblocking: clears the count
+      if (arrow_touch_changed) {
+        std::vector<AndroidEvent> out;
+        WindowEvent now;
+        translator_.SetArrowTouch(arrow_touch, EventTime(now), &out);
+        for (const AndroidEvent& e : out) Enqueue(e);
+      }
       for (const WindowEvent& e : injected) Handle(e);
     }
     WindowEvent event;
@@ -166,6 +188,7 @@ void Connection::Handle(const WindowEvent& event) {
     if (ime_ && ime_->TakeTextEvent(&text)) HandleText(text);
     return;
   }
+  if (event.type == WindowEvent::kResize) translator_.SetClientSize(event.width, event.height);
   if (!Translator::IsInput(event) || event.type == WindowEvent::kFocus) {
     if (options_.on_window_event) options_.on_window_event(event);
   }
@@ -348,6 +371,18 @@ extern "C" void gesher_input_detach(gesher_input_connection* connection) {
 
 extern "C" void gesher_input_inject(gesher_input_connection* connection, const void* event) {
   connection->connection->Inject(*static_cast<const gesher::WindowEvent*>(event));
+}
+
+extern "C" void gesher_input_set_arrow_touch(gesher_input_connection* connection,
+                                             const gesher_arrow_touch* config) {
+  gesher::input::ArrowTouchConfig c;
+  if (config != nullptr) {
+    c.enabled = config->enabled != 0;
+    c.anchor_x = config->anchor_x;
+    c.anchor_y = config->anchor_y;
+    c.radius = config->radius;
+  }
+  connection->connection->SetArrowTouch(c);
 }
 
 extern "C" void gesher_input_get_stats(gesher_input_connection* connection,

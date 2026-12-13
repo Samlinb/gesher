@@ -69,6 +69,9 @@ class Connection {
   int32_t ShowTouchKeyboard(bool show);
   // The text event `seq` (on_text_event) is applied: what follows it may go.
   void FinishTextEvent(uint32_t seq);
+  // The arrow keys as a touch joystick (arrow_joystick.h), from the next
+  // event on; any thread.
+  void SetArrowTouch(const ArrowTouchConfig& config);
 
  private:
   void Run();
@@ -91,6 +94,8 @@ class Connection {
   std::mutex mutex_;
   std::deque<WindowEvent> injected_;
   bool stop_ = false;
+  bool arrow_touch_changed_ = false;  // guarded by mutex_
+  ArrowTouchConfig arrow_touch_;      // guarded by mutex_
 
   // The connection's thread only.
   std::deque<AndroidEvent> pending_;

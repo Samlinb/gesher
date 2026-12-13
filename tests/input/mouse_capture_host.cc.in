@@ -48,6 +48,11 @@ class Translator {
   AndroidEvent MouseMotion(int32_t, float, float, int64_t, int32_t) const;
   void Key(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void TouchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
+  // The arrow-key joystick (arrow_joystick.h) is off here: arrows stay keys.
+  bool ArrowKey(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) { return false; }
+  bool ArrowMouse(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) { return false; }
+  void LiftArrows(int64_t, std::vector<AndroidEvent>*) {}
+  void WindowTouch(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void PinchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void CancelPinch(int64_t, int32_t, std::vector<AndroidEvent>*) {}
   void Outside(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
