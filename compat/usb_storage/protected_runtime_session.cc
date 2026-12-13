@@ -932,6 +932,11 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (options_.persistent_device) {
     status = PrivateDirectory(root_, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
+    // The private runtime user opens its data component by component from
+    // the drive root (an isolation transition impersonates it). This desktop
+    // user's directory only contains the profile roots: traverse, no listing.
+    status = container::Grant(root_, identity_->sid(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
+    if (status != ERROR_SUCCESS) return status;
     std::wstring profile_hash; status = HashText(options_.desktop_profile, &profile_hash);
     if (status != ERROR_SUCCESS) return status;
     root_ += L"\\desktop-" + profile_hash;
