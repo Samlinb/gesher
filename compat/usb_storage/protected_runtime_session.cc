@@ -1357,6 +1357,11 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
     desktop_sid.reset(user);
     spec.capabilities = {}; spec.desktop_user = user;
     spec.session_objects = spec.app_container_objects = spec.expected_package_objects = nullptr;
+    // Initialize hands these same handles over once the guest authenticates.
+    // Inherit them at creation too, so a bootstrap failure before that point
+    // still reaches the app's own log instead of disappearing.
+    if (entry->standard[0] && entry->standard[1] && entry->standard[2])
+      for (size_t i = 0; i < spec.standard_handles.size(); ++i) spec.standard_handles[i] = entry->standard[i].get();
     status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &entry->launch, launch_stage, true);
   } else status = AuthorityLaunch::Create(identity_->token(), spec, &entry->launch, launch_stage);
   if (status == ERROR_SUCCESS && !entry->unisolated) {
