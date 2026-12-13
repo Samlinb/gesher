@@ -85,6 +85,13 @@ struct ClientSids {
   }
 };
 
+bool LogonSid(PSID sid) {
+  constexpr SID_IDENTIFIER_AUTHORITY nt_authority{SECURITY_NT_AUTHORITY};
+  return sid && IsValidSid(sid) && *GetSidSubAuthorityCount(sid) == SECURITY_LOGON_IDS_RID_COUNT &&
+      std::memcmp(GetSidIdentifierAuthority(sid), &nt_authority, sizeof(nt_authority)) == 0 &&
+      *GetSidSubAuthority(sid, 0) == SECURITY_LOGON_IDS_RID;
+}
+
 PSID AceSid(PACL acl, DWORD index, BYTE type, DWORD mask) {
   void* raw = nullptr;
   if (!GetAce(acl, index, &raw)) return nullptr;
@@ -120,20 +127,26 @@ DWORD VerifyPipeSecurity(HANDLE pipe, PSID authority, const ClientSids& expected
   PSID logon = AceSid(dacl, 1, ACCESS_ALLOWED_ACE_TYPE, data_pipe::kClientAccess);
   PSID label = AceSid(labels, 0, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
                      SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
-  if (!system || !EqualSid(system, authority) || !logon || !EqualSid(logon, expected.logon) ||
+  if (!system || !EqualSid(system, authority) || !logon ||
       !label || !IsWellKnownSid(label, WinLowLabelSid)) return ERROR_ACCESS_DENIED;
+  // The Binder data pipe admits the private broker's logon, which is also an
+  // isolated app's. An unisolated app runs in the desktop user's own logon, so
+  // for it that ACE is another logon SID; it must then find its own account.
+  const bool own_logon = EqualSid(logon, expected.logon) != FALSE;
+  if (!own_logon && (!expected.user || !LogonSid(logon))) return ERROR_ACCESS_DENIED;
   bool has_package = expected.package == nullptr;
+  bool has_user = own_logon;
   for (DWORD i = 2; i < dacl->AceCount; ++i) {
     PSID package = AceSid(dacl, i, ACCESS_ALLOWED_ACE_TYPE, data_pipe::kClientAccess);
     if (!package) return ERROR_ACCESS_DENIED;
     // An unisolated app's endpoint admits its own desktop account. Accept that
     // one account ACE for such a client only; every other client ACE must
     // still be an exact package SID.
-    if (expected.user && EqualSid(package, expected.user)) continue;
+    if (expected.user && EqualSid(package, expected.user)) { has_user = true; continue; }
     if (!ExactPackageSid(package)) return ERROR_ACCESS_DENIED;
     if (expected.package && EqualSid(expected.package, package)) has_package = true;
   }
-  return has_package ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+  return has_package && has_user ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
 
 DWORD VerifyServer(HANDLE pipe, const ProtectedDataEndpoint& endpoint) {
