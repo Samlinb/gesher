@@ -46,8 +46,8 @@ add_executable(binderd "${GESHER_ROOT}/compat/binder/binderd.cc"
   "${GESHER_ROOT}/compat/binder/protected_file_transfer.cc"
   "${GESHER_ROOT}/compat/framework/app_container.cc"
   "${GESHER_ROOT}/compat/usb_storage/native_network_policy.cc")
-# binderd is built exactly as cmake/aosp/servicemanager.cmake builds it.
-target_compile_definitions(binderd PRIVATE GESHER_PROTECTED_BINDER GESHER_RECORD_LOCK_BROKER=1)
+# The component exercises the unprotected broker, as on main. Its sources
+# still need the network/relay translation units and exceptions to build.
 target_compile_options(binderd PRIVATE -fexceptions)
 target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 fwpuclnt iphlpapi mincore)
 add_executable(binder_probe "${GESHER_ROOT}/probes/binder/binder_probe.cc")
