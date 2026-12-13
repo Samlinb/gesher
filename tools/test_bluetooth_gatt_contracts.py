@@ -18,7 +18,7 @@ BOUNDARIES = {
  'android/content/Context.java': 'package android.content; public class Context {}',
  'android/bluetooth/BluetoothHost.java': 'package android.bluetooth; public final class BluetoothHost {public static void enforceConnect(android.content.Context c){}}',
  'android/bluetooth/BluetoothDevice.java': '''package android.bluetooth; public final class BluetoothDevice {
- public static final int PHY_LE_1M=1; private final String address;
+ public static final int PHY_LE_1M=1, ADDRESS_TYPE_RANDOM=1; private final String address;
  public BluetoothDevice(String address,int type){this.address=address;}
  public String getAddress(){return address;} public int getAddressType(){return 0;}
  public long value(){return 1;} public String toString(){return address;}}

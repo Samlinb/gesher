@@ -687,6 +687,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         return thread;
     });
     private boolean mTaskCallbackPending; // Guarded by this.
+    /** ActivityTaskSupervisor.cleanUpRemovedTask posts cleanUpServices; so does Gesher. */
+    private final Executor mRemovedTaskServices = Executors.newSingleThreadExecutor(work -> {
+        Thread thread = new Thread(work, "removed-task-services");
+        thread.setDaemon(true);
+        return thread;
+    });
     /** The activity told it is the top resumed one (onTopResumedActivityChanged), or null. */
     private ActivityRecord mTopResumed;
 
@@ -2219,18 +2225,49 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     @Override
     public boolean removeTask(int taskId) {
         List<ActivityRecord> toFinish = new ArrayList<>();
+        Intent removedBase;
         synchronized (this) {
             for (ActivityRecord r : mActivities) {
                 if (r.taskId == taskId && !r.finishing) toFinish.add(r);
             }
+            removedBase = removedTaskBaseLocked(taskId);
         }
         if (toFinish.isEmpty()) return false;
         SystemServer.log("removing task " + taskId);
         java.util.Collections.reverse(toFinish);
         // Retire the complete history before a fast pause callback can expose
         // and instantiate a parent from the task being removed.
-        return finishTogether(toFinish.get(0), toFinish, "remove-task",
+        boolean removed = finishTogether(toFinish.get(0), toFinish, "remove-task",
                 android.app.Activity.RESULT_CANCELED, null);
+        if (removed) cleanUpServicesForRemovedTask(removedBase);
+        return removed;
+    }
+
+    /**
+     * Guarded by this. The base intent, with its component, that a removed task's started
+     * services get in onTaskRemoved; null when the task has no record.
+     */
+    private Intent removedTaskBaseLocked(int taskId) {
+        AppTaskRecord task = mAppTasks.get(taskId);
+        if (task == null || task.baseComponent == null) return null;
+        Intent base = new Intent(task.baseIntent);
+        base.setComponent(task.baseComponent);
+        return base;
+    }
+
+    /**
+     * ActivityTaskSupervisor.cleanUpRemovedTask: after a task is removed (not when its
+     * last Activity merely finishes), the package's started services are stopped
+     * (stopWithTask) or told (onTaskRemoved). Without this a media service kept playing
+     * after the window's X, until its process was ended from Task Manager (#798).
+     */
+    private void cleanUpServicesForRemovedTask(Intent base) {
+        ActivityManagerService am = mAm;
+        if (base == null || am == null) return;
+        mRemovedTaskServices.execute(() -> {
+            try { am.cleanUpServicesForRemovedTask(base); }
+            catch (RuntimeException e) { SystemServer.log("removed-task service cleanup failed: " + e); }
+        });
     }
 
     /** Metadata retained for a task, rather than whichever activity happens to be at its base. */
@@ -2471,20 +2508,24 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             checkCaller();
             synchronized (mLaunchLock) {
                 List<ActivityRecord> selected = new ArrayList<>();
+                Intent removedBase;
                 synchronized (ActivityTaskManagerService.this) {
                     requireLiveTaskLocked();
                     if (userMinimized()) return false;
                     for (ActivityRecord activity : mActivities) {
                         if (activity.taskId == mTask.id && !activity.finishing) selected.add(activity);
                     }
+                    removedBase = removedTaskBaseLocked(mTask.id);
                 }
                 if (selected.isEmpty()) return false;
                 java.util.Collections.reverse(selected);
                 // Recheck at the same lifecycle decision that marks every selected
                 // Activity finishing. A minimize during result preparation wins.
-                return finishTogether(selected.get(0), selected, "app-window-close",
+                boolean closed = finishTogether(selected.get(0), selected, "app-window-close",
                         android.app.Activity.RESULT_CANCELED, null,
                         () -> hasAppTaskLocked(mTask) && !userMinimized());
+                if (closed) cleanUpServicesForRemovedTask(removedBase);
+                return closed;
             }
         }
 
@@ -6995,6 +7036,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
 
     boolean finishFromApp(ActivityRecord r, int resultCode, Intent resultData, int finishTask) {
         List<ActivityRecord> task = new ArrayList<>();
+        Intent removedBase = null;
         synchronized (this) {
             if (isActivityRetired(r)) return false;
             // Public Activity.finishAndRemoveTask uses WITH_ROOT_ACTIVITY (1).
@@ -7003,16 +7045,27 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     || finishTask == android.app.Activity.FINISH_TASK_WITH_ROOT_ACTIVITY
                             && isTaskRoot(r);
             if (wholeTask) {
+                boolean live = false;
                 for (int i = mActivities.size() - 1; i >= 0; i--) {
                     ActivityRecord candidate = mActivities.get(i);
-                    if (candidate.taskId == r.taskId) task.add(candidate);
+                    if (candidate.taskId == r.taskId) {
+                        task.add(candidate);
+                        live |= !candidate.finishing;
+                    }
                 }
+                // A task already being removed (a second X, finishAndRemoveTask after
+                // Back) is not removed again: its services were told once.
+                if (live) removedBase = removedTaskBaseLocked(r.taskId);
             }
         }
-        return task.isEmpty() ? finishFromApp(r, resultCode, resultData)
-                // AOSP task removal ignores the caller's success result/data and
-                // cancels outstanding results while removing its activities.
-                : finishTogether(r, task, "finish-task", android.app.Activity.RESULT_CANCELED, null);
+        if (task.isEmpty()) return finishFromApp(r, resultCode, resultData);
+        // AOSP task removal ignores the caller's success result/data and
+        // cancels outstanding results while removing its activities.
+        boolean removed = finishTogether(r, task, "finish-task", android.app.Activity.RESULT_CANCELED, null);
+        // Activity.finishAndRemoveTask (the window's X) removes the task, as
+        // ActivityClientController's removeTask does.
+        if (removed) cleanUpServicesForRemovedTask(removedBase);
+        return removed;
     }
 
     boolean finishAffinity(ActivityRecord r) {

@@ -59,6 +59,8 @@ import java.util.function.Predicate;
  * <li>{@code unbindService}: once a binding has no connection left,
  *     {@code scheduleUnbindService} → onUnbind; then the service is destroyed if nothing
  *     else keeps it.
+ * <li>A removed task (the window's X, {@code finishAndRemoveTask}):
+ *     {@link #cleanUpServicesForRemovedTask}, as ActiveServices.cleanUpServices.
  * <li>{@code startForeground}: {@code setServiceForeground} posts the notification to the
  *     notification manager ({@link NotificationManagerService}) after checking the declared
  *     types and foreground-service manifest permissions. A foreground start also has
@@ -497,6 +499,48 @@ final class ActiveServices {
         return true;
     }
 
+    /**
+     * ActiveServices.cleanUpServices: a task whose base component belongs to this
+     * package was removed (the window's X, {@code finishAndRemoveTask}). A started
+     * service that declares {@code android:stopWithTask} is stopped as by
+     * {@code stopService}; any other started service gets
+     * {@code Service.onTaskRemoved(baseIntent)}, a task-removed start for its last start
+     * id, now if its process runs, else when it next comes up. Services that are only
+     * bound are not told, as on Android. Called off the task monitors.
+     */
+    void cleanUpServicesForRemovedTask(Intent baseIntent) {
+        ComponentName component = baseIntent == null ? null : baseIntent.getComponent();
+        if (component == null) return;
+        String packageName = component.getPackageName();
+        List<ServiceRecord> stopped = new ArrayList<>();
+        List<ServiceRecord> notified = new ArrayList<>();
+        synchronized (this) {
+            for (ServiceRecord r : mServices.values()) {
+                if (!packageName.equals(r.info.packageName)) continue;
+                pruneRetired(r);
+                if (!r.startRequested || !serviceCurrent(r)) continue;
+                if ((r.info.flags & ServiceInfo.FLAG_STOP_WITH_TASK) != 0) {
+                    r.startRequested = false;
+                    r.pendingStarts.clear();
+                    stopped.add(r);
+                } else {
+                    r.pendingStarts.add(new PendingStart(new ServiceStartArgs(true /* taskRemoved */,
+                            r.lastStartId, 0 /* flags */, new Intent(baseIntent)), r.startLifetime));
+                    if (r.app != null) notified.add(r);
+                }
+            }
+        }
+        for (ServiceRecord r : stopped) {
+            SystemServer.log("stopping service " + r + ": remove task");
+            maybeBringDown(r);
+        }
+        for (ServiceRecord r : notified) {
+            SystemServer.log("onTaskRemoved " + r);
+            long identity = Binder.clearCallingIdentity();
+            try { bringUp(r); } finally { Binder.restoreCallingIdentity(identity); }
+        }
+    }
+
     int bindService(IApplicationThread caller, Intent service, String resolvedType,
             IServiceConnection connection, long flags, String callingPackage) {
         return bindService(caller, service, resolvedType, connection, flags, callingPackage, () -> true);
@@ -726,13 +770,16 @@ final class ActiveServices {
         synchronized (this) {
             r = token instanceof ServiceRecord ? (ServiceRecord) token : null;
             if (r != null) requireServiceOwner(r);
-            if (r != null && type == 1 && res != Service.START_REDELIVER_INTENT) {
+            // onTaskRemoved reuses the last start id but is not that start's result:
+            // it neither ends the start's redelivery nor replaces its stickiness.
+            boolean taskRemoved = type == 1 && res == Service.START_TASK_REMOVED_COMPLETE;
+            if (r != null && type == 1 && !taskRemoved && res != Service.START_REDELIVER_INTENT) {
                 // Returning from onStartCommand ends redelivery bookkeeping, but
                 // the service may still be using the start's URIs asynchronously.
                 // The start ID or the service lifetime retires the grant owner.
                 r.deliveredStarts.remove(startId);
             }
-            if (r != null && type == 1 && startId == r.lastStartId) {
+            if (r != null && type == 1 && !taskRemoved && startId == r.lastStartId) {
                 r.startResult = res;
             }
             if (r != null && type == 4) {
@@ -746,7 +793,9 @@ final class ActiveServices {
         String what;
         switch (type) {
             case 0: what = "created"; break;          // SERVICE_DONE_EXECUTING_ANON
-            case 1: what = "started (start id " + startId + ", result " + res + ")"; break;
+            case 1: what = res == Service.START_TASK_REMOVED_COMPLETE
+                    ? "task removed (start id " + startId + ")"
+                    : "started (start id " + startId + ", result " + res + ")"; break;
             case 2: what = "destroyed"; break;        // SERVICE_DONE_EXECUTING_STOP
             case 3: what = "rebound"; break;
             case 4: what = "unbound"; break;
@@ -1181,6 +1230,11 @@ final class ActiveServices {
                     for (PendingStart start : starts) {
                         synchronized (this) {
                             if (!start.lifetime.getAsBoolean() || !serviceReviewed(r) || !r.startRequested) continue;
+                            if (start.args.taskRemoved) {
+                                // onTaskRemoved: no grants, no redelivery after a crash.
+                                currentStarts.add(start.args);
+                                continue;
+                            }
                             if (!start.grants.isEmpty()) {
                                 IBinder owner = new Binder();
                                 mAtm.uriGrants().publish(owner, start.grants);

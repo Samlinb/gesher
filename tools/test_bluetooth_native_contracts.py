@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise production WinGatt lifetime code with deterministic COM stand-ins.
+"""Exercise production WinGatt lifetime and OpenGatt lookup code with COM stand-ins.
 
-The ABI declarations, async wait and entire WinGatt class are extracted unchanged.
+The ABI declarations, async wait, entire WinGatt class and OpenGatt are extracted unchanged.
 Only Windows activation, time and COM results are supplied by the host fixture.
 --source-ref runs the same close races against an earlier revision.
 """
@@ -44,7 +44,15 @@ def main():
         "@ABI@": between(source, "// --- ABI declarations", "// --- helpers"),
         "@HELPERS@": between(source, "// A delegate's vtable", "// The UUIDs of the ServiceClassIDList"),
         "@GATT@": between(source, "class WinGatt final", "// --- RFCOMM over Winsock"),
+        # The backend's OpenGatt, as a member of a stand-in class.
+        "@OPEN_GATT@": "struct OpenGattHost {\n" + between(
+            source, "  std::shared_ptr<Gatt> OpenGatt(", "  std::shared_ptr<Socket> OpenRfcomm(")
+            .replace(" override {", " {", 1) + "};\n",
     }
+    if "kOpenedOtherType" not in api:
+        # An earlier revision has no OpenGatt success codes; give the checks the values.
+        replacements["@BLUETOOTH_API@"] += (
+            "\nconstexpr HRESULT kOpenedOtherType = 1, kOpenedUntyped = 2;\n")
     security = "HRESULT SetRfcommSecurity(SOCKET socket, bool secure) {"
     replacements["@SECURITY@"] = (
         "#define HAVE_SECURITY_HELPER 1\n" +

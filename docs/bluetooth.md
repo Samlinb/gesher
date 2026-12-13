@@ -68,8 +68,11 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   Callback requests receive the error on the main thread; PendingIntent requests
   return the error code without registering a scan or sending the intent.
 - **GATT client**: `connectGatt` opens the device (`FromBluetoothAddressAsync`, with the
-  address type) and a GattSession with MaintainConnection; Windows connects. Discovery
-  reads services, characteristics and descriptors uncached, and included services
+  address type) and a GattSession with MaintainConnection; Windows connects. When
+  Windows has no LE device of that address and type (a dual-mode device it knows over
+  BR/EDR, or the other address type), Gesher asks again with the other type, then
+  without one; the `connect` log line names the lookup that found it. Discovery reads
+  services, characteristics and descriptors uncached, and included services
   (`GetIncludedServicesAsync`): those that are not primary services are listed as
   SERVICE_TYPE_SECONDARY; reads and writes (with and
   without response) map to Windows' calls with their ATT error as the status (an

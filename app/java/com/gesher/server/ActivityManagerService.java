@@ -166,6 +166,11 @@ public final class ActivityManagerService extends IActivityManager.Default {
 
     void stopServicesForPackage(String packageName) { mServices.stopPackage(packageName); }
 
+    /** A task was removed: its package's started services stop or get onTaskRemoved. */
+    void cleanUpServicesForRemovedTask(Intent baseIntent) {
+        mServices.cleanUpServicesForRemovedTask(baseIntent);
+    }
+
     /** Permission revocation kills the uid without force-stopping its package or its jobs. */
     void killProcessesForExactAlarmRevocation(ApkPackage expected,
             java.util.function.BooleanSupplier stillRevoked) {

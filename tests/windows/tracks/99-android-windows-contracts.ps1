@@ -113,7 +113,8 @@ Check 'media: real callback WAV sources, PCM bytes, metadata and receiver releas
 foreach ($finishFixture in @(
   @{ Class = 'ActivityFinishContractTest'; Marker = 'Activity finish Binder contract all passed:' },
   @{ Class = 'NullBindingContractTest'; Marker = 'Null binding contracts passed:' },
-  @{ Class = 'ServiceRebindContractTest'; Marker = 'Service rebinding contracts passed:' }
+  @{ Class = 'ServiceRebindContractTest'; Marker = 'Service rebinding contracts passed:' },
+  @{ Class = 'TaskRemovedServicesContractTest'; Marker = 'Task removal service contracts passed:' }
 )) {
   $finishOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + $finishFixture.Class) 90
   $finishCode = $LASTEXITCODE

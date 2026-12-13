@@ -2400,25 +2400,46 @@ class Windows final : public Backend {
   }
 
   std::shared_ptr<Gatt> OpenGatt(uint64_t address, int addressType, HRESULT* hr) override {
-    IAsyncOperation<IBluetoothLEDevice*>* op = nullptr;
+    // Windows answers no device (null, not an error) when it has no LE device of that
+    // address and type. A dual-mode device that Windows knows over BR/EDR (a paired
+    // speaker), or an app that names the address with the other type (getRemoteDevice
+    // gives PUBLIC), then gets nothing; Android connects those. So ask again with the
+    // other address type, then without one. The success code says which lookup found
+    // it: S_OK the app's type, kOpenedOtherType, kOpenedUntyped.
+    const int type = addressType == 1 ? 1 : 0;
     IBluetoothLEDeviceStatics2* statics2 = nullptr;
-    if (SUCCEEDED(Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics2, &statics2))) {
-      *hr = statics2->FromBluetoothAddressWithBluetoothAddressTypeAsync(
-          address, addressType == 1 ? 1 : 0, &op);
-      statics2->Release();
-    } else {
-      IBluetoothLEDeviceStatics* statics = nullptr;
-      *hr = Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics, &statics);
-      if (SUCCEEDED(*hr)) {
-        *hr = statics->FromBluetoothAddressAsync(address, &op);
-        statics->Release();
-      }
-    }
+    bool typed = SUCCEEDED(Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics2, &statics2));
     IBluetoothLEDevice* device = nullptr;
-    if (SUCCEEDED(*hr)) *hr = Await(op, &device, 15000);
+    *hr = S_OK;
+    for (int attempt = typed ? 0 : 2; attempt < 3 && device == nullptr; ++attempt) {
+      IAsyncOperation<IBluetoothLEDevice*>* op = nullptr;
+      HRESULT attemptHr = S_OK;
+      if (attempt < 2) {
+        attemptHr = statics2->FromBluetoothAddressWithBluetoothAddressTypeAsync(
+            address, attempt == 0 ? type : 1 - type, &op);
+      } else {
+        IBluetoothLEDeviceStatics* statics = nullptr;
+        attemptHr = Factory(kLEDeviceClass, IID_IBluetoothLEDeviceStatics, &statics);
+        if (SUCCEEDED(attemptHr)) {
+          attemptHr = statics->FromBluetoothAddressAsync(address, &op);
+          statics->Release();
+        }
+      }
+      if (SUCCEEDED(attemptHr)) attemptHr = Await(op, &device, 15000);
+      // Only "no device" asks again; a failure (a time-out, no radio) is the answer,
+      // also after an earlier lookup found nothing.
+      if (FAILED(attemptHr)) {
+        *hr = attemptHr;
+        device = nullptr;
+        break;
+      }
+      if (device != nullptr) *hr = attempt == 0 ? S_OK : attempt == 1 ? kOpenedOtherType
+                                                                      : kOpenedUntyped;
+    }
+    Release(statics2);
     if (FAILED(*hr)) return nullptr;
     if (device == nullptr) {
-      // Windows knows no such device (neither paired nor recently seen advertising).
+      // No lookup found an LE device of this address (none paired or seen advertising).
       *hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
       return nullptr;
     }
