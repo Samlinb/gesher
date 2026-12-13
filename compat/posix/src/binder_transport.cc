@@ -54,11 +54,12 @@ bool ConfigureProtectedBinderStartup(std::string_view name, std::string_view aut
   constexpr size_t name_length = kLocatorCapacity - 1;
   DWORD authority = 0, desktop = 0;
   if (name.size() != name_length || !ParseId(authority_pid, &authority) ||
-      !ParseId(desktop_session, &desktop)) return false;
+      !ParseId(desktop_session, &desktop)) { SetLastError(ERROR_INVALID_PARAMETER); return false; }
   wchar_t wide[name_length];
   std::copy(name.begin(), name.end(), wide);
-  return ConfigureProtectedBinder({std::wstring_view(wide, name_length), authority, 0, desktop}) ==
-      ERROR_SUCCESS;
+  const DWORD status = ConfigureProtectedBinder({std::wstring_view(wide, name_length), authority, 0, desktop});
+  SetLastError(status);
+  return status == ERROR_SUCCESS;
 }
 
 DWORD ConfigureProtectedBinder(const binder::ProtectedDataEndpoint& routing) {

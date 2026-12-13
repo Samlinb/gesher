@@ -161,7 +161,8 @@ extern "C" int wmain(int argc, wchar_t** wide_argv) {
         ? gesher::ConfigureProtectedBinderStartup(values[2], values[3], values[4])
         : gesher::usb_storage::ConfigureProtectedRuntimeStartup(values[2], values[3], values[4]);
     if (!configured) {
-      std::fprintf(stderr, "dalvikvm: invalid protected startup endpoint\n");
+      std::fprintf(stderr, "dalvikvm: invalid protected startup endpoint for %s (error %lu)\n",
+                   values[1].c_str(), static_cast<unsigned long>(GetLastError()));
       return EXIT_FAILURE;
     }
     if (binder) binder_configured = true;

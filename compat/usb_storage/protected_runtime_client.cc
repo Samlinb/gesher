@@ -289,6 +289,7 @@ uint32_t Call(wire::Request request, const std::vector<std::byte>& payload, wire
 bool ConfigureProtectedRuntimeStartup(std::string_view locator, std::string_view authority_pid,
                                       std::string_view desktop_session) {
   DWORD authority = 0, session = 0;
+  SetLastError(ERROR_INVALID_PARAMETER);
   if (!Number(authority_pid, &authority) || !Number(desktop_session, &session)) return false;
   std::wstring wide;
   for (unsigned char c : locator) {
@@ -298,7 +299,7 @@ bool ConfigureProtectedRuntimeStartup(std::string_view locator, std::string_view
   if (!binder::data_pipe::ValidLocator(wide)) return false;
   auto& state = Local();
   std::lock_guard lock(state.mutex);
-  if (state.configured) return false;
+  if (state.configured) { SetLastError(ERROR_ALREADY_INITIALIZED); return false; }
   state.locator = std::move(wide);
   state.authority = authority;
   state.session = session;
