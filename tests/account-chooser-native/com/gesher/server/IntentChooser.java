@@ -4,5 +4,6 @@ import java.util.function.BooleanSupplier;
 /** Test-only JNI owner; never packaged in the application jar. */
 final class IntentChooser {
   static native boolean nativeAvailable();
-  static native int nativeChoose(String requester, String title, String[] labels, boolean[] enabled, BooleanSupplier active);
+  static native int nativeChoose(String requester, String title, String[] labels, boolean[] enabled,
+      int ownerPid, BooleanSupplier active);
 }

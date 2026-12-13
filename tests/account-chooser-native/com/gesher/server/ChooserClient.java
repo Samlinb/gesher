@@ -14,7 +14,7 @@ public final class ChooserClient {
     denied(() -> AccountChooser.nativeChoose("com.gesher.synthetic",
         new String[]{"Synthetic"}, true, () -> false));
     denied(() -> IntentChooser.nativeAvailable());
-    denied(() -> IntentChooser.nativeChoose("com.gesher.synthetic", "Synthetic", new String[]{"Choice"}, new boolean[]{true}, () -> false));
+    denied(() -> IntentChooser.nativeChoose("com.gesher.synthetic", "Synthetic", new String[]{"Choice"}, new boolean[]{true}, 0, () -> false));
     denied(() -> AccountSecretStore.nativeProtect(new byte[]{1}));
     denied(() -> AccountSecretStore.nativeUnprotect(new byte[]{1}));
     System.out.println("AccountChooserNative client role all passed: 5");

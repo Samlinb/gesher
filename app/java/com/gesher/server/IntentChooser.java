@@ -26,6 +26,14 @@ final class IntentChooser {
     interface Dialog {
         boolean available();
         int choose(String requester, String title, String[] labels, boolean[] enabled, BooleanSupplier active);
+        /**
+         * {@link #choose} owned by the top-level window of the requesting app's process
+         * {@code ownerPid} (0: none): the dialog opens over that app and is modal to it.
+         */
+        default int choose(String requester, String title, String[] labels, boolean[] enabled,
+                int ownerPid, BooleanSupplier active) {
+            return choose(requester, title, labels, enabled, active);
+        }
     }
     static final Dialog HOST = new Dialog() {
         public boolean available() {
@@ -33,12 +41,16 @@ final class IntentChooser {
             catch (LinkageError | SecurityException unavailable) { return false; }
         }
         public int choose(String requester, String title, String[] labels, boolean[] enabled, BooleanSupplier active) {
-            return nativeChoose(requester, title, labels, enabled, active);
+            return nativeChoose(requester, title, labels, enabled, 0, active);
+        }
+        @Override public int choose(String requester, String title, String[] labels,
+                boolean[] enabled, int ownerPid, BooleanSupplier active) {
+            return nativeChoose(requester, title, labels, enabled, ownerPid, active);
         }
     };
     private static native boolean nativeAvailable();
     private static native int nativeChoose(String requester, String title, String[] labels,
-            boolean[] enabled, BooleanSupplier active);
+            boolean[] enabled, int ownerPid, BooleanSupplier active);
 
     static boolean handles(Intent intent) {
         // An explicit component/package keeps ordinary app routing, even if that

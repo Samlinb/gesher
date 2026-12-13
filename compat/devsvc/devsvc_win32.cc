@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../windows/dialog_owner.h"
 #include <objbase.h>
 #include <oleauto.h>
 #include <netlistmgr.h>

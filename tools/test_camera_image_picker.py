@@ -283,6 +283,10 @@ final class IntentChooser {
     interface Dialog {
         boolean available();
         int choose(String requester, String title, String[] labels, boolean[] enabled, BooleanSupplier active);
+        default int choose(String requester, String title, String[] labels, boolean[] enabled,
+                int ownerPid, BooleanSupplier active) {
+            return choose(requester, title, labels, enabled, active);
+        }
     }
     static final Dialog HOST = new Dialog() {
         public boolean available() { return false; }

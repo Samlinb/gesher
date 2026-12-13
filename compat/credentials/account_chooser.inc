@@ -20,6 +20,7 @@ typedef struct {
   enum GesherUiLanguage language;
   BOOL can_add;
   BOOL ended;
+  BOOL created;
   HFONT heading_font;
   HFONT brand_font;
   GesherHostTheme theme;
@@ -164,6 +165,7 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
     }
+    state->created = TRUE;
     if (!AccountChooserCreateControls(dialog, state)) {
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
@@ -184,6 +186,12 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
     if (SetTimer(dialog, ACCOUNT_CHOOSER_TIMER, 250, NULL) == 0) {
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
+    }
+    /* The system server runs in the background, and Windows may refuse it the
+     * foreground: a dialog it cannot raise flashes on the taskbar instead. */
+    if (!SetForegroundWindow(dialog)) {
+      FLASHWINFO flash = {sizeof(flash), dialog, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+      FlashWindowEx(&flash);
     }
     SetFocus(cancel);
     return FALSE;
@@ -241,7 +249,8 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
 }
 
 static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
-        jboolean can_add, jobject is_active, jstring prompt, BOOL intent_choice, jbooleanArray enabled) {
+        jboolean can_add, jobject is_active, jstring prompt, BOOL intent_choice, jbooleanArray enabled,
+        DWORD owner_pid) {
   if (!RequireServer(env)) return -1;
   if (package_name == NULL || labels == NULL || is_active == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing account chooser input");
@@ -320,9 +329,17 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   for (SIZE_T i = 0; i < title_chars; ++i) *at++ = title[i];
   *at++ = 9;
   for (SIZE_T i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = font[i];
+  /* Owned by the requesting app's window (compat/windows/dialog_owner.h): an app
+   * whose thread waits for the answer (the camera source question) otherwise
+   * looks frozen while the dialog sits behind it. */
+  HWND owner = GesherDialogOwner(owner_pid);
   /* A DialogBox failure can also return zero. Only an explicit dialog action
    * sets state.result, so a window-creation failure cannot select row zero. */
-  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, NULL, AccountChooserDialog, (LPARAM)&state);
+  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner, AccountChooserDialog,
+      (LPARAM)&state);
+  /* A shown dialog that ended without the user's action (its owner window was
+   * destroyed with it) is a cancel, not a missing dialog. */
+  if (state.created && !state.ended) state.result = -1;
   jint result = state.result;
   AccountChooserFree(&state);
   return result;
@@ -333,7 +350,7 @@ JNIEXPORT jint GESHER_NATIVE
 Java_com_gesher_server_AccountChooser_nativeChoose(JNIEnv* env, jclass cls,
         jstring package_name, jobjectArray labels, jboolean can_add, jobject is_active) {
   (void)cls;
-  return ChoiceDialog(env, package_name, labels, can_add, is_active, NULL, FALSE, NULL);
+  return ChoiceDialog(env, package_name, labels, can_add, is_active, NULL, FALSE, NULL, 0);
 }
 
 JNIEXPORT jboolean GESHER_NATIVE
@@ -349,11 +366,13 @@ Java_com_gesher_server_IntentChooser_nativeAvailable(JNIEnv* env, jclass cls) {
 
 JNIEXPORT jint GESHER_NATIVE
 Java_com_gesher_server_IntentChooser_nativeChoose(JNIEnv* env, jclass cls,
-        jstring requester, jstring title, jobjectArray labels, jbooleanArray enabled, jobject is_active) {
+        jstring requester, jstring title, jobjectArray labels, jbooleanArray enabled,
+        jint owner_pid, jobject is_active) {
   (void)cls;
   if (title == NULL || enabled == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing intent chooser title");
     return -3;
   }
-  return ChoiceDialog(env, requester, labels, JNI_FALSE, is_active, title, TRUE, enabled);
+  return ChoiceDialog(env, requester, labels, JNI_FALSE, is_active, title, TRUE, enabled,
+      owner_pid > 0 ? (DWORD)owner_pid : 0);
 }

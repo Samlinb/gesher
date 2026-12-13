@@ -2,6 +2,7 @@
 // See print_win32.h.
 
 #include "print_win32.h"
+#include "../windows/dialog_owner.h"
 
 #include <objbase.h>  // PrintDlgEx declarations require COM's STDMETHOD macros
 #include <commdlg.h>
@@ -297,22 +298,6 @@ HRESULT Describe(const std::wstring& printer, const std::vector<BYTE>& devmode, 
 
 namespace {
 
-struct DialogOwner {
-  DWORD pid;
-  HWND window;
-};
-
-BOOL CALLBACK FindOwner(HWND window, LPARAM parameter) {
-  auto* owner = reinterpret_cast<DialogOwner*>(parameter);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 struct DialogLifetime {
   bool (*active)(void*);
   void* context;
@@ -370,18 +355,17 @@ HRESULT ChoosePrinter(const std::wstring& printer, const std::vector<BYTE>& devm
   *out = Choice();
   if (!active || !active(context)) return S_FALSE;
   HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  DialogOwner owner{owner_pid, nullptr};
-  if (owner_pid) EnumWindows(FindOwner, reinterpret_cast<LPARAM>(&owner));
+  HWND owner = GesherDialogOwner(owner_pid);
   // PrintDlgEx needs an owner window. Without a visible app window (a headless
   // device), an invisible top-level window of this thread owns it.
   HWND helper = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr,
                                 nullptr, GetModuleHandleW(nullptr), nullptr);
   HRESULT hr = S_FALSE;
-  if (!owner.window && !helper) hr = LastError();
+  if (!owner && !helper) hr = LastError();
   PRINTPAGERANGE ranges[32] = {};
   PRINTDLGEXW pd = {};
   pd.lStructSize = sizeof(pd);
-  pd.hwndOwner = owner.window ? owner.window : helper;
+  pd.hwndOwner = owner ? owner : helper;
   if (!devmode.empty()) pd.hDevMode = GlobalCopy(devmode.data(), devmode.size());
   if (!printer.empty()) pd.hDevNames = DevNames(printer);
   pd.Flags = PD_ALLPAGES | PD_USEDEVMODECOPIESANDCOLLATE | PD_NOSELECTION | PD_NOCURRENTPAGE |

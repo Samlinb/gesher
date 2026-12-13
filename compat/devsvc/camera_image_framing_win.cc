@@ -24,6 +24,7 @@
 #include "devsvc_win32.h"
 #include "../locale/ui_locale.h"
 #include "../locale/ui_messages.h"
+#include "../windows/dialog_owner.h"
 #include "../windows/host_dialog_theme.h"
 
 #include <algorithm>
@@ -647,20 +648,6 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
   return GesherHostThemeEvent(dialog, &state->theme, msg, wparam, lparam, kIdBrand);
 }
 
-// The application's top-level window (as the file picker's owner in
-// devsvc_win32.cc): the preview is modal to it and centered over it.
-struct FramingOwner { DWORD pid; HWND window; };
-BOOL CALLBACK FindFramingOwner(HWND window, LPARAM parameter) {
-  auto* owner = reinterpret_cast<FramingOwner*>(parameter);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 }  // namespace
 
 CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16string& path,
@@ -701,10 +688,11 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   } buffer{};
   auto* dlg = reinterpret_cast<DLGTEMPLATE*>(buffer.words);
   dlg->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
-  FramingOwner owner{owner_pid, nullptr};
-  if (owner_pid) EnumWindows(FindFramingOwner, reinterpret_cast<LPARAM>(&owner));
+  // The application's top-level window (compat/windows/dialog_owner.h): the
+  // preview is modal to it and centered over it.
+  HWND owner = GesherDialogOwner(owner_pid);
   // Owned by the application's window it needs no taskbar button of its own.
-  dlg->dwExtendedStyle = (owner.window ? 0 : WS_EX_APPWINDOW) |
+  dlg->dwExtendedStyle = (owner ? 0 : WS_EX_APPWINDOW) |
       (GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0);
   dlg->cx = 360;
   dlg->cy = 320;
@@ -722,7 +710,7 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   *at++ = 9;
   for (size_t i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = static_cast<WORD>(font[i]);
 
-  INT_PTR dlg_rc = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg, owner.window,
+  INT_PTR dlg_rc = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg, owner,
       FramingDialogProc, reinterpret_cast<LPARAM>(&state));
   if (dlg_rc == -1 || state.init_failed) {
     return result;  // available = false -> caller keeps default framing

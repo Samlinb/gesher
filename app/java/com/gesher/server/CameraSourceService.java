@@ -46,6 +46,16 @@ public final class CameraSourceService extends Binder {
         /** The chosen label's index, {@link IntentChooser#UNAVAILABLE} or another negative (cancel). */
         int ask(String requester, String title, String[] labels, BooleanSupplier active);
 
+        /**
+         * {@link #ask} owned by the window of the app in process {@code ownerPid}. The app's
+         * thread waits for the answer (a legacy startPreview, a Camera2 open), so the question
+         * has to open over the app: behind it, the app looks frozen and the user closes it.
+         */
+        default int ask(String requester, String title, String[] labels, int ownerPid,
+                BooleanSupplier active) {
+            return ask(requester, title, labels, active);
+        }
+
         /** The selected file's Windows path, or null when the user cancels. */
         String pick(String title, int ownerPid, BooleanSupplier active) throws IOException;
 
@@ -73,9 +83,14 @@ public final class CameraSourceService extends Binder {
 
         @Override public int ask(String requester, String title, String[] labels,
                 BooleanSupplier active) {
+            return ask(requester, title, labels, 0, active);
+        }
+
+        @Override public int ask(String requester, String title, String[] labels, int ownerPid,
+                BooleanSupplier active) {
             boolean[] enabled = new boolean[labels.length];
             java.util.Arrays.fill(enabled, true);
-            return IntentChooser.HOST.choose(requester, title, labels, enabled, active);
+            return IntentChooser.HOST.choose(requester, title, labels, enabled, ownerPid, active);
         }
 
         @Override public String pick(String title, int ownerPid, BooleanSupplier active)
@@ -203,7 +218,8 @@ public final class CameraSourceService extends Binder {
         if (physical) {
             if (!mUi.available()) return new Answer(CameraImageSource.Selection.CAMERA, null);
             int index = mUi.ask(requester, text("camera_source_title"),
-                    new String[] {text("camera_source_camera"), text("camera_source_image")}, active);
+                    new String[] {text("camera_source_camera"), text("camera_source_image")}, pid,
+                    active);
             // No dialog on this desktop: the camera, as without the setting.
             if (index == IntentChooser.UNAVAILABLE || index == 0) {
                 return new Answer(CameraImageSource.Selection.CAMERA, null);

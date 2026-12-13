@@ -64,7 +64,12 @@ public final class CameraImagePickerHost {
 
         @Override public int ask(String requester, String title, String[] labels,
                 BooleanSupplier active) {
-            calls.add("ask:" + requester + ":" + labels.length);
+            throw new AssertionError("the camera source question is asked without the app's process");
+        }
+
+        @Override public int ask(String requester, String title, String[] labels, int ownerPid,
+                BooleanSupplier active) {
+            calls.add("ask:" + requester + ":" + labels.length + ":" + ownerPid);
             return answer;
         }
 
@@ -156,8 +161,8 @@ public final class CameraImagePickerHost {
         ui.answer = 0;
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.CAMERA
-                && ui.calls.equals(List.of("ask:com.example.bank:2")),
-                "the user chose the camera: asked with the app's package, no file picker");
+                && ui.calls.equals(List.of("ask:com.example.bank:2:10")),
+                "the user chose the camera: asked with the app's package, owned by its process, no file picker");
         ui.calls.clear();
         ui.answer = -1;
         a = service.answer(10, 10010, "0", true);
@@ -169,7 +174,7 @@ public final class CameraImagePickerHost {
         ui.path = image.getPath();
         a = service.answer(10, 10010, "0", true);
         check(a.kind == CameraImageSource.Selection.IMAGE && image.equals(a.image)
-                && ui.calls.equals(List.of("ask:com.example.bank:2", "pick:10", "frame:10")),
+                && ui.calls.equals(List.of("ask:com.example.bank:2:10", "pick:10", "frame:10")),
                 "the user chose an image: the file picker and framing preview, owned by the app's process");
 
         ui.calls.clear();

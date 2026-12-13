@@ -22,7 +22,10 @@ public final class SystemServer {
   private static int choose(boolean intent, String pkg, String[] labels, boolean add, BooleanSupplier active) {
     boolean[] enabled = new boolean[labels == null ? 0 : labels.length];
     Arrays.fill(enabled, true);
-    return intent ? IntentChooser.nativeChoose(pkg, "Synthetic intent choice", labels, enabled, active)
+    // No process has this id (Windows ids are multiples of 4): the owner lookup runs,
+    // finds no window and leaves the dialog unowned, as before.
+    return intent ? IntentChooser.nativeChoose(pkg, "Synthetic intent choice", labels, enabled,
+            Integer.MAX_VALUE, active)
         : AccountChooser.nativeChoose(pkg, labels, add, active);
   }
   public static void main(String[] args) {
@@ -42,9 +45,9 @@ public final class SystemServer {
     };
     if (mode.equals("inputs")) {
       if (intent) {
-        invalid(() -> IntentChooser.nativeChoose(pkg, null, labels, new boolean[2], inactive));
-        invalid(() -> IntentChooser.nativeChoose(pkg, "Choice", labels, null, inactive));
-        invalid(() -> IntentChooser.nativeChoose(pkg, "Choice", labels, new boolean[1], inactive));
+        invalid(() -> IntentChooser.nativeChoose(pkg, null, labels, new boolean[2], 0, inactive));
+        invalid(() -> IntentChooser.nativeChoose(pkg, "Choice", labels, null, 0, inactive));
+        invalid(() -> IntentChooser.nativeChoose(pkg, "Choice", labels, new boolean[1], 0, inactive));
       }
       byte[] plain = {3, 1, 4, 1, 5, 9};
       byte[] sealed = AccountSecretStore.nativeProtect(plain);
@@ -84,7 +87,7 @@ public final class SystemServer {
       };
       boolean add = mode.equals("add");
       int selected = intent && mode.equals("suspended")
-          ? IntentChooser.nativeChoose(pkg, "Synthetic suspended choice", labels, new boolean[]{true, false}, active)
+          ? IntentChooser.nativeChoose(pkg, "Synthetic suspended choice", labels, new boolean[]{true, false}, -1, active)
           : choose(intent, pkg, add ? new String[0] : labels, add, active);
       check(selected == (mode.equals("select") ? 1 : add ? -2 : -1));
       check(calls.get() >= (mode.startsWith("timer-") ? 3 : 2));

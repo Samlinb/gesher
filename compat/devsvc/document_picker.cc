@@ -3,6 +3,7 @@
 // WTS filesystem helper so consent/cancellation/local-only contracts agree.
 #include "devsvc_win32.h"
 #include <windows.h>
+#include "../windows/dialog_owner.h"
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -115,18 +116,6 @@ void StopDocumentLifetime(DocumentLifetime* state) {
   KillTimer(state->window, state->timer);
   state->timer = 0;
   state->window = nullptr;
-}
-
-struct DocumentOwner { DWORD pid; HWND window; };
-BOOL CALLBACK FindDocumentOwner(HWND window, LPARAM parameter) {
-  auto* owner = reinterpret_cast<DocumentOwner*>(parameter);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
 }
 
 HRESULT DocumentPath(IShellItem* item, std::vector<std::u16string>* paths) {
@@ -307,9 +296,7 @@ DocumentSelection PickDocuments(int mode, const std::u16string& title,
       else { status = dialog->Advise(events, &cookie); advised = SUCCEEDED(status); }
     }
     if (SUCCEEDED(status) && active(context)) {
-      DocumentOwner owner{owner_pid, nullptr};
-      if (owner_pid) EnumWindows(FindDocumentOwner, reinterpret_cast<LPARAM>(&owner));
-      status = dialog->Show(owner.window);
+      status = dialog->Show(GesherDialogOwner(owner_pid));
       if (FAILED(lifetime.error)) status = lifetime.error;
       if (SUCCEEDED(status) && active(context)) {
         status = DocumentPaths(dialog, mode, multiple, &selection.paths);
