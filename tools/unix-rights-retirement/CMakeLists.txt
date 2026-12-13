@@ -35,10 +35,23 @@ if(WIN32)
 
   include("${GESHER_ROOT}/compat/posix/posix.cmake")
   add_executable(binderd "${GESHER_ROOT}/compat/binder/binderd.cc"
-    "${GESHER_ROOT}/compat/framework/app_container.cc")
+    "${GESHER_ROOT}/compat/binder/brokered_network.cc"
+    "${GESHER_ROOT}/compat/binder/loopback_relay.cc"
+    "${GESHER_ROOT}/compat/posix/src/rooted_storage.cc"
+    "${GESHER_ROOT}/compat/posix/src/internal.cc"
+    "${GESHER_ROOT}/compat/posix/src/binder_endpoint.cc"
+    "${GESHER_ROOT}/compat/binder/protected_bootstrap.cc"
+    "${GESHER_ROOT}/compat/binder/protected_peers.cc"
+    "${GESHER_ROOT}/compat/binder/protected_shared_memory.cc"
+    "${GESHER_ROOT}/compat/binder/protected_file_transfer.cc"
+    "${GESHER_ROOT}/compat/framework/app_container.cc"
+    "${GESHER_ROOT}/compat/usb_storage/native_network_policy.cc")
   target_compile_options(binderd PRIVATE -Wall -Wextra -Werror
     "SHELL:-idirafter ${AOSP_DIR}/bionic/libc/kernel/uapi")
-  target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32)
+  # binderd is built exactly as cmake/aosp/servicemanager.cmake builds it.
+  target_compile_definitions(binderd PRIVATE GESHER_PROTECTED_BINDER GESHER_RECORD_LOCK_BROKER=1)
+  target_compile_options(binderd PRIVATE -fexceptions)
+  target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 fwpuclnt iphlpapi mincore)
   add_executable(unix_rights_process_test "${GESHER_ROOT}/tests/native/unix_rights_process_test.cc")
   # Additional native POSIX execution of the exact guest fixture; the full
   # project CI separately runs it through bionic and the Android ELF loader.

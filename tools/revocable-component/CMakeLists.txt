@@ -35,8 +35,21 @@ target_link_options(revocable_job_runner PRIVATE -municode)
 include("${GESHER_ROOT}/compat/posix/posix.cmake")
 add_executable(revocable_file_test "${GESHER_ROOT}/tests/native/revocable_file_test.cc")
 add_executable(binderd "${GESHER_ROOT}/compat/binder/binderd.cc"
-  "${GESHER_ROOT}/compat/framework/app_container.cc")
-target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32)
+  "${GESHER_ROOT}/compat/binder/brokered_network.cc"
+  "${GESHER_ROOT}/compat/binder/loopback_relay.cc"
+  "${GESHER_ROOT}/compat/posix/src/rooted_storage.cc"
+  "${GESHER_ROOT}/compat/posix/src/internal.cc"
+  "${GESHER_ROOT}/compat/posix/src/binder_endpoint.cc"
+  "${GESHER_ROOT}/compat/binder/protected_bootstrap.cc"
+  "${GESHER_ROOT}/compat/binder/protected_peers.cc"
+  "${GESHER_ROOT}/compat/binder/protected_shared_memory.cc"
+  "${GESHER_ROOT}/compat/binder/protected_file_transfer.cc"
+  "${GESHER_ROOT}/compat/framework/app_container.cc"
+  "${GESHER_ROOT}/compat/usb_storage/native_network_policy.cc")
+# binderd is built exactly as cmake/aosp/servicemanager.cmake builds it.
+target_compile_definitions(binderd PRIVATE GESHER_PROTECTED_BINDER GESHER_RECORD_LOCK_BROKER=1)
+target_compile_options(binderd PRIVATE -fexceptions)
+target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 fwpuclnt iphlpapi mincore)
 add_executable(binder_probe "${GESHER_ROOT}/probes/binder/binder_probe.cc")
 add_executable(binder_sg_actor "${GESHER_ROOT}/tests/binder/sg-actor.cc")
 add_executable(binder_sg_wire_peer "${GESHER_ROOT}/tests/binder/sg-wire-peer.cc")
