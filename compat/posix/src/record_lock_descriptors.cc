@@ -427,6 +427,11 @@ int BrokerDescriptorClosed(const File& file, const ProcessIdentity& caller) {
 ClosingDescriptor::ClosingDescriptor(int descriptor) : descriptor_(descriptor) {
   error_ = DrainPrivateReservations();
   if (error_) return;
+  // With no lock taken through either route there is nothing to release, and
+  // both branches below return at once. Do not query the Binder route then: a
+  // close made by a CRT/bionic probe before wmain would seal it unconfigured,
+  // and the protected startup option would then be rejected.
+  if (!guest_record_locks && !local) return;
   brokered_ = binder_endpoint::UsesProtectedRecordLocks();
   if (brokered_ ? !guest_record_locks : !local) return;
   if (!brokered_) error_ = CloseCommitted();
