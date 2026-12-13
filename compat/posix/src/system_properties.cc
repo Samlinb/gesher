@@ -38,14 +38,6 @@ bool ProtectedSystemServer() {
   return query && query();
 }
 
-bool ProtectedRuntimeClient() {
-  // Published by the executable once wmain configures the protected startup.
-  using Query = bool (*)();
-  auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(nullptr),
-      "gesher_protected_runtime_enabled"));
-  return query && query() && !ProtectedSystemServer();
-}
-
 HANDLE ProtectedWriterMutex() {
   // Each DLL has its own copy of this POSIX implementation. The authenticated
   // executable owns one unnamed mutex so the sealed token's default DACL never
@@ -121,8 +113,13 @@ bool WritableProcess() {
   // an app the user moved out of isolation runs with the desktop user's token,
   // which the property directory admits for reads only. Opening the area for
   // writing would fail, leaving the process without any property. Before wmain
-  // configures the role this is false; a failed open is not cached.
-  if (ProtectedRuntimeClient()) return false;
+  // configures the role this is false; a failed open is not cached. The
+  // executable publishes the role (tools/test_protected_property_role.py
+  // compiles this function alone, where the query is absent).
+  using Query = bool (*)();
+  auto protected_runtime = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(nullptr),
+      "gesher_protected_runtime_enabled"));
+  if (protected_runtime && protected_runtime()) return false;
   // Use the primary Windows token even when a thread is impersonating a client.
   static const bool writable = [] {
     Handle token;
