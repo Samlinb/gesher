@@ -117,7 +117,30 @@ function Save-IsolationStage($Run) {
         $target = [IO.Path]::ChangeExtension($Run.Log, '.protected-startup.log')
         Copy-Item -LiteralPath $source -Destination $target -Force
         Write-Host "$([IO.Path]::GetFileName($Run.Log)): $((Get-Content -Raw -LiteralPath $target).Trim())"
+        Save-IsolationChain $Run (Split-Path -Parent (Split-Path -Parent $source))
     } catch { Write-Host "Could not preserve the isolation stage: $_" }
+}
+
+# The migration opens every component from the drive root, impersonating the
+# private runtime user. Record each component's owner and DACL (with its
+# inheritance flags) while the app's data directories still exist.
+function Save-IsolationChain($Run, [string] $Realm) {
+    $lines = foreach ($relative in "data\data\$package", "data\user_de\0\$package") {
+        $path = Join-Path $Realm $relative
+        $parts = $path.Split('\', [StringSplitOptions]::RemoveEmptyEntries)
+        $current = $parts[0] + '\'
+        "== $relative"
+        for ($i = 0; $i -lt $parts.Count; ++$i) {
+            if ($i) { $current = Join-Path $current $parts[$i] }
+            try {
+                $acl = Get-Acl -LiteralPath $current
+                "$current`t$($acl.GetSecurityDescriptorSddlForm('Owner, Access'))"
+            } catch { "$current`tunreadable: $($_.Exception.Message)" }
+        }
+    }
+    $target = [IO.Path]::ChangeExtension($Run.Log, '.acl-chain.log')
+    $lines | Set-Content -LiteralPath $target
+    $lines | ForEach-Object { Write-Host $_ }
 }
 
 function Wait-Command($Run, [string] $Mode) {
