@@ -40,11 +40,18 @@ struct ClientSids {
       (sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE +
        alignof(TOKEN_APPCONTAINER_INFORMATION) - 1) /
       alignof(TOKEN_APPCONTAINER_INFORMATION) * alignof(TOKEN_APPCONTAINER_INFORMATION);
+  static constexpr size_t kUserBytes =
+      (sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE + alignof(TOKEN_USER) - 1) /
+      alignof(TOKEN_USER) * alignof(TOKEN_USER);
   alignas(TOKEN_GROUPS) BYTE groups[kGroupsBytes];
   alignas(TOKEN_APPCONTAINER_INFORMATION)
       BYTE container[kContainerBytes];
+  alignas(TOKEN_USER) BYTE account[kUserBytes];
   PSID logon = nullptr;
   PSID package = nullptr;
+  // Set only for a client outside an AppContainer: the authority names that
+  // process's own user, not a package, in the pipe's client ACE.
+  PSID user = nullptr;
 
   DWORD Read(DWORD session) {
     HANDLE raw = nullptr;
@@ -69,6 +76,10 @@ struct ClientSids {
       }
       package = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(container)->TokenAppContainer;
       if (!package || !IsValidSid(package) || !ExactPackageSid(package)) return ERROR_ACCESS_DENIED;
+    } else {
+      if (!GetTokenInformation(token.get(), TokenUser, account, sizeof(account), &size)) return GetLastError();
+      user = reinterpret_cast<TOKEN_USER*>(account)->User.Sid;
+      if (!user || !IsValidSid(user)) return ERROR_ACCESS_DENIED;
     }
     return ERROR_SUCCESS;
   }
@@ -114,7 +125,12 @@ DWORD VerifyPipeSecurity(HANDLE pipe, PSID authority, const ClientSids& expected
   bool has_package = expected.package == nullptr;
   for (DWORD i = 2; i < dacl->AceCount; ++i) {
     PSID package = AceSid(dacl, i, ACCESS_ALLOWED_ACE_TYPE, data_pipe::kClientAccess);
-    if (!package || !ExactPackageSid(package)) return ERROR_ACCESS_DENIED;
+    if (!package) return ERROR_ACCESS_DENIED;
+    // An unisolated app's endpoint admits its own desktop account. Accept that
+    // one account ACE for such a client only; every other client ACE must
+    // still be an exact package SID.
+    if (expected.user && EqualSid(package, expected.user)) continue;
+    if (!ExactPackageSid(package)) return ERROR_ACCESS_DENIED;
     if (expected.package && EqualSid(expected.package, package)) has_package = true;
   }
   return has_package ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
