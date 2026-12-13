@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -59,7 +60,27 @@ bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer) {
   ++broker_calls;
   return broker(socket, local, peer);
 }
+bool NamedStreamSlots(uintptr_t socket, uintptr_t section, uint64_t gate, uint32_t* local, uint32_t* peer) {
+  if (section == 0 || gate != 2) return errno = EBADF, false;
+  return NamedStreamSlots(socket, local, peer);
+}
 }  // namespace gesher
+
+namespace shared {
+enum class Phase : uint64_t { kUnmanaged, kPreparing, kConnecting, kConnected, kFailed, kRetired };
+struct State {
+  std::atomic<uint64_t> phase{static_cast<uint64_t>(Phase::kConnected)}, slots{0};
+};
+struct View {
+  State state;
+  State* Data() { return &state; }
+  void* GateHandle() { return reinterpret_cast<void*>(uintptr_t{2}); }
+};
+uint64_t Read(const std::atomic<uint64_t>* word) { return word->load(); }
+bool CompareExchange(std::atomic<uint64_t>* word, uint64_t* expected, uint64_t value) {
+  return word->compare_exchange_strong(*expected, value);
+}
+}  // namespace shared
 
 namespace ws {
 using Socket = uintptr_t;
@@ -70,6 +91,8 @@ struct Address {
   size_t data_len = 0;
 };
 struct SocketDescription {
+  std::shared_ptr<shared::View> shared;
+  uintptr_t shared_capability = 1;
   std::atomic<bool> unix_named_stream{true};
   std::atomic<uint64_t> named_slots{0};
   std::atomic<uint32_t> stream_ports{0};
@@ -80,6 +103,7 @@ int GetPeerName(Socket, Address*) {
 }
 int GetSockName(Socket, Address*) { return errno = ENOTCONN, -1; }
 
+@SHARED_STREAM_SLOTS@
 @STREAM_SLOTS@
 }  // namespace ws
 
@@ -170,6 +194,64 @@ int main() {
     Check("first published valid slots remain stable for both callers",
           first_ok && second_ok && first_local == kLocal && first_peer == kPeer &&
           local == kLocal && peer == kPeer && description.named_slots.load() == kSlots);
+  }
+  for (int transient : {ENOTCONN, EINPROGRESS, EIO, ENOBUFS}) {
+    ws::SocketDescription description;
+    description.shared = std::make_shared<shared::View>();
+    broker = [transient](uintptr_t, uint32_t*, uint32_t*) { return errno = transient, false; };
+    uint32_t local = 0, peer = 0;
+    Check("canonical pending or transient failure leaves the shared slot empty",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == transient &&
+          description.shared->state.slots.load() == 0);
+    broker = Register;
+    Check("canonical retry publishes one slot pair visible to every imported alias",
+          ws::StreamSlots(1, description, &local, &peer) && local == kLocal && peer == kPeer &&
+          description.shared->state.slots.load() == kSlots);
+    ws::SocketDescription alias;
+    alias.shared = description.shared;
+    broker_calls = 0;
+    Check("imported canonical alias uses the same published slots",
+          ws::StreamSlots(1, alias, &local, &peer) && broker_calls == 0 &&
+          local == kLocal && peer == kPeer);
+  }
+  {
+    ws::SocketDescription description;
+    description.shared = std::make_shared<shared::View>();
+    description.shared->state.phase = static_cast<uint64_t>(shared::Phase::kRetired);
+    description.shared->state.slots = kSlots;
+    broker_calls = 0;
+    uint32_t local = 0, peer = 0;
+    Check("retired canonical identity cannot expose a reused numeric slot",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == EPIPE && broker_calls == 0);
+    description.shared->state.phase = static_cast<uint64_t>(shared::Phase::kConnected);
+    description.shared->state.slots = 0;
+    description.shared_capability = 0;
+    Check("metadata view alone cannot register after native ownership closed",
+          !ws::StreamSlots(1, description, &local, &peer) && errno == EBADF && broker_calls == 0);
+  }
+  {
+    ws::SocketDescription description;
+    description.shared = std::make_shared<shared::View>();
+    ws::SocketDescription alias;
+    alias.shared = description.shared;
+    Gate gate;
+    broker = [&](uintptr_t socket, uint32_t* local, uint32_t* peer) {
+      if (socket == 1) gate.EnterAndWait();
+      *local = socket == 1 ? kLocal + 2 : kLocal;
+      *peer = *local + 1;
+      return true;
+    };
+    bool first_ok = false;
+    uint32_t first_local = 0, first_peer = 0;
+    std::thread first([&] { first_ok = ws::StreamSlots(1, description, &first_local, &first_peer); });
+    gate.AwaitEntry();
+    uint32_t local = 0, peer = 0;
+    const bool second_ok = ws::StreamSlots(2, alias, &local, &peer);
+    gate.Release();
+    first.join();
+    Check("concurrent imported aliases preserve the first canonical slot publication",
+          first_ok && second_ok && first_local == kLocal && first_peer == kPeer &&
+          local == kLocal && peer == kPeer && description.shared->state.slots.load() == kSlots);
   }
   std::printf("named stream slots: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

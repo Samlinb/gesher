@@ -237,14 +237,54 @@ void RegisterMemfdIfSealed(int fd, HANDLE file);
 // carry Gesher's state. kTransferredSocket marks such metadata.
 inline constexpr uint32_t kTransferredSocket = 0x1;
 // False if fd is not a socket; else its handle and description's metadata.
+bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintptr_t* shared);
 bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata);
+namespace ws { struct SocketDescription; }
+// Partial acquisition owns capabilities before a native socket exists. Reserve
+// its retry owner before duplicating anything: cleanup must keep failed handle
+// closes without allocating, contacting the broker or taking an endpoint gate.
+// Release transfers both fields to the completed native owner.
+class SocketCapabilityOwner {
+ public:
+  SocketCapabilityOwner();
+  ~SocketCapabilityOwner();
+  SocketCapabilityOwner(const SocketCapabilityOwner&) = delete;
+  SocketCapabilityOwner& operator=(const SocketCapabilityOwner&) = delete;
+  HANDLE section = nullptr;
+  HANDLE gate = nullptr;
+  void Release() { section = gate = nullptr; }
+
+ private:
+  std::shared_ptr<ws::SocketDescription> retirement_;
+};
+// A pinned transfer owns its native socket, canonical section (when present)
+// and gate (metadata). Unlike the borrowed helper above, its handles remain
+// alive after the sender closes the descriptor. Canonical captures duplicate
+// capability/gate before native under the source's local ownership guard.
+struct SocketTransferPin {
+  uintptr_t socket = ~uintptr_t{0};
+  uint64_t metadata = 0;
+  uintptr_t shared = 0;
+  SocketTransferPin() = default;
+  SocketTransferPin(const SocketTransferPin&) = delete;
+  SocketTransferPin& operator=(const SocketTransferPin&) = delete;
+  ~SocketTransferPin();
+};
+// 1: socket captured; 0: not a socket; -1: a socket capture failed (errno).
+int CaptureSocketTransfer(int fd, std::shared_ptr<SocketTransferPin>* out);
+struct SocketFd;
+// Pins an already looked-up endpoint; validates native ownership under its
+// local ownership mutex before duplicating. Returns 0, or -1 with errno.
+int PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTransferPin>* out);
 // A new fd for `socket`, this process's own handle (taken over, closed on
 // failure), with the description `metadata` describes; -1 with errno.
+int AdoptSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared);
 int AdoptSocket(uintptr_t socket, uint64_t metadata);
 // Closes `socket`, this process's own handle of a socket that arrived with
 // `metadata` but is discarded unreceived (SCM_RIGHTS without control data, a
 // closed receiver's queue), as its descriptor's close would: an AF_UNIX pair
 // end whose last handle this was releases what waits for it.
+void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared);
 void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata);
 // dup/dup2/F_DUPFD: `to` is a memfd exactly when `from` is.
 void CopyMemfdRegistration(int from, int to);

@@ -1,0 +1,439 @@
+// Native boundaries only. Production acquisitions, ownership and close retry
+// code are inserted below, independently of the transport/frame fixtures.
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+#include "socket_internal.h"
+#include "socket_shared_wire.h"
+#include "binder_wire.h"
+
+using HANDLE = void*;
+using DWORD = uint32_t;
+using BOOL = int;
+using SOCKET = uintptr_t;
+using __u32 = uint32_t;
+#define WINAPI
+constexpr BOOL FALSE = 0;
+constexpr DWORD ERROR_SUCCESS = 0, DUPLICATE_SAME_ACCESS = 2;
+
+namespace fixture {
+enum class Kind { kNative, kSection, kGate };
+struct Handle { Kind kind; bool open = true; unsigned closes = 0; uintptr_t source = 0; };
+std::map<uintptr_t, Handle> handles;
+std::map<Kind, unsigned> close_failures;
+std::vector<std::pair<Kind, uintptr_t>> close_order;
+unsigned checks = 0, failures = 0, duplicates = 0, fail_duplicate = 0;
+unsigned native_closes = 0, gate_entries = 0, refreshes = 0, adoptions = 0;
+uintptr_t next = 1000;
+DWORD last_error = 0, map_error = 0;
+bool kind_error = false, mismatch = false;
+int linger_error = 0;
+DWORD (*worker)(void*) = nullptr;
+constexpr uintptr_t kNative = 100, kSection = 101, kGate = 102, kWorker = 9;
+constexpr DWORD kDuplicateError = 1234, kCloseError = 9876;
+void Check(bool value, const char* text) {
+  ++checks;
+  if (!value) { ++failures; std::fprintf(stderr, "FAIL partial acquisition: %s\n", text); }
+}
+HANDLE H(uintptr_t value) { return reinterpret_cast<HANDLE>(value); }
+uintptr_t Add(Kind kind, uintptr_t source = 0) {
+  handles.emplace(++next, Handle{kind, true, 0, source});
+  return next;
+}
+bool Open(uintptr_t value) { auto it = handles.find(value); return it != handles.end() && it->second.open; }
+size_t AcquiredOpen() {
+  size_t count = 0;
+  for (const auto& [value, handle] : handles) if (value > kGate && handle.open) ++count;
+  return count;
+}
+}
+
+HANDLE GetCurrentProcess() { return fixture::H(1); }
+DWORD GetLastError() { return fixture::last_error; }
+void SetLastError(DWORD error) { fixture::last_error = error; }
+BOOL DuplicateHandle(HANDLE, HANDLE source, HANDLE, HANDLE* destination, DWORD, BOOL, DWORD) {
+  using namespace fixture;
+  const auto value = reinterpret_cast<uintptr_t>(source);
+  ++duplicates;
+  Check(Open(value), "duplication only uses a live owned or staged handle");
+  if (duplicates == fail_duplicate) {
+    last_error = kDuplicateError;
+    errno = EAGAIN;
+    return 0;
+  }
+  if (!Open(value)) std::abort();
+  *destination = H(Add(handles.at(value).kind, value));
+  return 1;
+}
+BOOL CloseHandle(HANDLE raw) {
+  using namespace fixture;
+  const auto value = reinterpret_cast<uintptr_t>(raw);
+  if (value == kWorker) return 1;
+  Check(Open(value), "an auxiliary handle closes only while its exact ownership is live");
+  if (!Open(value)) return 0;
+  auto& handle = handles.at(value);
+  Check(handle.kind != Kind::kNative, "auxiliary retirement never closes a native socket");
+  ++handle.closes;
+  close_order.emplace_back(handle.kind, value);
+  if (close_failures[handle.kind]) {
+    --close_failures[handle.kind];
+    last_error = kCloseError;
+    errno = EBUSY;
+    return 0;
+  }
+  handle.open = false;
+  // Deliberately disturb both error domains, so cleanup cannot accidentally
+  // rely on a successful boundary call leaving the original error untouched.
+  last_error = 5432;
+  errno = ERANGE;
+  return 1;
+}
+int closesocket(SOCKET value) {
+  using namespace fixture;
+  ++native_closes;
+  Check(Open(value) && handles.at(value).kind == Kind::kNative,
+        "native close uses one still-owned socket, never the retry marker");
+  if (!Open(value)) return -1;
+  handles.at(value).open = false;
+  ++handles.at(value).closes;
+  return 0;
+}
+HANDLE CreateThread(void*, size_t, DWORD (*entry)(void*), void*, DWORD, void*) {
+  fixture::worker = entry;
+  return fixture::H(fixture::kWorker);
+}
+void Sleep(DWORD) {}
+// Only the protected endpoint inspects ApplicationSharedMemory; this client
+// is never that endpoint, so the file-type probe is unreachable.
+constexpr DWORD FILE_TYPE_DISK = 1;
+DWORD GetFileType(HANDLE) { std::abort(); }
+
+namespace gesher {
+int ErrnoFromWin32(DWORD error) {
+  return error == fixture::kDuplicateError ? ENOMEM : error == fixture::kCloseError ? EBUSY : EIO;
+}
+void NetlinkClose(NetlinkState&) { std::abort(); }
+void RefreshSocketLifetimes() { ++fixture::refreshes; }
+namespace socket_shared {
+class View {
+ public:
+  State data{};
+  HANDLE gate = nullptr;
+  bool owns_gate = false;
+  ~View() {
+    const DWORD saved = GetLastError();
+    if (owns_gate) CloseHandle(gate);
+    SetLastError(saved);
+  }
+  State* Data() const { return const_cast<State*>(&data); }
+  HANDLE GateHandle() const { return gate; }
+  uint64_t Flags() const { return Read(&data.flags); }
+  static DWORD Map(HANDLE, HANDLE original_gate, std::shared_ptr<View>* out) {
+    if (fixture::map_error) return fixture::map_error;
+    auto view = std::make_shared<View>();
+    if (!DuplicateHandle(GetCurrentProcess(), original_gate, GetCurrentProcess(), &view->gate,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+    view->owns_gate = true;
+    view->data.native_family = kNativeUnix;
+    view->data.native_type = kNativeStream;
+    view->data.phase = static_cast<uint64_t>(Phase::kConnected);
+    *out = std::move(view);
+    return ERROR_SUCCESS;
+  }
+  static DWORD Create(uint32_t family, uint32_t type, uint64_t flags,
+                      HANDLE* section, std::shared_ptr<View>* out) {
+    *section = fixture::H(fixture::Add(fixture::Kind::kSection));
+    auto view = std::make_shared<View>();
+    view->gate = fixture::H(fixture::Add(fixture::Kind::kGate));
+    view->owns_gate = true;
+    view->data.native_family = family;
+    view->data.native_type = type;
+    view->data.flags = flags;
+    *out = std::move(view);
+    return ERROR_SUCCESS;
+  }
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) { ++fixture::gate_entries; }
+  DWORD Error() const { return ERROR_SUCCESS; }
+};
+void RunAfterGates(void (*callback)()) { callback(); }
+}
+// Loopback relays are never attached to these canonical shared sockets; the
+// relay and datagram close paths have their own fixtures.
+namespace loopback_relay {
+class Client { public: void Close() { std::abort(); } };
+class DatagramClient { public: int CommitClose() { std::abort(); } void Close() { std::abort(); } };
+}
+@OWNER_DECL@
+@PIN_DECL@
+int PinSocketTransfer(const SocketFd&, std::shared_ptr<SocketTransferPin>*);
+void DiscardTransferredSocket(uintptr_t, uint64_t, uintptr_t);
+@OWNER@
+}
+
+namespace gesher::ws {
+namespace shared = gesher::socket_shared;
+bool Startup() { return true; }
+int Fail() { return errno = EIO, -1; }
+Provider ClassifyProvider(Socket) { return Provider::kOther; }
+bool NativeSocketKind(Socket, uint32_t* family, uint32_t* type) {
+  if (fixture::kind_error) return errno = ENOTSOCK, false;
+  *family = fixture::mismatch ? 2 : shared::kNativeUnix;
+  *type = shared::kNativeStream;
+  return true;
+}
+int SetLinger(Socket, bool, int) { return fixture::linger_error ? (errno = fixture::linger_error, -1) : 0; }
+void SeqpacketBeforeCloseImpl(Socket, SocketDescription&) { std::abort(); }
+void UnixPairBeforeClose(Socket, SocketDescription&) {}
+int ErrnoFromWsa(int) { std::abort(); }
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->datagram_relay : nullptr;
+}
+std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->relay : nullptr;
+}
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
+@QUARANTINE@
+@CLOSE@
+@BIND@
+@INITIALIZE@
+}
+
+namespace ws = gesher::ws;
+namespace shared = gesher::socket_shared;
+@PREPARE@
+uint64_t LegacySocketMetadata(const ws::SocketDescription&, bool) { return 1; }
+@PIN@
+@PIN_DESTRUCTOR@
+
+namespace gesher {
+namespace wire = binder_wire;
+struct DeliveredHandle {
+  uint64_t native = 0, metadata = 0, section = 0;
+  uint32_t kind = 0;
+  uint64_t gate = 0;
+};
+@DELIVERED@
+struct binder_fd_object { uint32_t pad_flags = 0; uint64_t pad_binder = 0, cookie = 0; uint32_t fd = 0; };
+// FD parsing/layout validation has its own exhaustive transport fixture. Here
+// the boundary supplies exactly one already validated canonical socket object.
+template<class F> void ForEachFdObject(uint8_t* data, size_t size, const void*, size_t, F visitor) {
+  if (size != sizeof(binder_fd_object)) std::abort();
+  visitor(0, *reinterpret_cast<binder_fd_object*>(data));
+}
+enum class DescriptorKind { kFile, kZero, kRandom, kUnshareable };
+int AdoptNativeFence(HANDLE, uint32_t) { std::abort(); }
+int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool, HANDLE = nullptr) { std::abort(); }
+// The protected ApplicationSharedMemory path is unreachable for this client.
+const void* ProtectedBinderEndpoint() { return nullptr; }
+struct FileSnapshot {};
+std::shared_ptr<FileSnapshot> CaptureFileHandle(HANDLE) { std::abort(); }
+int FileDescriptionIoFlags(const std::shared_ptr<FileSnapshot>&) { std::abort(); }
+int AttachFileDescription(const std::shared_ptr<FileSnapshot>&, bool) { std::abort(); }
+std::vector<std::pair<uintptr_t, std::shared_ptr<ws::SocketDescription>>> adopted;
+int AdoptSocket(uintptr_t socket, uint64_t gate, uintptr_t section) {
+  ++fixture::adoptions;
+  std::shared_ptr<ws::SocketDescription> description;
+  if (PrepareSharedSocket(socket, gate, section, &description) < 0) {
+    ws::Close(socket, description, true);
+    return -1;
+  }
+  adopted.emplace_back(socket, std::move(description));
+  return 42;
+}
+void DiscardTransferredSocket(uintptr_t socket, uint64_t gate, uintptr_t section) {
+  std::shared_ptr<ws::SocketDescription> description;
+  if (section) PrepareSharedSocket(socket, gate, section, &description);
+  ws::Close(socket, description, true);
+}
+@BINDER@
+}
+
+namespace fixture {
+void Drain() {
+  if (!worker) return;
+  auto entry = worker;
+  worker = nullptr;
+  entry(nullptr);
+  Check(!ws::g_failed_close_head && !ws::g_failed_close_worker,
+        "retry worker fully releases each recoverable auxiliary ownership");
+}
+void Reset() {
+  Drain();
+  if (!gesher::adopted.empty()) std::abort();
+  handles.clear(); close_failures.clear(); close_order.clear();
+  handles.emplace(kNative, Handle{Kind::kNative});
+  handles.emplace(kSection, Handle{Kind::kSection});
+  handles.emplace(kGate, Handle{Kind::kGate});
+  duplicates = fail_duplicate = native_closes = gate_entries = refreshes = adoptions = 0;
+  last_error = map_error = 0;
+  kind_error = mismatch = false;
+  linger_error = 0;
+  next = 1000;
+}
+std::shared_ptr<ws::SocketDescription> Source() {
+  auto description = std::make_shared<ws::SocketDescription>();
+  auto view = std::make_shared<shared::View>();
+  view->gate = H(kGate);
+  view->data.native_family = shared::kNativeUnix;
+  view->data.native_type = shared::kNativeStream;
+  view->data.phase = static_cast<uint64_t>(shared::Phase::kConnected);
+  ws::BindSharedSocket(*description, kSection, view);
+  return description;
+}
+void FailedAcquisition(unsigned operation, unsigned fail_at, unsigned gate_failures, unsigned section_failures) {
+  Reset();
+  fail_duplicate = fail_at;
+  close_failures[Kind::kGate] = gate_failures;
+  close_failures[Kind::kSection] = section_failures;
+  bool failed = false;
+  if (operation == 0) {
+    auto description = Source();
+    gesher::SocketFd state{kNative, false, description};
+    std::shared_ptr<gesher::SocketTransferPin> pin;
+    failed = gesher::PinSocketTransfer(state, &pin) < 0 && !pin;
+  } else if (operation == 1) {
+    gesher::DeliveredHandle staging{kNative, kGate, kSection, gesher::wire::kSocketFileDescription}, owned;
+    failed = !gesher::DuplicateDelivered(staging, &owned) && owned.native == 0 && owned.section == 0;
+  } else {
+    gesher::binder_fd_object object;
+    object.pad_binder = kNative; object.pad_flags = kGate;
+    const std::vector<gesher::wire::FileDescription> descriptions{{0, kSection, gesher::wire::kSocketFileDescription, 0}};
+    failed = !gesher::ReceiveFds(reinterpret_cast<uint8_t*>(&object), sizeof(object), nullptr, 0, descriptions) &&
+        object.fd == static_cast<uint32_t>(-1) && object.pad_binder == 0;
+  }
+  Check(failed, "each partial acquisition rejects publication of an incomplete owner");
+  Check(errno == (operation == 0 ? ENOMEM : EAGAIN) && last_error == kDuplicateError,
+        "cleanup preserves the original acquisition errno and Win32 last error");
+  Check(native_closes == 0 && gate_entries == 0 && refreshes == 0 && adoptions == 0,
+        "partial cleanup never closes native, takes an endpoint gate or contacts the broker");
+  Check(Open(kNative) && Open(kSection) && Open(kGate), "partial cleanup leaves staged/source ownership intact");
+  const bool gate_pending = fail_at == 3 && gate_failures != 0;
+  const bool section_pending = fail_at >= 2 && section_failures != 0;
+  Check(AcquiredOpen() == (gate_pending ? 2u : section_pending ? 1u : 0u),
+        "failed gate close retains both handles; failed section close retains exactly the section");
+  Drain();
+  Check(AcquiredOpen() == 0 && native_closes == 0 && gate_entries == 0 && refreshes == 0,
+        "deferred partial retirement releases all exact handles without native or broker actions");
+  for (const auto& [value, handle] : handles) if (value > kGate) {
+    const unsigned expected = 1 + (handle.kind == Kind::kGate ? gate_failures : section_failures);
+    Check(!handle.open && handle.closes == expected, "successful auxiliary handle values are never closed a second time");
+  }
+}
+void SuccessfulAcquisition(unsigned operation) {
+  Reset();
+  auto source = Source();
+  if (operation == 0) {
+    gesher::SocketFd state{kNative, false, source};
+    std::shared_ptr<gesher::SocketTransferPin> pin;
+    Check(gesher::PinSocketTransfer(state, &pin) == 0 && pin && pin->shared,
+          "pin transfers all acquired handles into one native owner");
+    Check(AcquiredOpen() == 3 && close_order.empty(), "successful pin does not prematurely close its capabilities");
+    pin.reset();
+  } else if (operation == 1) {
+    gesher::DeliveredHandle staging{kNative, kGate, kSection, gesher::wire::kSocketFileDescription}, owned;
+    Check(gesher::DuplicateDelivered(staging, &owned) && owned.native && owned.section,
+          "delivery transfers all acquired handles into one native owner");
+    Check(AcquiredOpen() == 3 && close_order.empty(), "successful delivery retains section and gate for adoption");
+    gesher::DiscardTransferredSocket(owned.native, owned.metadata, owned.section);
+  } else {
+    gesher::binder_fd_object object;
+    object.pad_binder = kNative; object.pad_flags = kGate;
+    const std::vector<gesher::wire::FileDescription> descriptions{{0, kSection, gesher::wire::kSocketFileDescription, 0}};
+    Check(gesher::ReceiveFds(reinterpret_cast<uint8_t*>(&object), sizeof(object), nullptr, 0, descriptions) &&
+          object.fd == 42 && gesher::adopted.size() == 1, "Binder transfers all capabilities to typed socket adoption");
+    for (auto& [socket, description] : gesher::adopted) ws::Close(socket, description, true);
+    gesher::adopted.clear();
+  }
+  Check(AcquiredOpen() == 0 && native_closes == 1 && !worker,
+        "successful transferred owner closes once without leaving partial cleanup work");
+  Check(Open(kNative) && Open(kSection) && Open(kGate), "successful transfer cleanup preserves its original source");
+}
+void PrepareCases() {
+  for (unsigned retries : {0u, 1u, 2u}) {
+    Reset();
+    close_failures[Kind::kGate] = retries;
+    std::shared_ptr<ws::SocketDescription> description;
+    errno = EDOM; last_error = 1357;
+    Check(PrepareSharedSocket(kNative, kGate, kSection, &description) == 0 &&
+          description->shared_capability == kSection && description->shared_gate_owner == 0,
+          "adoption keeps canonical native ownership while retiring its redundant incoming gate");
+    Check(errno == EDOM && last_error == 1357, "redundant gate retirement preserves the successful caller's error state");
+    Check(Open(kNative) && Open(kSection) && native_closes == 0 && gate_entries == 0 && refreshes == 0,
+          "gate-only retirement cannot close or retire the adopted native endpoint");
+    Drain();
+    Check(!Open(kGate) && handles.at(kGate).closes == 1 + retries,
+          "gate-only retries own and close exactly the redundant gate");
+    ws::Close(kNative, description, true);
+    description.reset();
+    Check(AcquiredOpen() == 0 && !Open(kSection) && native_closes == 1,
+          "adopted endpoint remains independently closeable after redundant gate retry");
+  }
+  for (unsigned failure : {0u, 1u, 2u}) {
+    Reset();
+    map_error = failure == 0 ? 55 : 0;
+    kind_error = failure == 1;
+    mismatch = failure == 2;
+    std::shared_ptr<ws::SocketDescription> description;
+    Check(PrepareSharedSocket(kNative, kGate, kSection, &description) < 0 &&
+          description->shared_capability == kSection && description->shared_gate_owner == kGate,
+          "failed mapping or native validation retains the entire incoming ownership");
+    close_failures[Kind::kGate] = 1;
+    close_failures[Kind::kSection] = 1;
+    Check(ws::Close(kNative, description, true) < 0 && description->native_closed &&
+          Open(kSection) && Open(kGate), "failed auxiliary close preserves capability after physical native close");
+    // The OS may reuse the native number before auxiliary retry completes.
+    handles.at(kNative) = Handle{Kind::kNative, true, 0, 999};
+    Drain();
+    Check(Open(kNative) && handles.at(kNative).closes == 0 && native_closes == 1 &&
+          !Open(kSection) && !Open(kGate), "auxiliary retry never closes a reused native socket number");
+    description.reset();
+    Check(AcquiredOpen() == 0, "failed adoption retires its mapped-view gate as well as incoming handles");
+  }
+}
+void InitializeCases() {
+  Reset();
+  ws::SocketDescription description;
+  linger_error = EINVAL;
+  close_failures[Kind::kSection] = 2;
+  Check(!ws::InitializeSharedSocket(kNative, description, false) && errno == EINVAL,
+        "post-Create native initialization failure retains its original errno");
+  Check(!description.shared && description.shared_capability == 0 && AcquiredOpen() == 1 && worker,
+        "unpublished initialization capability is retained for retry after failed cleanup");
+  Check(native_closes == 0 && gate_entries == 0 && refreshes == 0,
+        "unpublished capability retirement cannot close the caller's native socket");
+  Drain();
+  Check(AcquiredOpen() == 0 && Open(kNative) && native_closes == 0,
+        "initialization retry releases its section while preserving the caller's native ownership");
+}
+}
+
+int main() {
+  for (unsigned operation = 0; operation != 3; ++operation) {
+    for (unsigned fail_at = 1; fail_at != 4; ++fail_at) {
+      fixture::FailedAcquisition(operation, fail_at, 0, 0);
+      if (fail_at >= 2) fixture::FailedAcquisition(operation, fail_at, 0, 2);
+      if (fail_at == 3) {
+        fixture::FailedAcquisition(operation, fail_at, 2, 0);
+        fixture::FailedAcquisition(operation, fail_at, 1, 1);
+      }
+    }
+    fixture::SuccessfulAcquisition(operation);
+  }
+  fixture::PrepareCases();
+  fixture::InitializeCases();
+  std::printf("socket partial acquisition: %u checks, %u failures\n", fixture::checks, fixture::failures);
+  return fixture::failures ? 1 : 0;
+}

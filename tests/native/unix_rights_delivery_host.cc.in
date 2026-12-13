@@ -1,0 +1,433 @@
+// Deterministic native boundaries around the exact production rights receiver.
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include "binder_wire.h"
+
+using HANDLE = void*;
+using DWORD = uint32_t;
+using BOOL = int;
+constexpr BOOL FALSE = 0;
+constexpr DWORD DUPLICATE_SAME_ACCESS = 2;
+const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(~uintptr_t{0});
+
+namespace fixture {
+unsigned checks = 0, failures = 0;
+void Check(bool condition, const char* what) {
+  ++checks;
+  if (!condition) { ++failures; std::fprintf(stderr, "FAIL rights delivery: %s\n", what); }
+}
+template<class T> void Put(std::vector<uint8_t>& bytes, const T& value) {
+  const auto* first = reinterpret_cast<const uint8_t*>(&value);
+  bytes.insert(bytes.end(), first, first + sizeof(value));
+}
+template<class T> T Get(const uint8_t* bytes) { T value; std::memcpy(&value, bytes, sizeof(value)); return value; }
+struct Owned { uintptr_t source; bool open = true; };
+struct Peer {
+  std::vector<uint8_t> body, request, response;
+  std::vector<uint32_t> operations;
+  std::vector<uintptr_t> acquisition;
+  std::map<uintptr_t, Owned> handles;
+  std::map<int, std::vector<uintptr_t>> descriptors;
+  size_t read_at = 0, chunk = SIZE_MAX;
+  uint32_t operation = 0, fail_read = 0;
+  unsigned duplicates = 0, fail_duplicate = 0, adoptions = 0, fail_adopt = 0;
+  unsigned connects = 0, pipe_closes = 0, finished = 0, discarded = 0;
+  unsigned copies = 0, fail_copy = 0;
+  bool staging = true;
+};
+Peer peer;
+constexpr uintptr_t kPipe = 0x7ffe;
+constexpr uintptr_t kSocket = 0x100, kSection = 0x200, kGate = 0x300;
+constexpr uintptr_t kFile = 0x400, kFileSection = 0x500;
+}
+
+HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(1); }
+DWORD GetLastError() { return 6; }
+void SetLastError(DWORD) {}
+BOOL CloseHandle(HANDLE value) {
+  auto& p = fixture::peer;
+  const auto handle = reinterpret_cast<uintptr_t>(value);
+  if (handle == fixture::kPipe) { ++p.pipe_closes; p.staging = false; return 1; }
+  auto at = p.handles.find(handle);
+  fixture::Check(at != p.handles.end(), "client never closes a broker-owned staging handle");
+  if (at == p.handles.end()) return 0;
+  fixture::Check(at->second.open, "each local duplicate closes once");
+  at->second.open = false;
+  return 1;
+}
+BOOL DuplicateHandle(HANDLE, HANDLE value, HANDLE, HANDLE* owned, DWORD, BOOL, DWORD) {
+  auto& p = fixture::peer;
+  const auto staging = reinterpret_cast<uintptr_t>(value);
+  ++p.duplicates;
+  p.acquisition.push_back(staging);
+  fixture::Check(p.staging, "staging remains live through all local acquisitions");
+  if (p.duplicates == p.fail_duplicate) return 0;
+  const uintptr_t result = 0x1000 + p.duplicates;
+  p.handles.emplace(result, fixture::Owned{staging, true});
+  *owned = reinterpret_cast<HANDLE>(result);
+  return 1;
+}
+BOOL WriteFile(HANDLE, const void* bytes, DWORD count, DWORD* written, void*) {
+  auto& p = fixture::peer;
+  const size_t take = std::min<size_t>(count, p.chunk);
+  const auto* first = static_cast<const uint8_t*>(bytes);
+  p.request.insert(p.request.end(), first, first + take);
+  *written = static_cast<DWORD>(take);
+  if (p.request.size() < 4 || p.request.size() < 4 + fixture::Get<uint32_t>(p.request.data())) return 1;
+  p.operation = fixture::Get<uint32_t>(p.request.data() + 4);
+  p.operations.push_back(p.operation);
+  p.request.clear();
+  p.response.clear();
+  p.read_at = 0;
+  if (p.operation == gesher::binder_wire::kRightsFinish) {
+    ++p.finished;
+    p.staging = false;
+    fixture::Put<uint32_t>(p.response, 4);
+    fixture::Put<int32_t>(p.response, 0);
+  } else {
+    fixture::Put<uint32_t>(p.response, static_cast<uint32_t>(p.body.size()));
+    p.response.insert(p.response.end(), p.body.begin(), p.body.end());
+  }
+  return 1;
+}
+BOOL ReadFile(HANDLE, void* bytes, DWORD count, DWORD* read, void*) {
+  auto& p = fixture::peer;
+  if (p.operation == p.fail_read) { *read = 0; return 0; }
+  const size_t take = std::min({size_t(count), p.chunk, p.response.size() - p.read_at});
+  std::memcpy(bytes, p.response.data() + p.read_at, take);
+  p.read_at += take;
+  *read = static_cast<DWORD>(take);
+  return 1;
+}
+
+namespace gesher {
+namespace wire = binder_wire;
+constexpr uint32_t kTransferredSocket = 1;
+constexpr uint32_t kTransferredCompletedFence = 4;
+enum class DescriptorKind : uint32_t { kFile, kZero, kRandom, kUnshareable };
+struct SocketTransferPin {
+  uintptr_t socket = fixture::kSocket;
+  uint64_t metadata = fixture::kGate;
+  uintptr_t shared = fixture::kSection;
+};
+bool OutsideTransport();
+namespace ws {
+constexpr uintptr_t kInvalidSocket = ~uintptr_t{0};
+// Declared capability-retirement boundary. The separate partial-acquisition
+// gate runs production Close and its retry worker, including failed closes.
+struct SocketDescription {
+  bool native_closed = false;
+  uintptr_t shared_capability = 0, shared_gate_owner = 0;
+};
+int Close(uintptr_t socket, const std::shared_ptr<SocketDescription>& owner, bool retain) {
+  fixture::Check(socket == 0 && owner->native_closed && retain,
+                 "partial cleanup carries no native socket and retains failed ownership");
+  if (owner->shared_gate_owner) CloseHandle(reinterpret_cast<HANDLE>(owner->shared_gate_owner));
+  if (owner->shared_capability) CloseHandle(reinterpret_cast<HANDLE>(owner->shared_capability));
+  return 0;
+}
+constexpr int kMsgTrunc = 16, kMsgCmsgCloexec = 32, kMsgControlTrunc = 64;
+struct Buffer { void* data; size_t len; };
+struct UnixCredentials { int32_t pid = 0; uint32_t uid = 0, gid = 0; };
+bool CopyToUser(void* destination, const void* source, size_t size) {
+  OutsideTransport();
+  auto& p = fixture::peer;
+  if (++p.copies == p.fail_copy) return false;
+  if (size) std::memcpy(destination, source, size);
+  return true;
+}
+}
+@CAPABILITY_OWNER_DECL@
+@CAPABILITY_OWNER@
+int AdoptSocket(uintptr_t, uint64_t, uintptr_t);
+int AdoptNativeFence(HANDLE, uint64_t);
+int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool, HANDLE = nullptr);
+void DiscardTransferredSocket(uintptr_t, uint64_t, uintptr_t);
+// This client is never the protected endpoint; its private
+// ApplicationSharedMemory kind is rejected before adoption.
+const void* ProtectedBinderEndpoint() { return nullptr; }
+int AdoptApplicationSharedMemory(HANDLE file, bool) {
+  fixture::Check(false, "an unprotected client never adopts ApplicationSharedMemory");
+  CloseHandle(file);
+  return -1;
+}
+std::mutex g_mutex;
+HANDLE g_pipe = reinterpret_cast<HANDLE>(fixture::kPipe);
+HANDLE Connect() { ++fixture::peer.connects; return reinterpret_cast<HANDLE>(fixture::kPipe); }
+
+@PIPE_IO@
+@CALL@
+@DELIVERY@
+@TAKE@
+@IO_PIN@
+@IO_TYPES@
+@IO_SEND@
+@IO_RECEIVE@
+
+bool OutsideTransport() {
+  bool unlocked = false;
+  std::thread observer([&] {
+    unlocked = g_mutex.try_lock();
+    if (unlocked) g_mutex.unlock();
+  });
+  observer.join();
+  fixture::Check(unlocked, "adoption and typed close execute outside the transport mutex");
+  return unlocked;
+}
+int Adopt(std::vector<uintptr_t> handles) {
+  auto& p = fixture::peer;
+  OutsideTransport();
+  fixture::Check(p.finished != 0, "local ownership is established before staging is acknowledged");
+  if (++p.adoptions == p.fail_adopt) {
+    for (auto handle : handles) CloseHandle(reinterpret_cast<HANDLE>(handle));
+    return -1;
+  }
+  const int fd = 100 + static_cast<int>(p.adoptions);
+  p.descriptors.emplace(fd, std::move(handles));
+  return fd;
+}
+int AdoptSocket(uintptr_t native, uint64_t gate, uintptr_t section) {
+  return Adopt(section ? std::vector<uintptr_t>{native, static_cast<uintptr_t>(gate), section}
+                       : std::vector<uintptr_t>{native});
+}
+int AdoptNativeFence(HANDLE native, uint64_t) { return Adopt({reinterpret_cast<uintptr_t>(native)}); }
+int AdoptFileDescription(HANDLE native, HANDLE section, DescriptorKind, bool, HANDLE gate) {
+  std::vector<uintptr_t> handles{reinterpret_cast<uintptr_t>(native), reinterpret_cast<uintptr_t>(section)};
+  if (gate) handles.push_back(reinterpret_cast<uintptr_t>(gate));
+  return Adopt(std::move(handles));
+}
+void DiscardTransferredSocket(uintptr_t native, uint64_t gate, uintptr_t section) {
+  OutsideTransport();
+  ++fixture::peer.discarded;
+  CloseHandle(reinterpret_cast<HANDLE>(native));
+  if (section) { CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(gate))); CloseHandle(reinterpret_cast<HANDLE>(section)); }
+}
+}
+
+namespace fixture {
+void Reset() {
+  peer = {};
+  gesher::g_pipe = reinterpret_cast<HANDLE>(kPipe);
+  Put<int32_t>(peer.body, 0);
+  Put<uint64_t>(peer.body, 42);
+  Put<uint32_t>(peer.body, 2);
+  Put<uint64_t>(peer.body, kSocket);
+  Put<uint64_t>(peer.body, kGate);
+  Put<uint64_t>(peer.body, kSection);
+  Put<uint32_t>(peer.body, gesher::wire::kSocketFileDescription);
+  Put<uint64_t>(peer.body, 0);  // a socket has no pipe gate
+  Put<uint64_t>(peer.body, kFile);
+  Put<uint64_t>(peer.body, 0);
+  Put<uint64_t>(peer.body, kFileSection);
+  Put<uint32_t>(peer.body, 0);
+  Put<uint64_t>(peer.body, 0);  // an ordinary file without a pipe gate
+}
+void CloseDescriptors() {
+  for (const auto& [fd, handles] : peer.descriptors) {
+    (void)fd;
+    for (auto handle : handles) CloseHandle(reinterpret_cast<HANDLE>(handle));
+  }
+  peer.descriptors.clear();
+}
+void NoOwners() {
+  Check(std::none_of(peer.handles.begin(), peer.handles.end(),
+                    [](const auto& item) { return item.second.open; }), "every acquired handle was adopted or released");
+}
+void DeliveryCases() {
+  for (unsigned failure = 0; failure != 10; ++failure) {
+    Reset();
+    if (failure >= 1 && failure <= 5) peer.fail_duplicate = failure;
+    if (failure == 6 || failure == 7) peer.fail_adopt = failure - 5;
+    if (failure == 8) peer.fail_read = gesher::wire::kRightsFinish;
+    if (failure == 9) peer.chunk = 3;
+    std::vector<int> fds;
+    const bool ok = gesher::TakeQueue(gesher::wire::kRightsTake, 12, 20, 30, &fds, true);
+    Check(ok == (failure != 8), "lost acknowledgment fails without publishing duplicated descriptors");
+    Check(peer.finished == 1, "every valid delivery is acknowledged once, including local failures");
+    if (failure == 0 || failure == 9) {
+      Check(fds.size() == 2 && fds[0] >= 0 && fds[1] >= 0, "socket and ordinary descriptor both arrive");
+      Check(peer.acquisition == std::vector<uintptr_t>{kSection, kGate, kSocket, kFileSection, kFile},
+            "canonical socket acquires section, gate, then native; ordinary file also pins its section first");
+    }
+    if (failure == 8) Check(peer.operations.size() == 2 && peer.connects == 0 && peer.pipe_closes == 1,
+                            "a lost mutating reply is never retried on a fresh connection");
+    CloseDescriptors();
+    NoOwners();
+  }
+  Reset();
+  Check(gesher::TakeQueue(gesher::wire::kRightsRetire, 12, 20, 30, nullptr, false), "discard delivery succeeds");
+  Check(peer.acquisition == std::vector<uintptr_t>{kSection, kGate, kSocket} && peer.discarded == 1,
+        "discarded socket keeps typed close semantics without adopting an application fd");
+  NoOwners();
+}
+void InvalidFrames() {
+  for (unsigned failure = 0; failure != 8; ++failure) {
+    Reset();
+    if (failure == 0) peer.body.pop_back();
+    if (failure == 1) peer.body.push_back(0);
+    if (failure == 2) std::fill(peer.body.begin() + 4, peer.body.begin() + 12, 0);  // no delivery id
+    if (failure == 3) std::fill(peer.body.begin() + 24, peer.body.begin() + 32, 0); // no canonical gate
+    if (failure == 4) {
+      const uint32_t invalid = UINT32_MAX;
+      std::memcpy(peer.body.data() + 40, &invalid, sizeof(invalid));
+    }
+    if (failure == 5) {
+      const int32_t denied = -EPERM;
+      std::memcpy(peer.body.data(), &denied, sizeof(denied)); // error with live delivery
+    }
+    if (failure == 6) peer.fail_read = gesher::wire::kRightsTake;
+    if (failure == 7) {
+      const uint64_t gate = kSection;  // a socket never carries a pipe gate
+      std::memcpy(peer.body.data() + 44, &gate, sizeof(gate));
+    }
+    std::vector<int> fds;
+    Check(!gesher::TakeQueue(gesher::wire::kRightsTake, 12, 20, 30, &fds, false),
+          "malformed or incomplete frame fails");
+    Check(peer.duplicates == 0 && peer.adoptions == 0 && fds.empty(),
+          "whole frame validates before any handle acquisition");
+    Check(peer.pipe_closes == 1 && peer.operations.size() == 1 && peer.connects == 0,
+          "failed delivery retires staging through its existing pipe without replay");
+    NoOwners();
+  }
+}
+}
+
+namespace fixture {
+std::shared_ptr<gesher::PreparedSocketReceive> ReceivePin() {
+  auto pin = std::make_shared<gesher::PreparedSocketReceive>();
+  pin->endpoint = std::make_shared<gesher::SocketTransferPin>();
+  return pin;
+}
+void IoReply(int32_t status, int64_t result, uint32_t flags, bool descriptors,
+             const std::vector<uint8_t>& payload) {
+  Reset();
+  const std::vector<uint8_t> entries(peer.body.begin() + 16, peer.body.end());
+  peer.body.clear();
+  Put<int32_t>(peer.body, status);
+  Put<int64_t>(peer.body, result);
+  Put<uint32_t>(peer.body, flags);
+  Put<int32_t>(peer.body, status == 0 && !payload.empty() ? 32123 : 0);
+  Put<uint32_t>(peer.body, status == 0 && !payload.empty() ? 1000 : 0);
+  Put<uint32_t>(peer.body, status == 0 && !payload.empty() ? 1001 : 0);
+  Put<uint64_t>(peer.body, descriptors ? 42 : 0);
+  Put<uint32_t>(peer.body, descriptors ? 2 : 0);
+  if (descriptors) peer.body.insert(peer.body.end(), entries.begin(), entries.end());
+  Put<uint32_t>(peer.body, static_cast<uint32_t>(payload.size()));
+  peer.body.insert(peer.body.end(), payload.begin(), payload.end());
+}
+void IoReceiveCases() {
+  const std::vector<uint8_t> payload{'p','a','y','l','o','a','d'};
+  for (unsigned failure = 0; failure != 6; ++failure) {
+    IoReply(0, 7, gesher::kSocketIoBoundary, true, payload);
+    if (failure == 1) peer.fail_read = gesher::wire::kSocketRecv;
+    if (failure == 2) peer.fail_read = gesher::wire::kRightsFinish;
+    if (failure == 3) peer.fail_copy = 2;
+    if (failure == 4) peer.chunk = 3;
+    if (failure == 5) peer.fail_duplicate = 3;
+    char first[2] = {}, second[5] = {};
+    gesher::ws::Buffer buffers[] = {{first, sizeof(first)}, {second, sizeof(second)}};
+    gesher::ws::UnixCredentials credentials;
+    std::vector<int> rights;
+    int flags = -1;
+    bool boundary = false;
+    const auto result = gesher::ReceivePreparedSocket(ReceivePin(), buffers, 2, 0,
+                                                       &flags, &credentials, &rights, &boundary);
+    const bool success = failure == 0 || failure == 4 || failure == 5;
+    Check((result == 7) == success, "managed receive publishes only a complete owned delivery");
+    if (success) {
+      Check(std::memcmp(first, "pa", 2) == 0 && std::memcmp(second, "yload", 5) == 0,
+            "managed receive scatters exact payload bytes");
+      Check(boundary && flags == 0 && credentials.pid == 32123 && credentials.uid == 1000 && credentials.gid == 1001,
+            "private ancillary boundary is stripped; real credentials retained");
+      Check(rights.size() == 2 && (failure == 5 ? rights[0] == -1 : rights[0] >= 0) && rights[1] >= 0,
+            "one failed local adoption does not lose independently acquired descriptors");
+    } else {
+      Check(rights.empty() && flags == 0 && !boundary, "failed receive cannot publish descriptors or flags");
+      Check(errno == (failure == 3 ? EFAULT : EIO), "receive preserves the actual failure");
+    }
+    Check(peer.connects == 0 && peer.operations.size() == (failure == 1 ? 1u : 2u),
+          "managed receive and acknowledgment are never replayed after reply loss");
+    CloseDescriptors();
+    NoOwners();
+  }
+  IoReply(0, 23, gesher::ws::kMsgTrunc, false, payload);
+  char bytes[7] = {};
+  gesher::ws::Buffer buffer{bytes, sizeof(bytes)};
+  int flags = 0;
+  Check(gesher::ReceivePreparedSocket(ReceivePin(), &buffer, 1, gesher::ws::kMsgTrunc,
+        &flags, nullptr, nullptr, nullptr) == 23 && flags == gesher::ws::kMsgTrunc,
+        "MSG_TRUNC returns the whole record length while copying capacity only");
+  IoReply(-EAGAIN, -1, 0, false, {});
+  Check(gesher::ReceivePreparedSocket(ReceivePin(), &buffer, 1, 0, nullptr, nullptr, nullptr, nullptr) == -1 &&
+        errno == EAGAIN && peer.pipe_closes == 0 && peer.duplicates == 0,
+        "real nonblocking EAGAIN keeps its transport usable");
+  IoReply(0, 0, 0, false, {});
+  Check(gesher::ReceivePreparedSocket(ReceivePin(), nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0 &&
+        peer.finished == 0 && peer.copies == 0, "zero-byte receive needs neither staging nor user copy");
+}
+void InvalidIoFrames() {
+  for (unsigned failure = 0; failure != 13; ++failure) {
+    IoReply(0, 7, 0, true, {'p','a','y','l','o','a','d'});
+    const auto change32 = [](size_t offset, uint32_t value) { std::memcpy(peer.body.data() + offset, &value, 4); };
+    const auto change64 = [](size_t offset, uint64_t value) { std::memcpy(peer.body.data() + offset, &value, 8); };
+    if (failure == 0) change32(0, 1);
+    if (failure == 1) change32(0, 0x80000000u);
+    if (failure == 2) change64(4, UINT64_MAX);
+    if (failure == 3) change64(4, 6);
+    if (failure == 4) change64(4, gesher::kSocketIoChunk + 1);
+    if (failure == 5) change64(4, 8);
+    if (failure == 6) change32(12, 1);
+    if (failure == 7) change32(36, UINT32_MAX);
+    if (failure == 8) peer.body.pop_back();
+    if (failure == 9) change32(112, 6);
+    if (failure == 10) change32(0, static_cast<uint32_t>(-EAGAIN));
+    if (failure == 11) change64(40, UINT64_MAX);
+    if (failure == 12) change64(28, 0);
+    char bytes[7] = {};
+    gesher::ws::Buffer buffer{bytes, sizeof(bytes)};
+    std::vector<int> rights;
+    Check(gesher::ReceivePreparedSocket(ReceivePin(), &buffer, 1, 0, nullptr, nullptr, &rights, nullptr) == -1 &&
+          errno == EIO, "malformed I/O reply fails closed");
+    Check(peer.duplicates == 0 && peer.copies == 0 && rights.empty(),
+          "complete I/O frame validates before handle acquisition or user output");
+    Check(peer.pipe_closes == 1 && peer.operations.size() == 1 && peer.connects == 0,
+          "malformed committed receive is not retried");
+    NoOwners();
+  }
+}
+void IoSendCases() {
+  for (unsigned failure = 0; failure != 6; ++failure) {
+    Reset();
+    peer.body.clear();
+    Put<int32_t>(peer.body, failure == 1 ? -EAGAIN : 0);
+    Put<int64_t>(peer.body, failure == 1 ? -1 : failure == 3 ? 8 : failure == 4 ? -1 : 3);
+    if (failure == 2) peer.fail_read = gesher::wire::kSocketSend;
+    if (failure == 5) peer.body.push_back(0);
+    auto prepared = std::make_shared<gesher::PreparedSocketSend>();
+    prepared->request.Put<uint32_t>(gesher::wire::kSocketSend);
+    prepared->payload = 7;
+    Check(gesher::SendPreparedSocket(prepared) == (failure == 0 ? 3 : -1),
+          "send exposes native partial result or exact failure");
+    Check(peer.operations.size() == 1 && peer.connects == 0, "a send is never replayed after an ambiguous reply");
+    if (failure) Check(errno == (failure == 1 ? EAGAIN : EIO), "send distinguishes retryable native EAGAIN from lost reply");
+  }
+}
+}
+
+int main() {
+  fixture::DeliveryCases();
+  fixture::InvalidFrames();
+  fixture::IoReceiveCases();
+  fixture::InvalidIoFrames();
+  fixture::IoSendCases();
+  std::printf("SCM_RIGHTS staged delivery: %u checks, %u failures\n", fixture::checks, fixture::failures);
+  return fixture::failures != 0;
+}

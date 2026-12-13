@@ -1,0 +1,321 @@
+// The production ReapSocketLifetimes function is inserted below. Native
+// sections, sockets, gates and file deletion are explicit host boundaries.
+// A pending native connect never completes in this fixture, so the collector
+// must observe actual external capability loss instead of relying on accept.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+#include "binder_wire.h"
+#include "socket_lifetime_graph.h"
+
+namespace wire = gesher::binder_wire;
+namespace socket_shared = gesher::socket_shared;
+using HANDLE = void*;
+using LONG64 = int64_t;
+constexpr unsigned ERROR_SUCCESS = 0, ERROR_BUSY = 170;
+constexpr unsigned DUPLICATE_SAME_ACCESS = 2;
+constexpr bool FALSE = false;
+
+namespace fixture {
+unsigned checks = 0, failures = 0;
+void Check(bool value, const char* what) {
+  ++checks;
+  std::printf("  %s: %s\n", what, value ? "ok" : "FAIL");
+  if (!value) ++failures;
+}
+enum class Kind { kSection, kNative, kGate };
+struct Handle { Kind kind; socket_shared::Identity id; };
+std::map<HANDLE, Handle> handles;
+uintptr_t next_handle = 100;
+bool count_fails = false;
+HANDLE fail_close = nullptr;
+bool fail_gate_duplicate = false, fail_copied_section_close = false;
+std::set<std::string> files;
+std::vector<Kind> closes;
+HANDLE New(Kind kind, socket_shared::Identity id) {
+  const HANDLE handle = reinterpret_cast<HANDLE>(++next_handle);
+  handles.emplace(handle, Handle{kind, id});
+  return handle;
+}
+}
+
+bool CloseHandle(HANDLE handle) {
+  auto found = fixture::handles.find(handle);
+  if (found == fixture::handles.end()) return false;
+  if (fixture::fail_close == handle) { fixture::fail_close = nullptr; return false; }
+  fixture::closes.push_back(found->second.kind);
+  fixture::handles.erase(found);
+  return true;
+}
+HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(1); }
+bool DuplicateHandle(HANDLE, HANDLE source, HANDLE, HANDLE* out, unsigned, bool, unsigned) {
+  auto found = fixture::handles.find(source);
+  if (found == fixture::handles.end()) return false;
+  if (fixture::fail_gate_duplicate && found->second.kind == fixture::Kind::kGate) {
+    fixture::fail_gate_duplicate = false;
+    return false;
+  }
+  *out = fixture::New(found->second.kind, found->second.id);
+  if (fixture::fail_copied_section_close && found->second.kind == fixture::Kind::kSection) {
+    fixture::fail_copied_section_close = false;
+    fixture::fail_close = *out;
+  }
+  return true;
+}
+LONG64 InterlockedExchange64(volatile LONG64* value, LONG64 next) {
+  const LONG64 old = *value;
+  *value = next;
+  return old;
+}
+
+namespace gesher::socket_shared {
+void Write(volatile uint64_t* value, uint64_t next) { *value = next; }
+struct View {
+  State state{};
+  HANDLE gate = 0;
+  Identity Id() const { return state.endpoint; }
+  State* Data() { return &state; }
+  HANDLE GateHandle() const { return gate; }
+  ~View() { if (gate) CloseHandle(gate); }
+};
+struct Gate {
+  Gate(const std::shared_ptr<View>&, unsigned) {}
+  unsigned Error() const { return ERROR_SUCCESS; }
+};
+unsigned CapabilityHandleCount(HANDLE section, uint32_t* count) {
+  if (fixture::count_fails) return ERROR_BUSY;
+  auto found = fixture::handles.find(section);
+  if (found == fixture::handles.end() || found->second.kind != fixture::Kind::kSection) return ERROR_BUSY;
+  *count = 0;
+  for (const auto& [handle, value] : fixture::handles)
+    if (value.kind == fixture::Kind::kSection && value.id == found->second.id) ++*count;
+  return ERROR_SUCCESS;
+}
+}
+
+std::mutex g_rights_lock, g_socket_reaper_lock, g_socket_observers_lock, g_socket_quarantine_lock;
+bool RegistryUnlocked() {
+  bool unlocked = false;
+  std::thread observer([&] {
+    if (g_rights_lock.try_lock()) {
+      unlocked = true;
+      g_rights_lock.unlock();
+    }
+  });
+  observer.join();
+  return unlocked;
+}
+struct SocketHandles { HANDLE native = 0, section = 0, gate = 0; };
+std::vector<SocketHandles> g_socket_quarantine;
+bool CloseNativeSocket(HANDLE native) {
+  fixture::Check(RegistryUnlocked(), "paired native closes happen outside registry locks");
+  const auto found = fixture::handles.find(native);
+  return found != fixture::handles.end() && found->second.kind == fixture::Kind::kNative && CloseHandle(native);
+}
+@CLOSE_HANDLES@
+struct SocketObserver {
+  HANDLE section = 0;
+  std::shared_ptr<socket_shared::View> view;
+  ~SocketObserver() { if (section) CloseObservedSocketSection(section); }
+};
+struct ImportedSocket {
+  SocketHandles handles;
+  std::shared_ptr<socket_shared::View> view;
+  ~ImportedSocket() { CloseSocketHandles(handles); }
+};
+struct NamedConnection {
+  std::string hidden;
+  uint32_t slot[2]{};
+  bool retired[2]{};
+  std::shared_ptr<SocketObserver> endpoint[2];
+};
+struct PendingAccepted {
+  std::shared_ptr<socket_shared::View> view;
+  SocketHandles handles;
+  ~PendingAccepted() { CloseSocketHandles(handles); }
+};
+struct ManagedListener {
+  std::shared_ptr<SocketObserver> observer;
+  HANDLE native = 0;
+  std::string file_key;
+  std::deque<std::shared_ptr<PendingAccepted>> pending;
+};
+struct ManagedConnect {
+  std::shared_ptr<ImportedSocket> operation;
+  std::shared_ptr<NamedConnection> connection;
+};
+// These older hidden-connect cases deliberately have no byte-only bound
+// attempts. Their production collector branches are exercised separately by
+// socket_bound_connect_host; entering one here is a fixture setup error.
+struct BoundConnect {
+  std::shared_ptr<ImportedSocket> operation;
+  bool complete = false;
+};
+std::map<socket_shared::Identity, std::shared_ptr<BoundConnect>> g_bound_connects;
+void FailBoundConnect(const std::shared_ptr<BoundConnect>&, int32_t) { std::abort(); }
+bool AbortBoundConnect(const std::shared_ptr<BoundConnect>&) { std::abort(); }
+struct RightsEntry { socket_shared::Identity endpoint{}; };
+struct RightsGroup { std::vector<RightsEntry> entries; };
+std::map<socket_shared::Identity, std::shared_ptr<SocketObserver>> g_socket_observers;
+std::map<socket_shared::Identity, std::shared_ptr<NamedConnection>> g_endpoint_connections;
+std::map<uint32_t, std::shared_ptr<NamedConnection>> g_named_slots;
+std::map<std::string, std::shared_ptr<NamedConnection>> g_named;
+std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
+std::map<std::string, std::shared_ptr<ManagedListener>> g_listener_files;
+std::map<socket_shared::Identity, ManagedConnect> g_socket_connects;
+std::map<uint64_t, std::vector<std::shared_ptr<RightsGroup>>> g_rights_queues;
+std::map<socket_shared::Identity, uint32_t> g_socket_io_internal;
+std::map<socket_shared::Identity, std::vector<socket_shared::Identity>> g_socket_io_edges;
+std::vector<wire::StreamPositions> positions(wire::kRightsSlots);
+volatile wire::StreamPositions* g_stream_positions = positions.data();
+bool ProgressManagedConnects(std::vector<std::shared_ptr<ImportedSocket>>*) { return false; }
+uint64_t QueueOf(uint32_t receiver, uint32_t sender) { return uint64_t(receiver) << 32 | sender; }
+void PublishBacklog(const std::shared_ptr<ManagedListener>&) {}
+void DetachQueue(uint64_t queue, std::vector<RightsEntry>*) {
+  fixture::Check(g_rights_queues.count(queue) == 0, "pending connect cannot own a committed rights queue");
+}
+void RetireSocketIo(const socket_shared::Identity&) { fixture::Check(false, "no framed owner is invented for a stream connect"); }
+void CloseRightsEntry(const RightsEntry&) { fixture::Check(false, "pending-only fixture has no descriptor to close"); }
+bool IsHiddenName(const std::string& name) { return fixture::files.count(name) != 0; }
+bool DeleteFileA(const char* name) {
+  fixture::Check(RegistryUnlocked(), "hidden file removal happens outside registry locks");
+  return fixture::files.erase(name) != 0;
+}
+
+@REAPER@
+
+struct Pending {
+  socket_shared::Identity id{{17, 0}};
+  std::shared_ptr<socket_shared::View> view;
+  HANDLE external = 0, operation_native = 0;
+  std::string name = "owned-pending-hidden";
+  Pending(bool external_owner) {
+    view = std::make_shared<socket_shared::View>();
+    view->state.endpoint = id;
+    view->state.phase = static_cast<uint64_t>(socket_shared::Phase::kConnecting);
+    auto observer = std::make_shared<SocketObserver>();
+    observer->view = view;
+    observer->section = fixture::New(fixture::Kind::kSection, id);
+    auto connection = std::make_shared<NamedConnection>();
+    connection->hidden = name;
+    connection->slot[0] = wire::kNamedSlotBase;
+    connection->slot[1] = wire::kNamedSlotBase + 1;
+    connection->endpoint[0] = observer;
+    auto operation = std::make_shared<ImportedSocket>();
+    operation->handles.section = fixture::New(fixture::Kind::kSection, id);
+    operation->handles.gate = fixture::New(fixture::Kind::kGate, id);
+    operation_native = operation->handles.native = fixture::New(fixture::Kind::kNative, id);
+    if (external_owner) external = fixture::New(fixture::Kind::kSection, id);
+    fixture::files.insert(name);
+    g_socket_observers.emplace(id, observer);
+    g_endpoint_connections.emplace(id, connection);
+    g_named.emplace(name, connection);
+    for (uint32_t slot : connection->slot) {
+      g_named_slots.emplace(slot, connection);
+      positions[slot] = {};
+    }
+    g_socket_connects.emplace(id, ManagedConnect{operation, connection});
+  }
+};
+
+int main() {
+  for (fixture::Kind failure : {fixture::Kind::kNative, fixture::Kind::kGate, fixture::Kind::kSection}) {
+    const socket_shared::Identity id{{91, 0}};
+    SocketHandles owned{fixture::New(fixture::Kind::kNative, id), fixture::New(fixture::Kind::kSection, id),
+                        fixture::New(fixture::Kind::kGate, id)};
+    const HANDLE failing = failure == fixture::Kind::kNative ? owned.native :
+                           failure == fixture::Kind::kGate ? owned.gate : owned.section;
+    fixture::fail_close = failing;
+    CloseSocketHandles(owned);
+    fixture::Check(g_socket_quarantine.size() == 1 && g_socket_quarantine.front().section == owned.section,
+                   "each paired close failure retains its counted capability for retry");
+    fixture::Check((g_socket_quarantine.front().native != nullptr) == (failure == fixture::Kind::kNative),
+                   "a successful native close immediately clears its retry value");
+    const bool native_closed = failure != fixture::Kind::kNative;
+    if (native_closed) fixture::handles.emplace(owned.native, fixture::Handle{fixture::Kind::kNative, {{92, 0}}});
+    RetryQuarantinedSocketHandles();
+    fixture::Check(g_socket_quarantine.empty() && !fixture::handles.count(owned.section) &&
+                       !fixture::handles.count(owned.gate),
+                   "automatic retry releases exactly the handles that remained owned");
+    fixture::Check(fixture::handles.count(owned.native) == static_cast<size_t>(native_closed),
+                   "capability-only retry never closes a reused native handle value");
+    if (native_closed) CloseHandle(owned.native);
+  }
+  {
+    const socket_shared::Identity id{{93, 0}};
+    auto view = std::make_shared<socket_shared::View>();
+    view->state.endpoint = id;
+    view->state.role = static_cast<uint64_t>(socket_shared::Role::kListener);
+    view->state.phase = static_cast<uint64_t>(socket_shared::Phase::kConnected);
+    view->gate = fixture::New(fixture::Kind::kGate, id);
+    auto observer = std::make_shared<SocketObserver>();
+    observer->view = view;
+    observer->section = fixture::New(fixture::Kind::kSection, id);
+    auto listener = std::make_shared<ManagedListener>();
+    listener->observer = observer;
+    const HANDLE native = listener->native = fixture::New(fixture::Kind::kNative, id);
+    listener->file_key = "listener-file-generation";
+    g_socket_observers.emplace(id, observer);
+    g_socket_listeners.emplace(id, listener);
+    g_listener_files.emplace(listener->file_key, listener);
+    observer.reset();
+    listener.reset();
+    fixture::fail_gate_duplicate = true;
+    fixture::fail_copied_section_close = true;
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_quarantine.empty() && fixture::handles.size() == 3 &&
+                       fixture::handles.count(native),
+                   "collector's automatic retry closes only the failed auxiliary owner, preserving the listener native");
+    fixture::Check(g_socket_listeners.count(id) && g_socket_observers.count(id),
+                   "failed auxiliary acquisition leaves the exact listener generation registered");
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_quarantine.empty() && !g_socket_listeners.count(id) &&
+                       !g_socket_observers.count(id) && !fixture::handles.count(native),
+                   "automatic retry allows the original listener's final native retirement");
+    view.reset();
+    fixture::Check(fixture::handles.empty(), "listener acquisition rollback and retry leave no handle owner behind");
+  }
+  {
+    Pending pending(true);
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_connects.count(pending.id) == 1 && fixture::files.count(pending.name) == 1,
+                   "a live caller preserves its asynchronous native connect and hidden name");
+    fixture::Check(fixture::handles.count(pending.operation_native) == 1 && g_named_slots.size() == 2,
+                   "the pending operation keeps its native handle and exact slot reservation");
+    CloseHandle(pending.external);
+    fixture::closes.clear();
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_connects.empty() && g_named_slots.empty() && g_endpoint_connections.empty(),
+                   "external owner death retires a pending operation without accept or I/O");
+    fixture::Check(!fixture::files.count(pending.name) && !fixture::handles.count(pending.operation_native),
+                   "retirement releases the real pending native boundary and hidden file");
+    fixture::Check(pending.view->state.phase == static_cast<uint64_t>(socket_shared::Phase::kRetired),
+                   "shared state records retirement before any slot can be reused");
+    fixture::Check(fixture::closes.size() >= 3 && fixture::closes[0] == fixture::Kind::kNative &&
+                       fixture::closes[1] == fixture::Kind::kGate && fixture::closes[2] == fixture::Kind::kSection,
+                   "pending cleanup closes native before releasing its capability");
+    fixture::Check(fixture::handles.empty() && g_socket_observers.empty(),
+                   "completed pending cleanup retains no observer or paired handle");
+  }
+  {
+    Pending pending(false);
+    fixture::count_fails = true;
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_connects.count(pending.id) == 1 && fixture::files.count(pending.name) == 1,
+                   "a failed native capability count cannot discard a pending operation");
+    fixture::count_fails = false;
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_connects.empty() && fixture::handles.empty() && fixture::files.empty(),
+                   "a later positive ownership observation automatically completes cleanup");
+  }
+  std::printf("production pending lifetime: %u checks, %u failures\n", fixture::checks, fixture::failures);
+  return fixture::failures ? 1 : 0;
+}

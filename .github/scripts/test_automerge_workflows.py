@@ -139,6 +139,65 @@ class QueueWorkflows(unittest.TestCase):
                     run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
                     self.assertEqual(run.returncode == 0, succeeds, run.stderr or run.stdout)
 
+    def test_hosted_framework_runs_without_waiting_for_runner_authorization(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/framework.yml').read_text())
+        route, host, framework = (doc['jobs'][name] for name in ('runner-route', 'host-tools', 'framework'))
+        self.assertEqual(route['if'], 'inputs.local-runner')
+        # Check the actual configured conditions for skipped optional routing,
+        # routing failures and failed host tools. `local-runner` is a boolean.
+        conditions = [job['if'].removeprefix('${{').removesuffix('}}') for job in (host, framework)]
+        runners = [job['runs-on'].removeprefix('${{').removesuffix('}}') for job in (host, framework)]
+        local_runner = {'group': 'gesher-build-trial', 'labels': ['self-hosted', 'linux', 'x64']}
+        for local, route_result, host_result, expected_host, expected_framework in (
+            (False, 'skipped', 'success', True, True),
+            (True, 'failure', 'skipped', False, False),
+            (True, 'success', 'failure', True, False),
+            (True, 'success', 'success', True, True),
+        ):
+            with self.subTest(local=local, route=route_result, host=host_result):
+                output = json.dumps(local_runner) if route_result == 'success' else ''
+                needs = {'runner-route': {'result': route_result, 'outputs': {'runner': output}},
+                         'host-tools': {'result': host_result}}
+                js = 'const fromJSON = JSON.parse; const cancelled = () => false;'
+                js += f'const local = {json.dumps(local)}, needs = {json.dumps(needs)};'
+                jobs = ', '.join(f'({condition}) ? ({runner}) : null' for condition, runner in zip(conditions, runners))
+                jobs = jobs.replace('inputs.local-runner', 'local').replace('needs.runner-route', "needs['runner-route']")
+                jobs = jobs.replace('needs.host-tools', "needs['host-tools']")
+                js += f'console.log(JSON.stringify([{jobs}]));'
+                runner = local_runner if local else 'ubuntu-24.04'
+                self.assertEqual(json.loads(subprocess.check_output(['node', '-e', js])),
+                                 [runner if expected_host else None, runner if expected_framework else None])
+
+    def test_cache_prune_schedules_runners_for_cache_writers(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/cache-prune.yml').read_text())
+        self.assertNotIn('concurrency', doc)
+        self.assertIn('schedule', doc[True])
+        self.assertIn('workflow_dispatch', doc[True])
+        prune = doc['jobs']['prune']
+        self.assertFalse(prune['concurrency']['cancel-in-progress'])
+        repo = 'gesher-runtime/gesher'
+        cases = [
+            ('workflow_run', 'ci', 'pull_request', 'feature', repo, 'true', False),
+            ('workflow_run', 'ci', 'pull_request', 'main', repo, 'true', False),
+            ('workflow_run', 'ci', 'push', 'main', repo, 'true', True),
+            ('workflow_run', 'ci', 'workflow_dispatch', 'main', repo, 'true', True),
+            ('workflow_run', 'ci', 'push', 'v1.0.0', repo, 'true', False),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', repo, 'true', True),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', repo, 'false', False),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', 'fork/gesher', 'true', False),
+            ('schedule', None, None, None, None, 'false', True),
+            ('workflow_dispatch', None, None, None, None, 'false', True),
+        ]
+        for trigger, workflow, event, branch, head_repo, enabled, expected in cases:
+            with self.subTest(trigger=trigger, workflow=workflow, event=event, branch=branch, enabled=enabled):
+                payload = {'workflow_run': {'name': workflow, 'event': event, 'head_branch': branch,
+                                            'head_repository': {'full_name': head_repo}}} if workflow else {}
+                github = dict(event_name=trigger, repository=repo, event=payload)
+                vars_ = dict(GESHER_CODEQL_ADVANCED=enabled)
+                js = f'const github = {json.dumps(github)}, vars = {json.dumps(vars_)}; console.log({prune["if"]});'
+                self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
+                                 json.dumps(expected))
+
     def test_non_pr_required_checks_reject_every_skip(self):
         for workflow, gate in [('ci', 'ci-required'), ('arm64-windows', 'arm64-required')]:
             doc = yaml.safe_load((ROOT / f'.github/workflows/{workflow}.yml').read_text(encoding='utf-8'))

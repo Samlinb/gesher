@@ -5,6 +5,7 @@ static void test(int type) {
   int pair[2];
   int pipefd[2];
   if (socketpair(AF_UNIX, type, 0, pair) != 0) {
+    fprintf(stderr, "socketpair(type=%d) failed: errno=%d (%s)\n", type, errno, strerror(errno));
     check("create the Unix socket pair", 0);
     return;
   }

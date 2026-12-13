@@ -24,10 +24,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <windows.h>
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -68,6 +70,8 @@ constexpr uint32_t kCodePing = 2;
 constexpr uint32_t kCodeExit = 3;
 constexpr uint32_t kCodeRevocableFd = 4;
 constexpr uint32_t kCodeCheckRevoked = 5;
+constexpr uint32_t kCodeSharedSocket = 6;
+constexpr uint32_t kCodeCheckSharedSocket = 7;
 constexpr uint64_t kFdCookie = 0x4644434f4f4b4945ull;
 
 // One returned command, its argument copied.
@@ -113,6 +117,49 @@ int ForwardFile(int fd, int type, int receive_flags) {
   EXPECT((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);  // the Binder alias is unchanged
   EXPECT(close(pair[0]) == 0 && close(pair[1]) == 0);
   return received;
+}
+
+void SendSocketFile(int socket, int fd) {
+  char byte = 'r';
+  iovec vector{&byte, 1};
+  alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr message{};
+  message.msg_iov = &vector;
+  message.msg_iovlen = 1;
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  auto* header = CMSG_FIRSTHDR(&message);
+  header->cmsg_level = SOL_SOCKET;
+  header->cmsg_type = SCM_RIGHTS;
+  header->cmsg_len = CMSG_LEN(sizeof(fd));
+  memcpy(CMSG_DATA(header), &fd, sizeof(fd));
+  REQUIRE(sendmsg(socket, &message, 0) == 1);
+}
+
+int ReceiveSocketFile(int socket) {
+  char byte = 0;
+  iovec vector{&byte, 1};
+  alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr message{};
+  message.msg_iov = &vector;
+  message.msg_iovlen = 1;
+  message.msg_control = control;
+  message.msg_controllen = sizeof(control);
+  REQUIRE(recvmsg(socket, &message, MSG_CMSG_CLOEXEC) == 1 && byte == 'r');
+  auto* header = CMSG_FIRSTHDR(&message);
+  REQUIRE(!(message.msg_flags & MSG_CTRUNC) && header && header->cmsg_level == SOL_SOCKET &&
+          header->cmsg_type == SCM_RIGHTS && header->cmsg_len == CMSG_LEN(sizeof(int)));
+  int received = -1;
+  memcpy(&received, CMSG_DATA(header), sizeof(received));
+  REQUIRE(received >= 0 && (fcntl(received, F_GETFD) & FD_CLOEXEC));
+  return received;
+}
+
+bool HasLinger(int fd, int on, int seconds) {
+  linger value{};
+  socklen_t size = sizeof(value);
+  return getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &size) == 0 &&
+         size == sizeof(value) && value.l_onoff == on && value.l_linger == seconds;
 }
 
 struct Binder {
@@ -267,6 +314,7 @@ int Server() {
   b.Put32(BC_ENTER_LOOPER);
   bool exiting = false;
   std::vector<int> retained_files;
+  int retained_socket = -1;
   for (;;) {
     std::vector<Command> cmds = b.Talk();
     for (const Command& c : cmds) {
@@ -349,7 +397,44 @@ int Server() {
         retained_files.clear();
         b.FreeBuffer(tr);
         b.Transaction(BC_REPLY, 0, 0, 0, Payload("fd revoked"), {});
+      } else if (tr.code == kCodeSharedSocket) {
+        REQUIRE(tr.offsets_size == sizeof(binder_size_t) && tr.data_size > sizeof(binder_fd_object));
+        const auto object = ObjectAt(tr, 0);
+        REQUIRE(object.hdr.type == BINDER_TYPE_FD);
+        EXPECT(object.cookie == (kFdCookie & 0xffffffffu));
+        retained_socket = static_cast<int>(object.handle);
+        EXPECT(HasLinger(retained_socket, 1, 7));
+        const auto path_bytes = std::span<const char>(reinterpret_cast<const char*>(tr.data.ptr.buffer),
+                                                      tr.data_size).subspan(sizeof(binder_fd_object));
+        const char* path = path_bytes.data();
+        const size_t available = path_bytes.size();
+        const size_t length = strnlen(path, available);
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        REQUIRE(length < available && length < sizeof(address.sun_path));
+        memcpy(address.sun_path, path, length + 1);
+        REQUIRE(connect(retained_socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+        const linger value{1, 11};
+        REQUIRE(setsockopt(retained_socket, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0);
+        int pipefd[2];
+        REQUIRE(pipe(pipefd) == 0 && write(pipefd[1], "u", 1) == 1);
+        EXPECT(close(pipefd[1]) == 0);
+        SendSocketFile(retained_socket, pipefd[0]);
+        EXPECT(close(pipefd[0]) == 0);
+        b.FreeBuffer(tr);
+        b.Transaction(BC_REPLY, 0, 0, 0, Payload("socket connected"), {});
+      } else if (tr.code == kCodeCheckSharedSocket) {
+        REQUIRE(retained_socket >= 0);
+        EXPECT(HasLinger(retained_socket, 0, 11));
+        const int received = ReceiveSocketFile(retained_socket);
+        char byte = 0;
+        EXPECT(read(received, &byte, 1) == 1 && byte == 'b');
+        EXPECT(close(received) == 0 && close(retained_socket) == 0);
+        retained_socket = -1;
+        b.FreeBuffer(tr);
+        b.Transaction(BC_REPLY, 0, 0, 0, Payload("socket shared"), {});
       } else if (tr.code == kCodeExit) {
+        EXPECT(retained_socket == -1);
         b.FreeBuffer(tr);
         b.Transaction(BC_REPLY, 0, 0, 0, Payload("bye"), {});
         exiting = true;
@@ -465,6 +550,58 @@ int Client() {
       file_received = true;
     }
   }
+
+  // The Binder recipient connects an endpoint that was transferred while
+  // still unconnected. Its original holder must see the same classification,
+  // linger and positions, and both processes must exchange real SCM_RIGHTS.
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "binder-shared-%lu.sock", GetCurrentProcessId());
+  unlink(address.sun_path);
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int unconnected = socket(AF_UNIX, SOCK_STREAM, 0);
+  REQUIRE(listener >= 0 && unconnected >= 0 &&
+          bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(listener, 4) == 0);
+  const linger initial{1, 7};
+  REQUIRE(setsockopt(unconnected, SOL_SOCKET, SO_LINGER, &initial, sizeof(initial)) == 0);
+  Data socket_data;
+  socket_data.File(unconnected);
+  auto pathname = Payload(address.sun_path);
+  socket_data.bytes.insert(socket_data.bytes.end(), pathname.begin(), pathname.end());
+  b.Transaction(BC_TRANSACTION, 0, kCodeSharedSocket, 0, socket_data.bytes, socket_data.offsets);
+  auto expect_reply = [&](const char* text) {
+    bool complete = false;
+    while (!complete) {
+      for (const Command& c : b.Talk()) {
+        if (b.Refcount(c) || c.cmd == BR_TRANSACTION_COMPLETE) continue;
+        REQUIRE(c.cmd == BR_REPLY);
+        EXPECT(strcmp(reinterpret_cast<const char*>(c.tr.data.ptr.buffer), text) == 0);
+        b.FreeBuffer(c.tr);
+        complete = true;
+      }
+    }
+  };
+  expect_reply("socket connected");
+  EXPECT(HasLinger(unconnected, 1, 11));
+  const int accepted = accept(listener, nullptr, nullptr);
+  REQUIRE(accepted >= 0 && HasLinger(accepted, 0, 0));
+  int received = ReceiveSocketFile(accepted);
+  char byte = 0;
+  EXPECT(read(received, &byte, 1) == 1 && byte == 'u');
+  EXPECT(close(received) == 0);
+  const linger disabled{0, 55};
+  REQUIRE(setsockopt(unconnected, SOL_SOCKET, SO_LINGER, &disabled, sizeof(disabled)) == 0);
+  int pipefd[2];
+  REQUIRE(pipe(pipefd) == 0 && write(pipefd[1], "b", 1) == 1);
+  EXPECT(close(pipefd[1]) == 0);
+  SendSocketFile(accepted, pipefd[0]);
+  EXPECT(close(pipefd[0]) == 0);
+  b.Transaction(BC_TRANSACTION, 0, kCodeCheckSharedSocket, 0, Payload("check socket"), {});
+  expect_reply("socket shared");
+  EXPECT(send(unconnected, "v", 1, 0) == 1 && recv(accepted, &byte, 1, 0) == 1 && byte == 'v');
+  EXPECT(close(unconnected) == 0 && close(accepted) == 0 && close(listener) == 0);
+  EXPECT(unlink(address.sun_path) == 0);
+  printf("client: canonical Binder socket connects and shares rights/linger across processes\n");
 
   // exit: the server replies and exits.
   b.Transaction(BC_TRANSACTION, 0, kCodeExit, 0, Payload("exit"), {});

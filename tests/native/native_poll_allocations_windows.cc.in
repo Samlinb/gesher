@@ -120,6 +120,10 @@ bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) {
   return false;
 }
 int PollLoopbackRelay(const std::shared_ptr<SocketDescription>&, int) { std::abort(); }
+// These sockets have no canonical section or broker-managed lifecycle.
+bool HasSharedConnection(const SocketDescription&) { return false; }
+bool SharedPollSource(const SocketDescription&, int, bool*) { return false; }
+SHORT SharedPollEvents(Socket, SocketDescription&, SHORT native, int, bool*, bool*) { return native; }
 // No fixture socket is an AF_UNIX SOCK_SEQPACKET end (N44): never reached.
 short SeqpacketPollAdjust(Socket, SocketDescription&, short, int, bool*) { std::abort(); }
 struct FixtureApi {
@@ -147,6 +151,8 @@ ptrdiff_t Recv(Socket socket, Buffer* buffers, size_t count, int flags, Address*
 @IMPLEMENTATION@
 #undef WSAPoll
 }  // namespace gesher::ws
+
+namespace gesher { void RefreshSocketLifetimes() {} }
 
 static size_t checks = 0;
 static void Check(bool ok, const char* message) {

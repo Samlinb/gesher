@@ -34,7 +34,15 @@ $helpers = @(foreach ($source in $group.Value.helpers.PSObject.Properties) {
 })
 # Each isolated runner needs the same graphics helper and installed system fonts.
 $names = @('30-graphics.ps1', '32-fonts.ps1') + @($group.Value.tracks)
+$selected = @($available | Where-Object { $_.Name -in $names })
+if ($Shard -eq 'windowing') {
+  # The IME track enables and activates a session input profile without restoring
+  # it. Keep this state change after the other UI tests, especially WebView on
+  # Windows Server 2022 where the track documents an ImeBroker stall.
+  $selected = @($selected | Where-Object { $_.Name -ne '35-ime.ps1' }) +
+              @($selected | Where-Object { $_.Name -eq '35-ime.ps1' })
+}
 [pscustomobject]@{
-  Tracks = @($available | Where-Object { $_.Name -in $names })
+  Tracks = $selected
   Helpers = $helpers
 }

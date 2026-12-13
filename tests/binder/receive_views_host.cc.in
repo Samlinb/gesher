@@ -87,6 +87,7 @@ struct MEMORY_BASIC_INFORMATION {
 #include "binder_wire.h"
 #define FIXTURE_SHARED_DESCRIPTIONS @SHARED_DESCRIPTIONS@
 #define FIXTURE_SOCKET_DESCRIPTIONS @SOCKET_DESCRIPTIONS@
+#define FIXTURE_SOCKET_CAPABILITIES @SOCKET_CAPABILITIES@
 #define FIXTURE_NATIVE_FENCES @NATIVE_FENCES@
 #define FIXTURE_APPLICATION_SHARED_MEMORY @APPLICATION_SHARED_MEMORY@
 #if FIXTURE_SHARED_DESCRIPTIONS
@@ -128,6 +129,7 @@ struct Peer {
   int file_io_flags = O_RDONLY;
   uint32_t sending_kind = 0;
   unsigned captures = 0, shares = 0;
+  std::array<bool, 32> adopted_socket_sections{};
   void (*on_claim)() = nullptr;
   // A sender fd that production identifies as a completed native fence.
   int sending_fence_fd = -1;
@@ -193,6 +195,8 @@ BOOL ReadFile(HANDLE, void* data, DWORD wanted, DWORD* read, void*) {
   p.read_at += count; *read = static_cast<DWORD>(count); return 1;
 }
 HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(42); }
+DWORD GetLastError() { return 6; }
+void SetLastError(DWORD) {}
 // A binder file records the process that opened it (ADR 0092): this one.
 DWORD GetCurrentProcessId() { return 4242; }
 BOOL ReadProcessMemory(HANDLE, const void* source, void* destination, size_t size, SIZE_T* read) {
@@ -252,12 +256,14 @@ int FixtureClose(int fd) {
   if (!handles) std::abort();
   // Sockets, completed fences and protected ApplicationSharedMemory own one
   // typed file/event handle; no producer-owned OFD section accompanies them.
+  // A canonical socket also adopts its section and gate.
   const auto kind = p.adopted_kinds[fd - 101];
   bool single_handle = kind == 4 || kind == 5;
 #if FIXTURE_APPLICATION_SHARED_MEMORY
   single_handle = single_handle || kind == gesher::binder_wire::kApplicationSharedMemoryDescription;
 #endif
-  fixture::Check(handles == (FIXTURE_SHARED_DESCRIPTIONS && !single_handle ? (p.adopted_gates[fd-101]?3:2) : 1),
+  fixture::Check(handles == (p.adopted_socket_sections[fd - 101] ? 3 :
+                             FIXTURE_SHARED_DESCRIPTIONS && !single_handle ? (p.adopted_gates[fd-101]?3:2) : 1),
                  "fd owns all transported handles");
   ++p.closed_fds;
   return 0;
@@ -364,12 +370,55 @@ namespace ws {
 bool HasLoopbackRelay(decltype(nullptr)) { return false; }
 bool HasDatagramRelay(decltype(nullptr)) { return false; }
 }
+// Declared capability-retirement boundary; its exact production close/retry
+// behavior is exercised by test_socket_partial_acquisition.py.
+namespace ws {
+struct SocketDescription {
+  bool native_closed = false;
+  uintptr_t shared_capability = 0, shared_gate_owner = 0;
+};
+int Close(uintptr_t socket, const std::shared_ptr<SocketDescription>& owner, bool retain) {
+  fixture::Check(socket == 0 && owner->native_closed && retain,
+                 "partial cleanup carries no native socket and retains failed ownership");
+  if (owner->shared_gate_owner) CloseHandle(reinterpret_cast<HANDLE>(owner->shared_gate_owner));
+  if (owner->shared_capability) CloseHandle(reinterpret_cast<HANDLE>(owner->shared_capability));
+  return 0;
+}
+}
+@CAPABILITY_OWNER_DECL@
+@CAPABILITY_OWNER@
+// Declared socket-owner boundary. Canonical adoption consumes the native,
+// section and gate together; these adapters do not implement socket logic.
 bool TransferSocket(int, uintptr_t*, uint64_t*) { return false; }
-int AdoptSocket(uintptr_t owned, uint64_t metadata) {
-  fixture::Check((metadata & 1) != 0, "socket adoption retains socket metadata");
+struct SocketTransferPin { uintptr_t socket = 0; uint64_t metadata = 0; uintptr_t shared = 0; };
+int CaptureSocketTransfer(int, std::shared_ptr<SocketTransferPin>*) { return 0; }
+int AdoptSocket(uintptr_t owned, uint64_t metadata, uintptr_t shared = 0) {
+  fixture::Check(shared ? metadata != 0 : (metadata & 1) != 0,
+                 "socket adoption retains its declared ownership representation");
   const int fd = _open_osfhandle(static_cast<intptr_t>(owned), _O_RDWR | _O_BINARY);
-  if (fd < 0) CloseHandle(reinterpret_cast<HANDLE>(owned));
-  else fixture::peer->adopted_kinds[fd - 101] = 4;
+  if (fd < 0) {
+    CloseHandle(reinterpret_cast<HANDLE>(owned));
+    if (shared) {
+      CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(metadata)));
+      CloseHandle(reinterpret_cast<HANDLE>(shared));
+    }
+  } else {
+    auto& p = *fixture::peer;
+    p.adopted_kinds[fd - 101] = 4;
+    p.adopted_socket_sections[fd - 101] = shared != 0;
+    if (shared) {
+      unsigned auxiliary = 0;
+      for (auto& a : p.adopted) {
+        if (a.handle == reinterpret_cast<HANDLE>(shared) ||
+            a.handle == reinterpret_cast<HANDLE>(static_cast<uintptr_t>(metadata))) {
+          fixture::Check(a.open && a.fd == -1, "canonical adoption consumes two unowned auxiliary handles");
+          a.fd = fd;
+          ++auxiliary;
+        }
+      }
+      fixture::Check(auxiliary == 2, "canonical socket owns distinct section and gate duplicates");
+    }
+  }
   return fd;
 }
 #if FIXTURE_NATIVE_FENCES
@@ -745,7 +794,15 @@ void SocketDescriptionMetadata() {
   }
   for (unsigned failure = 0; failure != 3; ++failure) {
     Payload invalid = valid;
-    if (failure == 0) invalid.descriptions[0].shared_handle = 0x10000;
+    if (failure == 0) {
+      invalid.descriptions[0].shared_handle = 0x10000;
+#if FIXTURE_SOCKET_CAPABILITIES
+      auto malformed = socket;
+      malformed.pad_flags = 0;
+      malformed.cookie = 0x55;  // canonical socket without its gate
+      std::memcpy(invalid.data.data(), &malformed, sizeof(malformed));
+#endif
+    }
     if (failure == 1) invalid.descriptions[0].kind = 0;
     if (failure == 2) {
       socket.pad_flags = 0;
@@ -754,6 +811,58 @@ void SocketDescriptionMetadata() {
     Peer p; BeginReply(p); invalid.AppendTo(p); Reject(p, EBADF);
   }
 }
+#if FIXTURE_SOCKET_CAPABILITIES
+void CanonicalSocketDescription() {
+  Payload valid(64); valid.Fd(0, 0x301); valid.Fd(32, 0x302);
+  auto socket = Load<binder_fd_object>(valid.data.data());
+  socket.pad_flags = 0x400;
+  socket.cookie = 0x55;
+  std::memcpy(valid.data.data(), &socket, sizeof(socket));
+  valid.descriptions[0].kind = gesher::binder_wire::kSocketFileDescription;
+  valid.descriptions[0].shared_handle = 0x500;
+  for (unsigned failure = 0; failure != 9; ++failure) {
+    Mapping mapping; Peer p; BeginReply(p); valid.AppendTo(p, 321); Output output;
+    if (failure >= 1 && failure <= 5) p.fail_duplicate = failure;
+    if (failure == 6) p.fail_open = 1;
+    if (failure == 7) p.fail_open = 2;
+    if (failure == 8) p.fail_publish = 1;
+    const int result = output.Run(mapping, p);
+    if (failure == 0) {
+      Check(result == 0 && p.duplicates == 5 && p.opens == 2,
+            "canonical socket and ordinary file retain all five capabilities");
+      Check(p.adopted[0].staging == reinterpret_cast<HANDLE>(0x500) &&
+            p.adopted[1].staging == reinterpret_cast<HANDLE>(0x400) &&
+            p.adopted[2].staging == reinterpret_cast<HANDLE>(0x301),
+            "canonical acquisition owns section and gate before the native socket");
+      const auto tr = output.Transaction();
+      const auto delivered = Load<binder_fd_object>(reinterpret_cast<const uint8_t*>(tr.data.ptr.buffer));
+      Check(delivered.cookie == 0x55 && delivered.pad_flags == 0,
+            "canonical gate metadata never leaks into the Android FD cookie");
+      SelectPeer selected(p);
+      gesher::CloseReceivedFds(reinterpret_cast<uint8_t*>(tr.data.ptr.buffer), tr.data_size,
+                              reinterpret_cast<const void*>(tr.data.ptr.offsets), tr.offsets_size);
+      Check(mapping.file->Free(tr.data.ptr.buffer) == 321, "canonical caller frees exact buffer");
+    } else {
+      Check(result == -1, "partial canonical acquisition or publication is a delivery failure");
+    }
+    Check(EmptyMapping(mapping) && std::none_of(p.adopted.begin(), p.adopted.end(),
+          [](const auto& handle) { return handle.open; }),
+          "canonical failure or final close releases each locally owned capability once");
+  }
+  for (unsigned failure = 0; failure != 3; ++failure) {
+    Payload invalid = valid;
+    auto malformed = socket;
+    if (failure == 0) malformed.pad_flags = 0;
+    if (failure == 1) {
+      malformed.pad_flags = UINT32_MAX;
+      malformed.cookie = UINT64_MAX;
+    }
+    if (failure == 2) invalid.descriptions[0].shared_handle = UINT64_MAX;
+    std::memcpy(invalid.data.data(), &malformed, sizeof(malformed));
+    Peer p; BeginReply(p); invalid.AppendTo(p); Reject(p, EBADF);
+  }
+}
+#endif
 #endif
 #endif
 
@@ -842,7 +951,7 @@ void SenderProtectedDescriptors() {
     object.fd = 71; object.cookie = 0xaabbccdd00000001ULL;
     const uint64_t offset = 0;
     std::vector<gesher::binder_wire::FileDescription> descriptions;
-    std::vector<gesher::DescriptorSnapshotPtr> pins;
+    std::vector<std::shared_ptr<void>> pins;
     const bool result = gesher::SendFds(reinterpret_cast<uint8_t*>(&object), sizeof(object),
         &offset, sizeof(offset), &descriptions, &pins);
     const bool supported = kind <= static_cast<unsigned>(gesher::DescriptorKind::kRandom);
@@ -851,10 +960,10 @@ void SenderProtectedDescriptors() {
     Check(object.cookie == 0xaabbccdd00000001ULL, "protected offer preserves Android ownership cookie");
     if (supported) {
       Check(pins.size() == 1 && descriptions.size() == 1 &&
-            object.pad_binder == reinterpret_cast<uintptr_t>(pins[0]->handle) && object.pad_flags == 0,
+            object.pad_binder == reinterpret_cast<uintptr_t>(std::static_pointer_cast<gesher::DescriptorSnapshot>(pins[0])->handle) && object.pad_flags == 0,
             "protected offer pins exactly the offered file handle");
       Check(descriptions[0].object_offset == 0 &&
-            descriptions[0].shared_handle == reinterpret_cast<uintptr_t>(pins[0]->handle) + 0x10000 &&
+            descriptions[0].shared_handle == reinterpret_cast<uintptr_t>(std::static_pointer_cast<gesher::DescriptorSnapshot>(pins[0])->handle) + 0x10000 &&
             descriptions[0].kind == kind && descriptions[0].reserved == 0&&descriptions[0].pipe_gate==p.sending_gate,
             "protected offer carries its matching OFD and captured descriptor kind");
     } else {
@@ -1136,6 +1245,9 @@ int main(int argc, char** argv) {
   fixture::FileDescriptionMetadata();
 #if FIXTURE_SOCKET_DESCRIPTIONS
   fixture::SocketDescriptionMetadata();
+#if FIXTURE_SOCKET_CAPABILITIES
+  fixture::CanonicalSocketDescription();
+#endif
 #endif
 #endif
 #if FIXTURE_NATIVE_FENCES

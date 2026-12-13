@@ -41,7 +41,7 @@ namespace binder_wire {
 
 constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
 // Both endpoints must change together; an old endpoint rejects the hello.
-constexpr uint32_t kVersion = 10;  // receiver-owned installed storage capabilities; named socket transfer bit, peer-pid metadata from bit 8
+constexpr uint32_t kVersion = 11;  // sockets carry their shared section and anonymous gate; receiver-owned installed storage capabilities; peer-pid metadata from bit 8
 
 // One entry for every FD object, in object-offset order. The file HANDLE still
 // occupies pad_binder on the wire; this side table carries the exact shared
@@ -55,8 +55,11 @@ struct FileDescription {
   uint32_t reserved;
   uint64_t pipe_gate=0;
 };
-// Socket handles carry their existing ADR 0088 metadata in the FD object,
-// not an OFD mapping. Keep this distinct from the unshareable-resource kind.
+// A socket travels as three owned handles: native socket in pad_binder,
+// shared SocketSharedState section in shared_handle, and its anonymous gate
+// in pad_flags plus cookie's high 32 bits (the rights entry's metadata).
+// A receiver duplicates all three before adopting them; delivery staging is
+// broker-owned until its explicit finish acknowledgment or pipe failure.
 constexpr uint32_t kSocketFileDescription = 4;
 // A completed Android native fence travels as its read-only Gesher completion
 // event, not an OFD mapping: no shared handle, and the FD object's pad_flags
@@ -98,40 +101,33 @@ enum Op : uint32_t {
   //    path ending in the broker's own file name prefix; none when the broker
   //    has none}
   kHelloRights = 7,
-  // Hands descriptors to the broker, which duplicates their handles into itself.
-  // -> {queue (u64): 0, or a stream connection's key; position (u64): with a
-  //     queue, where the bytes sent with the group begin in that direction of
-  //     the connection (kStreamPositionsPrefix); length (u64): the bytes sent
-  //     with it (a stream group's chunk, kRightsBound); limit (u64): the
-  //     sender's RLIMIT_NOFILE, its quota of descriptors in flight; socket
-  //     (u64): with a queue, the sender's handle of the connection's sending
-  //     end, which the broker checks against the queue's slots; count (u32);
+  // Unqueued datagram-relay deposit only (queue must be 0). The broker binds
+  // the group to the relay datagram that carries its token (its carrier).
+  // Every queued stream group replies {-EOPNOTSUPP, 0, 0} without importing
+  // handles: kSocketSend commits those descriptors with their native payload,
+  // and a split deposit would restore its lost-reply ambiguity.
+  // -> {queue (u64): 0; position, length, limit, socket (u64); count (u32);
   //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32), gate (u64)}}
-  // <- {status, token (2 x u64)}. With a queue, the group also waits in that
-  // connection's queue (kRightsTake), in order. -ETOOMANYREFS once more than
-  // `limit` descriptors this sender deposited are in flight (Linux's
-  // too_many_unix_fds, per sending process); -EPIPE once the receiving end
-  // retired the queue (kRightsRetire); -EPERM if `socket` is not that end.
+  // <- {status, token (2 x u64)}. -ETOOMANYREFS once more than `limit`
+  // descriptors this sender deposited are in flight.
   kRightsDeposit = 8,
-  // Duplicates a deposited group into the caller as broker-owned staging.
-  // The caller captures distinct owned duplicates, then sends kRightsFinish.
-  // -> {token, carrier (u64)}; bound groups require an actual receiving
-  // placeholder handle plus a completed authenticated receive reservation.
-  // <- {status, count, count x {handle, metadata, shared_handle, kind, gate}}
+  // Moves a deposited group into the caller as broker-owned staging; the
+  // caller duplicates owned copies, then sends kRightsFinish for `delivery`.
+  // -> {token, carrier (u64)}; relay-bound groups require the actual receiving
+  // socket handle plus a completed authenticated receive reservation.
+  // <- {status, delivery (u64), count,
+  //     count x {handle, metadata, shared_handle, kind, gate}}
   kRightsClaim = 9,
   // Moves the groups waiting in a stream connection's queue whose position is
   // below `limit` (what the receiver has read) into the caller, in order; the
   // others keep waiting. `socket` is the caller's handle of the receiving end
-  // (checked as kRightsDeposit's).
+  // (authenticated against the native endpoint's own and peer addresses).
   // -> {queue, limit (u64), socket (u64)};
-  // <- {status, count, count x {handle, metadata, shared_handle, kind, gate}}
+  // <- {status, delivery (u64), count, count x {handle, metadata, shared_handle, kind, gate}}
   kRightsTake = 10,
   // Takes a group back out of its queue (its sendmsg failed) and closes it.
   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
   kRightsCancel = 11,
-  // The receiver captured separate owned duplicates of the staged handles.
-  // -> {}; <- {status}. The broker closes all staging on ACK or disconnect.
-  kRightsFinish = 16,
 
   // Protected endpoint only. The authenticated system server publishes its
   // actual framework region. No caller-supplied PID/UID participates.
@@ -200,31 +196,100 @@ enum Op : uint32_t {
   // groups move into the caller, which closes them, and later deposits for
   // the queue fail with -EPIPE.
   // -> {queue, socket (u64)}; <- the kRightsTake reply
+  // Canonical endpoints reject this legacy last-handle assertion: capability
+  // reachability and the automatic collector alone authorize their retirement.
   kRightsRetire = 14,
-  // The slots of the ends of a named (filesystem) AF_UNIX stream connection;
-  // `socket` is the caller's handle of one end. A Gesher client binds a hidden
-  // name (the hello's prefix and kHiddenNameDigits) before it connects, so
-  // that both ends name the connection: the client end as its
-  // own name, the server end as its peer's. The first call for a connection
-  // allocates both slots (from kNamedSlotBase; their positions at 0), later
-  // calls from either end get the same. -EOPNOTSUPP if `socket` is not an end
-  // of such a connection; -EPIPE once the connection is gone (its hidden name
-  // was removed) or that end retired; -ENOBUFS when no slots are free.
-  // -> {socket (u64)}; <- {status, local slot (u32), peer slot (u32)}
+  // Look up an already registered canonical endpoint's slots. Registration
+  // happens before connect/accept/pair publication; this operation allocates
+  // no slots and accepts only its exact section/gate and native endpoint.
+  // -EOPNOTSUPP for an unmanaged endpoint; -EPIPE for a retired connection.
+  // -> {socket, section, gate (u64)};
+  // <- {status, local slot (u32), peer slot (u32)}
   kRightsNamed = 15,
+  // Register/listen on an AF_UNIX stream. The broker retains the native
+  // listener as its accept dispatcher while application section capabilities
+  // exist. Pending accepted endpoints are owned by that listener's backlog.
+  // -> {socket, section, gate (u64), backlog (s32)}; <- {status}
+  // kSocketControlBusy means its gate was busy before any native attempt.
+  kSocketListen = 16,
+  // Connect to an exact registered listener, using the authenticated caller's
+  // token for filesystem access. An external native listener is left to the
+  // caller's ordinary native connect, without a hidden bind (managed == 0).
+  // Managed success publishes both endpoints and their slots before reply.
+  // A full backlog returns -EAGAIN; a blocking caller waits and retries.
+  // -> {socket, section, gate (u64), path length (u32), UTF-8 path bytes};
+  // <- {status, managed (u32)}
+  kSocketConnect = 17,
+  // One nonblocking accept. On success all returned handles are staging;
+  // duplicate section/gate before native, adopt those owned copies, then
+  // finish. A lost finish cannot close an adopted/reused handle value.
+  // -> {socket, section, gate (u64)};
+  // <- {status, delivery, socket, section, gate (u64), path length (u32),
+  //     UTF-8 peer path bytes}
+  kSocketAccept = 18,
+  // -> {delivery (u64)}; <- {status}. Closes only this pipe's accept staging.
+  kSocketAcceptFinish = 19,
+  // After native close then capability close. No dead handle is presented:
+  // only broker-observed absence of owners authorizes retirement.
+  // -> {}; <- {status}. The independent reaper also handles process death.
+  kSocketRefresh = 20,
+  // Closes this pipe's SCM_RIGHTS staging after owned duplicates were made.
+  // -> {delivery (u64)}; <- {status}
+  kRightsFinish = 21,
+  // Register any newly created anonymous AF_UNIX pair before publication or
+  // transfer. Slots are allocated by connection generation; native loopback
+  // addresses and type authenticate the transport without defining its slots.
+  // -> {socket, section, gate (u64), socket, section, gate (u64)}; <- {status}
+  kSocketPair = 22,
+  // One nonblocking managed native write, owned by the broker through queue
+  // publication, native completion, and position commit. Count may be zero.
+  // The caller retries EAGAIN with the same captured descriptor references;
+  // it never replays a request after an unknown/lost reply.
+  // -> {socket, section, gate, limit (u64), flags, uid, gid, count (u32),
+  //     count x {handle, metadata, shared_handle (u64), kind (u32), gate (u64)},
+  //     payload length (u32), payload bytes}; <- {status (s32), result (s64)}
+  kSocketSend = 23,
+  // One managed native read and descriptor claim; positions commit before
+  // the reply, even if its receiving process dies. Returned FD handles are
+  // staging and leave by kRightsFinish. MSG_TRUNC's result can exceed payload.
+  // -> {socket, section, gate (u64), flags, capacity (u32)};
+  // <- {status (s32), result (s64), flags (u32), pid (s32), uid, gid (u32),
+  //     delivery (u64), count (u32), count x {handle, metadata, shared_handle
+  //     (u64), kind (u32), gate (u64)}, payload length (u32), payload bytes}
+  kSocketRecv = 24,
+  // Managed shutdown participates in the broker's record/byte ordering gate;
+  // seqpacket END/reset state and committed tails are process-independent.
+  // SHUT_WR behind a committed record tail acknowledges a durable queued FIN;
+  // the worker completes its native shutdown after that tail without a caller
+  // readiness wait. SHUT_RD preserves previously queued data and descriptors.
+  // -> {socket, section, gate (u64), how (s32: 0 read, 1 write, 2 both)};
+  // <- {status (s32)}
+  // Authenticated bound byte-only endpoints use their retained bind/connect
+  // provider owner. kSocketControlBusy proves no native attempt started.
+  kSocketShutdown = 25,
+  // Bind under the caller's impersonation token, retaining the exact bound
+  // file identity before returning. The native absolute path is resolved in
+  // the caller's cwd; public sockaddr bytes remain canonical across aliases.
+  // -> {socket, section, gate (u64), actual length (u32), UTF-8 actual bytes,
+  //     public length (u32), public sockaddr payload}; <- {status (s32)}
+  // kSocketControlBusy means its gate was busy before any native attempt.
+  kSocketBind = 26,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 11;  // exact pipe synchronization capabilities; named connections, 32-bit slots
+constexpr uint32_t kRightsVersion = 12;  // exact pipe synchronization capabilities; bind/listen distinguish uncommitted gate contention
+// Only kSocketBind/kSocketListen/kSocketShutdown return this positive status. It
+// proves no native operation started, so the caller can retry the exact pinned
+// request. Negative Linux errno, especially EAGAIN, never carries that proof.
+constexpr int32_t kSocketControlBusy = 1;
 
-// Each end of a stream connection has a slot: a socketpair end its local
-// loopback port (below kNamedSlotBase), an end of a named connection the slot
-// the broker allocated for it (kRightsNamed). A stream queue's key is the
-// receiving end's slot << 32 | the sending end's slot.
+// Every canonical connection, named or socketpair, has two broker-allocated
+// slots scoped to its connection generation. The lower range is retained for
+// legacy native-pair readers. A queue key is receiver slot << 32 | sender slot.
 constexpr uint32_t kNamedSlotBase = 65536;
-constexpr uint32_t kNamedSlots = 131072;  // two per named connection
+constexpr uint32_t kNamedSlots = 131072;  // two per canonical connection
 constexpr uint32_t kRightsSlots = kNamedSlotBase + kNamedSlots;
 // A hidden name is the hello's prefix and this many lowercase hexadecimal
 // digits (random); all of it fits sun_path (108 bytes).
@@ -236,24 +301,20 @@ constexpr uint32_t kHiddenNameDigits = 24;
 // else 1 + the lowest position of the groups that wait. Only the broker
 // writes it; a read asks the broker only once it has read past such a
 // position.
-// Both sections are named for the rights version (v9), so that a process of
+// Both sections are named for the rights version (v12), so that a process of
 // another version never reads this broker's doorbell or positions as its own.
-constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v9-";
+constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v12-";
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
 // kRightsSlots StreamPositions, one per stream connection end, by its slot:
 // the bytes written into the connection from that end, and the bytes read
-// from it there. Every process that holds the end keeps them, so they
-// survive the end's moves between processes (Binder, SCM_RIGHTS, exec);
-// socketpair starts both ends at 0, the broker a named connection's when it
-// allocates their slots, and the broker keeps the section while it runs. A
-// stream group's position is its sender's `sent` before the
-// bytes sent with it, and the read whose `received` passes that position
-// takes it: Linux delivers descriptors with the first byte sent with them,
-// never before. `retired` is set by the last holder of the end as it closes
-// (kRightsRetire), and cleared with the positions when a new pair reuses the
-// port (or the broker allocates a named slot); the broker refuses deposits
-// for a retired end's queue.
-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v9-";
+// from it there. The broker owns canonical I/O and updates these positions
+// together with each native completion, so process death cannot strand an
+// uncounted byte. A stream group starts at its sender's `sent` before the
+// payload and is delivered by the first read that crosses that position.
+// The collector sets `retired` after positive capability reachability proof.
+// Positions reset only when the retired connection generation releases both
+// slots, including its protocol owners and in-flight operation capabilities.
+constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v12-";
 struct StreamPositions {
   uint64_t sent;
   uint64_t received;
@@ -263,6 +324,9 @@ struct StreamPositions {
 // Linux's SCM_MAX_FD, and the broker's limit of descriptors in flight.
 constexpr uint32_t kRightsMaxPerMessage = 253;
 constexpr uint32_t kRightsMaxInFlight = 65536;
+// Private read-reply flag: a descriptor chunk/record ended this operation.
+// A logical MSG_WAITALL ends there; this flag is never exposed to applications.
+constexpr uint32_t kSocketIoBoundary = 1u << 16;
 
 // The pipe name of a device: \\.\pipe\gesher-binder-<device>.
 constexpr const wchar_t kPipePrefix[] = L"\\\\.\\pipe\\gesher-binder-";

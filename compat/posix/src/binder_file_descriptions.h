@@ -29,9 +29,14 @@ inline bool ValidFileDescriptions(const void* data, size_t data_size,
     const bool socket = description.kind == kSocketFileDescription;
     const bool fence = description.kind == kNativeFenceFileDescription;
     const bool application_memory = description.kind == kApplicationSharedMemoryDescription;
-    if (description.object_offset != offset || description.shared_handle > UINTPTR_MAX ||description.pipe_gate>INTPTR_MAX||
+    const uint64_t socket_metadata = uint64_t{object.pad_flags} |
+                                     (object.cookie & 0xffffffff00000000ull);
+    const bool valid_socket = description.shared_handle != 0
+        ? socket_metadata != 0 && socket_metadata < UINTPTR_MAX
+        : (object.pad_flags & 1) != 0;
+    if (description.object_offset != offset || description.shared_handle >= UINTPTR_MAX ||description.pipe_gate>INTPTR_MAX||
         description.reserved != 0 ||
-        (socket ? description.shared_handle != 0 ||description.pipe_gate|| (object.pad_flags & 1) == 0
+        (socket ? description.pipe_gate || !valid_socket
          : fence ? description.shared_handle != 0 ||description.pipe_gate|| object.pad_flags != kCompletedNativeFenceMetadata
          : application_memory ? description.shared_handle != 0 ||description.pipe_gate|| object.pad_flags != 0
                  : description.shared_handle == 0 || description.kind > 2 || object.pad_flags != 0))

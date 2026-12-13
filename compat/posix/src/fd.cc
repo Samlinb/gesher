@@ -272,10 +272,17 @@ int RegisterSocket(const SocketFd& state) {
       const int saved = errno;
       _close(fd);
       ForgetOfd(fd);
-      ws::Close(state.socket);
+      ws::Close(state.socket, registered.description, true);
       return errno = saved, -1;
     }
     registered.description->native_nonblocking_datagram = datagram != 0;
+    if (!ws::InitializeSharedSocket(state.socket, *registered.description)) {
+      const int saved = errno;
+      _close(fd);
+      ForgetOfd(fd);
+      ws::Close(state.socket, registered.description, true);
+      return errno = saved, -1;
+    }
   }
   Insert(fd, registered);
   return fd;

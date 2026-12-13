@@ -69,8 +69,9 @@ bool Lookup(int fd, SocketFd* state) {
 }
 
 ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
-                    const sockaddr* address, socklen_t length, const ws::RightsToken* rights) {
-  if (rights != nullptr) return errno = EOPNOTSUPP, -1;
+                    const sockaddr* address, socklen_t length, const ws::RightsToken* rights,
+                    const std::vector<int>* descriptors, uint64_t) {
+  if (rights != nullptr || (descriptors != nullptr && !descriptors->empty())) return errno = EOPNOTSUPP, -1;
   std::vector<iovec> payload;
   for (size_t i = 0; i < count; ++i) payload.push_back({buffers[i].data, buffers[i].len});
   msghdr message{};

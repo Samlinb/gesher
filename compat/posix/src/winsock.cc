@@ -21,12 +21,14 @@
 #include <algorithm>
 #include <atomic>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include "internal.h"
 #include "ipv4_broadcast.h"
 #include "netlink_internal.h"
 #include "socket_internal.h"
+#include "socket_shared.h"
 #include "socket_user_copy.h"
 #include "../../binder/loopback_relay.h"
 #include "../../binder/native_name_resolution.h"
@@ -913,6 +915,63 @@ void UnixPairBeforeClose(Socket s, SocketDescription& description) {
     UnixDatagramBeforeClose(s);
   }
 }
+
+std::mutex g_failed_close_mutex;
+std::shared_ptr<SocketDescription> g_failed_close_head;
+bool g_failed_close_worker = false;
+
+void QueueFailedClose(const std::shared_ptr<SocketDescription>& description);
+
+DWORD WINAPI RetryFailedCloses(void*) {
+  for (;;) {
+    std::shared_ptr<SocketDescription> batch;
+    {
+      std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+      batch = std::move(g_failed_close_head);
+      if (!batch) {
+        g_failed_close_worker = false;
+        return 0;
+      }
+    }
+    // Retry every retained ownership once per batch. One persistent failure
+    // cannot starve other sockets whose close can now complete.
+    while (batch) {
+      auto description = std::move(batch);
+      {
+        std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+        batch = std::move(description->failed_close_next);
+        description->failed_close_queued = false;
+      }
+      Socket socket;
+      {
+        std::lock_guard<std::mutex> native(description->error_mutex);
+        socket = description->quarantined_socket;
+      }
+      if (socket != kInvalidSocket && Close(socket, description, false) < 0) QueueFailedClose(description);
+    }
+    Sleep(10);
+  }
+}
+
+void QueueFailedClose(const std::shared_ptr<SocketDescription>& description) {
+  std::lock_guard<std::mutex> queue(g_failed_close_mutex);
+  if (!description->failed_close_queued) {
+    description->failed_close_next = std::move(g_failed_close_head);
+    g_failed_close_head = description;
+    description->failed_close_queued = true;
+  }
+  if (g_failed_close_worker) return;
+  g_failed_close_worker = true;
+  HANDLE worker = CreateThread(nullptr, 0, RetryFailedCloses, nullptr, 0, nullptr);
+  if (worker != nullptr) CloseHandle(worker);
+  else {
+    // Ownership remains quarantined even if the OS cannot start a worker.
+    // A subsequent failed close retries worker creation without losing it.
+    g_failed_close_worker = false;
+    fprintf(stderr, "gesher-base: native socket close retry worker unavailable error=%lu; ownership retained\n",
+            static_cast<unsigned long>(GetLastError()));
+  }
+}
 }  // namespace
 
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool retain_failure) {
@@ -921,20 +980,43 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     return 0;
   }
   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+  const auto keep_alive = description;  // a successful retry may clear its self-quarantine
+  (void)keep_alive;
   if (auto relay = Relay(description)) relay->Close();
   auto retained = Datagram(description);
-  if (!retained) {
+  const bool managed = description->shared && gesher::socket_shared::Read(&description->shared->Data()->phase) !=
+      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+  if (!retained && !managed) {
     if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
     else UnixPairBeforeClose(s, *description);
   }
+  std::optional<gesher::socket_shared::Gate> gate;
+  if (description->shared) {
+    gate.emplace(description->shared);
+    if (gate->Error() != ERROR_SUCCESS) {
+      const int error = gesher::ErrnoFromWin32(gate->Error());
+      if (retain_failure) {
+        {
+          std::lock_guard<std::mutex> native(description->error_mutex);
+          description->quarantined_socket = s;
+          description->failed_close_owner = description;
+        }
+        gate.reset();
+        QueueFailedClose(description);
+      }
+      return errno = error, -1;
+    }
+  }
+  bool already_closed;
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
+    already_closed = description->native_closed;
     description->native_closing = true;
   }
   std::unique_lock<std::mutex> native_call(description->native_call_mutex);
   // SO_LINGER may wait. Never make a finite poll wait for this native call
   // while trying to refresh its completion metadata.
-  const int physical_result = closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+  const int physical_result = already_closed || closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
   int result = physical_result, saved = errno;
   if (retained) {
     if (!physical_result) {
@@ -947,7 +1029,23 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     std::lock_guard<std::mutex> lock(description->error_mutex);
     // closesocket cancels pending operations. Its event/OVERLAPPED remain owned
     // by the worker until actual completion, including when the number is reused.
-    if (physical_result == 0) description->native_closed = true;
+    if (physical_result == 0) {
+      description->native_closed = true;
+      if (result == 0 && description->shared_gate_owner != 0) {
+        if (CloseHandle(reinterpret_cast<HANDLE>(description->shared_gate_owner))) description->shared_gate_owner = 0;
+        else { result = -1; saved = gesher::ErrnoFromWin32(GetLastError()); }
+      }
+      // Keep the counted capability until every owned auxiliary handle has
+      // closed. A retry never repeats the already successful native close.
+      if (result == 0 && description->shared_capability != 0) {
+        if (CloseHandle(reinterpret_cast<HANDLE>(description->shared_capability))) description->shared_capability = 0;
+        else { result = -1; saved = gesher::ErrnoFromWin32(GetLastError()); }
+      }
+    }
+    if (result == 0) {
+      description->quarantined_socket = kInvalidSocket;
+      description->failed_close_owner.reset();
+    }
     else if (retain_failure) {
       // No allocation after ownership was removed from the fd table. A failed
       // physical close retains both actual handle and description explicitly.
@@ -957,7 +1055,14 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     description->native_closing = false;
   }
   native_call.unlock();
-  if (result < 0 && retain_failure) fprintf(stderr, "gesher-base: native socket close failed errno=%d; SOCKET=%llu retained in description quarantine\n", saved, static_cast<unsigned long long>(s));
+  gate.reset();
+  if (result == 0 && description->shared && !description->shared->Data()->broker.Empty())
+    gesher::socket_shared::RunAfterGates(&gesher::RefreshSocketLifetimes);
+  if (result < 0 && retain_failure) {
+    QueueFailedClose(description);
+    fprintf(stderr, "gesher-base: native socket close failed errno=%d; SOCKET=%llu retained for retry\n", saved,
+            static_cast<unsigned long long>(s));
+  }
   errno = saved;
   return result;
 }
@@ -976,6 +1081,18 @@ Socket Duplicate(Socket s) {
 int SetNonBlocking(Socket s, bool on) {
   u_long mode = on ? 1 : 0;
   return ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &mode) == 0 ? 0 : Fail();
+}
+
+bool NativeSocketKind(Socket s, uint32_t* family, uint32_t* type) {
+  WSAPROTOCOL_INFOW info{};
+  int length = sizeof(info);
+  if (Api().getsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_PROTOCOL_INFOW,
+                      reinterpret_cast<char*>(&info), &length) != 0) return Fail(), false;
+  if (length != static_cast<int>(sizeof(info)) || info.iAddressFamily <= 0 || info.iSocketType <= 0)
+    return errno = EIO, false;
+  *family = static_cast<uint32_t>(info.iAddressFamily);
+  *type = static_cast<uint32_t>(info.iSocketType);
+  return true;
 }
 
 int ConfigureOwnedDatagram(Socket s) {
@@ -1316,6 +1433,117 @@ int AwaitConnect(const std::shared_ptr<ConnectOperation>& operation, bool nonblo
     if (operation->deadline != ~ULONGLONG{0} && MonotonicMicros() >= operation->deadline) return errno = EINPROGRESS, -1;
     Sleep(1);  // wait for close publication without spinning on its signaled I/O event
   }
+}
+
+namespace {
+bool HasSharedConnection(const SocketDescription& description) {
+  if (!description.shared) return false;
+  namespace shared = gesher::socket_shared;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<shared::Phase>(shared::Read(&data->phase));
+  return phase == shared::Phase::kConnected ||
+      (phase == shared::Phase::kUnmanaged && (shared::Read(&data->io_flags) & shared::kByteOnlyConnected) != 0);
+}
+}  // namespace
+
+int AwaitSharedConnect(Socket s, const std::shared_ptr<SocketDescription>& description, bool nonblocking,
+                        uint64_t original_deadline) {
+  namespace shared = gesher::socket_shared;
+  // The broker already reported a pending native attempt. Preserve that
+  // nonblocking submission result even if completion wins the return race.
+  if (nonblocking) return errno = EINPROGRESS, -1;
+  SocketOperationLease lease(description);
+  if (lease.Error() != 0) return errno = lease.Error(), -1;
+  ULONGLONG deadline = original_deadline;
+  if (deadline == 0) {
+    int timeout = 0;
+    if (GetOption(s, Option::kSndTimeo, &timeout) < 0) return -1;
+    deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  }
+  int result = -1, error = EINPROGRESS;
+  auto cleanup = [](void* raw) { static_cast<SocketOperationLease*>(raw)->Reset(); };
+  pthread_cleanup_push(cleanup, &lease);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    const auto phase = static_cast<shared::Phase>(shared::Read(&description->shared->Data()->phase));
+    if (HasSharedConnection(*description)) { result = 0; break; }
+    if (phase == shared::Phase::kFailed || phase == shared::Phase::kRetired) {
+      error = SharedConnectError(*description, true);
+      if (error == 0) error = phase == shared::Phase::kRetired ? EPIPE : EIO;
+      break;
+    }
+    if (nonblocking || (deadline != ~ULONGLONG{0} && MillisUntil(deadline) == 0)) break;
+    PollEntry entry{s, kPollOut, 0, description};
+    const int wait = deadline == ~ULONGLONG{0} ? 10 : std::min(10, MillisUntil(deadline));
+    if (Poll(&entry, 1, wait) < 0) { error = errno; break; }
+    gesher::RefreshSocketLifetimes();
+  }
+  pthread_cleanup_pop(0);
+  if (result < 0) errno = error;
+  return result;
+}
+
+int ConnectShared(Socket s, const Address& address, std::shared_ptr<SocketDescription>& description,
+                   bool* managed) {
+  *managed = false;
+  bool nonblocking;
+  int timeout = 0;
+  {
+    std::lock_guard<std::mutex> native(description->error_mutex);
+    if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+    nonblocking = description->nonblocking.load();
+    if (!nonblocking && GetOption(s, Option::kSndTimeo, &timeout) < 0) return -1;
+  }
+  const ULONGLONG deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::SocketTransferPin> pin;
+  if (gesher::PinSocketTransfer(state, &pin) < 0) return -1;
+  struct Caller {
+    std::shared_ptr<SocketDescription>* description;
+    gesher::SocketFd* state;
+    std::shared_ptr<gesher::SocketTransferPin>* pin;
+  } caller{&description, &state, &pin};
+  auto cleanup = [](void* raw) {
+    auto& owner = *static_cast<Caller*>(raw);
+    owner.pin->reset();
+    owner.state->description.reset();
+    owner.description->reset();
+  };
+  int result = -1, error = 0;
+  pthread_cleanup_push(cleanup, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    result = gesher::ManagedSocketConnect(pin, address, managed);
+    error = errno;
+    if (*managed && result < 0 && error == EINPROGRESS) {
+      result = AwaitSharedConnect(s, description, nonblocking, deadline);
+      error = errno;
+      break;
+    }
+    if (result == 0 || !*managed || error != EAGAIN || nonblocking) break;
+    int wait = 10;
+    if (deadline != ~ULONGLONG{0}) {
+      const int remaining = MillisUntil(deadline);
+      if (remaining == 0) break;
+      wait = std::min(wait, remaining);
+    }
+    // There is no connected native endpoint to poll until admission succeeds.
+    // Recheck the real listener/gate after a bounded cancellation slice.
+    Sleep(static_cast<DWORD>(wait));
+  }
+  pthread_cleanup_pop(0);
+  errno = error;
+  return result;
 }
 
 int Listen(Socket s, int backlog, const std::shared_ptr<SocketDescription>& description) {
@@ -1702,9 +1930,15 @@ ptrdiff_t Recv(Socket s, Buffer* buffers, size_t count, int flags, Address* from
   int len = sizeof(ss);
   DWORD received = 0;
   DWORD win_flags = ToWinMsgFlags(flags);
-  if (WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
-                  from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
-                  from != nullptr ? &len : nullptr, nullptr, nullptr) != 0) {
+  // Streams without a requested native address use the connected receive
+  // entry. Public Unix source names are supplied from their canonical state.
+  // Choose before receiving; an error must never replay a consuming call.
+  const int result = type == SOCK_STREAM && from == nullptr
+      ? WSARecv(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags, nullptr, nullptr)
+      : WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
+                     from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
+                     from != nullptr ? &len : nullptr, nullptr, nullptr);
+  if (result != 0) {
     if (WSAGetLastError() != WSAEMSGSIZE) return FailIo();
     // A datagram larger than the buffers: Linux returns the part that fit.
     received = 0;
@@ -2676,6 +2910,7 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
 }  // namespace
 
 bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer) {
+  if (description.shared) return SharedStreamSlots(s, description, local, peer);
   if (description.unix_named_stream.load()) {
     // The broker's slots for the connection's ends (kRightsNamed), asked
     // once per description; a definitive refusal is kept too (all ones),
@@ -2910,11 +3145,190 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
   return RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
 }
 
+namespace {
+// A newly created native AF_UNIX endpoint can be connected by an imported
+// alias. Select the transport under its gate so a pre-connect snapshot cannot
+// send uncounted bytes just as another process publishes managed state.
+int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description, bool receive = false) {
+  if (!description || !description->shared) return 0;
+  gesher::socket_shared::Gate gate(description->shared);
+  if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
+  std::lock_guard<std::mutex> native(description->error_mutex);
+  if (description->native_closed || description->native_closing) return errno = EBADF, -1;
+  const auto* data = description->shared->Data();
+  if (gesher::socket_shared::Read(&data->phase) !=
+      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged)) {
+    // A bound byte-only connection is private until its association finishes.
+    // It has no descriptor transport to dispatch to, even if a broker sweep
+    // completes the connection before a wrongly selected I/O RPC arrives.
+    // Report the current unconnected state; every later call selects again
+    // under this same endpoint gate and uses native I/O after publication.
+    if (gesher::socket_shared::Read(&data->role) ==
+          static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+        (description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
+      return errno = receive ? EINVAL : ENOTCONN, -1;
+    return 1;
+  }
+  if (data->native_family == gesher::socket_shared::kNativeUnix &&
+      data->native_type == gesher::socket_shared::kNativeStream && !HasSharedConnection(*description)) {
+    Address peer;
+    if (GetPeerName(s, &peer) < 0) return -1;
+  }
+  return 0;
+}
+
+struct ManagedIoCaller {
+  std::shared_ptr<SocketDescription>* description;
+  gesher::SocketFd* state;
+  std::shared_ptr<gesher::PreparedSocketSend>* send;
+  std::shared_ptr<gesher::PreparedSocketReceive>* receive;
+  std::vector<Buffer>* remaining;
+};
+
+void ReleaseManagedIoCaller(void* raw) {
+  auto& caller = *static_cast<ManagedIoCaller*>(raw);
+  if (caller.send != nullptr) caller.send->reset();
+  if (caller.receive != nullptr) caller.receive->reset();
+  if (caller.remaining != nullptr) std::vector<Buffer>().swap(*caller.remaining);
+  caller.state->description.reset();
+  caller.description->reset();
+}
+
+bool ManagedIoDeadline(Socket s, SocketDescription& description, bool writing, ULONGLONG* deadline) {
+  std::lock_guard<std::mutex> native(description.error_mutex);
+  if (description.native_closed || description.native_closing) return errno = EBADF, false;
+  int timeout = 0;
+  if (GetOption(s, writing ? Option::kSndTimeo : Option::kRcvTimeo, &timeout) < 0) return false;
+  *deadline = timeout > 0 ? DeadlineAfter(timeout) : ~ULONGLONG{0};
+  return true;
+}
+
+int WaitManagedIo(Socket s, const std::shared_ptr<SocketDescription>& description,
+                   bool writing, ULONGLONG deadline) {
+  int wait = 10;
+  if (deadline != ~ULONGLONG{0}) {
+    const int remaining = MillisUntil(deadline);
+    if (remaining == 0) return errno = EAGAIN, -1;
+    wait = std::min(wait, remaining);
+  }
+  PollEntry entry{s, writing ? kPollOut : kPollIn, 0, description};
+  return Poll(&entry, 1, wait) < 0 ? -1 : 0;
+}
+
+ptrdiff_t SendManagedSocket(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
+                            std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                            const std::vector<int>* descriptors, uint64_t limit) {
+  if (to != nullptr && !description->unix_seqpacket_pair.load())
+    return errno = description->unix_datagram_pair.load() ? EOPNOTSUPP : EISCONN, -1;
+  const bool nonblocking = dont_wait || description->nonblocking.load();
+  ULONGLONG deadline;
+  if (!ManagedIoDeadline(s, *description, true, &deadline)) return -1;
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::PreparedSocketSend> prepared;
+  const std::vector<int> empty;
+  if (gesher::PrepareSocketSend(state, buffers, count, flags,
+        descriptors != nullptr ? *descriptors : empty, limit, &prepared) < 0) return -1;
+  ptrdiff_t result = -1;
+  int error = 0;
+  ManagedIoCaller caller{&description, &state, &prepared, nullptr, nullptr};
+  pthread_cleanup_push(ReleaseManagedIoCaller, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    result = gesher::SendPreparedSocket(prepared);
+    error = errno;
+    if (result >= 0 || error != EAGAIN || nonblocking) break;
+    if (WaitManagedIo(s, description, true, deadline) < 0) { error = errno; break; }
+  }
+  pthread_cleanup_pop(0);
+  errno = error;
+  return result;
+}
+
+ptrdiff_t ReceiveManagedSocket(Socket s, Buffer* buffers, size_t count, int flags, Address* from,
+                               std::shared_ptr<SocketDescription>& description, bool dont_wait,
+                               int* result_flags, UnixCredentials* credentials, std::vector<int>* rights) {
+  const bool nonblocking = dont_wait || description->nonblocking.load();
+  const bool record = description->unix_datagram_pair.load();
+  const bool wait_all = !record && (flags & kMsgWaitAll) != 0 && (flags & kMsgPeek) == 0;
+  size_t total = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (buffers[i].len > static_cast<size_t>(PTRDIFF_MAX) - total) return errno = EINVAL, -1;
+    total += buffers[i].len;
+  }
+  ULONGLONG deadline;
+  if (!ManagedIoDeadline(s, *description, false, &deadline)) return -1;
+  gesher::SocketFd state;
+  state.socket = s;
+  state.description = description;
+  std::shared_ptr<gesher::PreparedSocketReceive> prepared;
+  if (gesher::PrepareSocketReceive(state, &prepared) < 0) return -1;
+  std::vector<Buffer> remaining;
+  if (count != 0) remaining.assign(buffers, buffers + count);
+  ptrdiff_t result = -1;
+  size_t got = 0;
+  int error = 0, output_flags = 0;
+  ManagedIoCaller caller{&description, &state, nullptr, &prepared, &remaining};
+  pthread_cleanup_push(ReleaseManagedIoCaller, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
+    bool boundary = false;
+    int attempt_flags = 0;
+    result = gesher::ReceivePreparedSocket(prepared, remaining.data(), remaining.size(), flags,
+                                           &attempt_flags, credentials, rights, &boundary);
+    error = errno;
+    output_flags |= attempt_flags;
+    if (result >= 0) {
+      got += static_cast<size_t>(result);
+      if (result == 0 || !wait_all || got >= total || boundary || nonblocking) break;
+      size_t skip = static_cast<size_t>(result);
+      for (Buffer& buffer : remaining) {
+        const size_t part = std::min(skip, buffer.len);
+        if (part != 0) buffer.data = static_cast<char*>(buffer.data) + part;
+        buffer.len -= part;
+        skip -= part;
+      }
+      continue;
+    }
+    if (error != EAGAIN || nonblocking) break;
+    if (description->unix_datagram_pair.load() && !description->unix_seqpacket_pair.load() &&
+        (gesher::socket_shared::Read(&description->shared->Data()->io_flags) &
+         gesher::socket_shared::kReadShutdown) != 0) {
+      // Linux's empty read-shut datagram endpoint returns EOF to a blocking
+      // reader; a nonblocking reader still gets EAGAIN. Queued records were
+      // given the first opportunity to return above.
+      result = 0;
+      break;
+    }
+    if (WaitManagedIo(s, description, false, deadline) < 0) { error = errno; break; }
+  }
+  pthread_cleanup_pop(0);
+  if (result_flags != nullptr) *result_flags = output_flags;
+  if ((result >= 0 || got != 0) && from != nullptr) *from = {Family::kUnix};
+  errno = error;
+  return got != 0 ? static_cast<ptrdiff_t>(got) : result;
+}
+}  // namespace
+
 // Progress for edge-triggered and exclusive epoll registrations.
 ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
                     std::shared_ptr<SocketDescription>& description, bool dont_wait,
-                    const RightsToken* rights) {
-  const ptrdiff_t sent = SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
+                    const RightsToken* rights, const std::vector<int>* descriptors, uint64_t limit) {
+  const int mode = SocketIoMode(s, description);
+  if (mode < 0) return -1;
+  const ptrdiff_t sent = mode != 0
+      ? SendManagedSocket(s, buffers, count, flags, to, description, dont_wait, descriptors, limit)
+      : descriptors != nullptr && !descriptors->empty() ? (errno = EOPNOTSUPP, -1)
+      : SendOwnedBody(s, buffers, count, flags, to, description, dont_wait, rights);
   if (description) {
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) total += buffers[i].len;
@@ -2932,8 +3346,14 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                     std::shared_ptr<SocketDescription>& description, bool dont_wait,
                     int* result_flags, UnixCredentials* credentials, RightsToken* rights,
                     std::vector<int>* stream_rights) {
-  const ptrdiff_t n = RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
-                                    result_flags, credentials, rights, stream_rights);
+  const int mode = SocketIoMode(s, description, true);
+  if (mode < 0) return -1;
+  if (mode != 0 && rights != nullptr) *rights = {};
+  const ptrdiff_t n = mode != 0
+      ? ReceiveManagedSocket(s, buffers, count, flags, from, description, dont_wait,
+                              result_flags, credentials, stream_rights)
+      : RecvOwnedBody(s, buffers, count, flags, from, description, dont_wait,
+                       result_flags, credentials, rights, stream_rights);
   if (n > 0 && (flags & kMsgPeek) == 0 && description) {
     description->edge_consumed.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
   }
@@ -3226,6 +3646,101 @@ void DrainWakeSocket(Socket s) {
 void CloseWakeSocket(Socket s) { closesocket(static_cast<SOCKET>(s)); }
 
 namespace {
+bool SharedPollSource(const SocketDescription& description, int events, bool* ready) {
+  if (!description.shared) return false;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<gesher::socket_shared::Phase>(gesher::socket_shared::Read(&data->phase));
+  const uint64_t io = gesher::socket_shared::Read(&data->io_flags);
+  *ready |= (io & gesher::socket_shared::kResetPending) != 0 ||
+      ((io & gesher::socket_shared::kReadShutdown) != 0 && (events & kPollIn) != 0) ||
+      (io & (gesher::socket_shared::kReadShutdown | gesher::socket_shared::kWriteShutdown)) ==
+          (gesher::socket_shared::kReadShutdown | gesher::socket_shared::kWriteShutdown);
+  const bool listener = gesher::socket_shared::Read(&data->role) ==
+      static_cast<uint64_t>(gesher::socket_shared::Role::kListener);
+  if (!listener && phase != gesher::socket_shared::Phase::kPreparing &&
+      phase != gesher::socket_shared::Phase::kConnecting && phase != gesher::socket_shared::Phase::kFailed &&
+      phase != gesher::socket_shared::Phase::kRetired) return false;
+  *ready |= (listener && gesher::socket_shared::Read(&data->pending_accepts) != 0 && (events & kPollIn) != 0) ||
+      phase == gesher::socket_shared::Phase::kFailed || phase == gesher::socket_shared::Phase::kRetired;
+  return true;
+}
+
+SHORT SharedPollEvents(Socket s, SocketDescription& description, SHORT native, int events,
+                        bool* handled, bool* suppressed) {
+  if (!description.shared) return native;
+  namespace shared = gesher::socket_shared;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<shared::Phase>(shared::Read(&data->phase));
+  if (shared::Read(&data->role) == static_cast<uint64_t>(shared::Role::kListener)) {
+    *handled = true;
+    return static_cast<SHORT>((shared::Read(&data->pending_accepts) != 0 ? POLLRDNORM : 0) |
+                              (phase == shared::Phase::kRetired ? POLLHUP : 0));
+  }
+  if (phase == shared::Phase::kPreparing || phase == shared::Phase::kConnecting) {
+    *handled = true;
+    return 0;
+  }
+  if (phase == shared::Phase::kFailed || phase == shared::Phase::kRetired) {
+    *handled = true;
+    return static_cast<SHORT>(POLLHUP | POLLWRNORM | (SharedConnectError(description, false) != 0 ? POLLERR : 0));
+  }
+  if (phase == shared::Phase::kUnmanaged) return native;
+  if (!description.unix_seqpacket_pair.load()) {
+    const uint64_t io = shared::Read(&data->io_flags);
+    if ((io & (shared::kReadShutdown | shared::kWriteShutdown | shared::kResetPending | shared::kResetConsumed)) == 0)
+      return native;
+    *handled = true;
+    if ((io & shared::kReadShutdown) != 0) native |= POLLRDNORM | kSeqpacketPollRdHup;
+    if ((io & (shared::kReadShutdown | shared::kWriteShutdown)) == (shared::kReadShutdown | shared::kWriteShutdown))
+      native |= POLLHUP;
+    if ((io & shared::kResetPending) != 0) native |= POLLERR;
+    else if ((io & shared::kResetConsumed) != 0) native &= ~POLLERR;
+    return native;
+  }
+  *handled = true;
+  SHORT result = native;
+  const uint64_t flags = shared::Read(&data->io_flags);
+  if ((flags & (shared::kReadShutdown | shared::kWriteShutdown)) ==
+          (shared::kReadShutdown | shared::kWriteShutdown) ||
+      (flags & (shared::kPeerReadShutdown | shared::kPeerEof)) ==
+          (shared::kPeerReadShutdown | shared::kPeerEof)) result |= POLLHUP;
+  else result &= ~POLLHUP;  // a native FIN alone is only the peer's write-half shutdown
+  if ((flags & shared::kTailPending) != 0) result &= ~POLLWRNORM;
+  bool eof = (flags & (shared::kReadShutdown | shared::kPeerEof | shared::kResetConsumed)) != 0;
+  if ((flags & shared::kResetPending) != 0) {
+    result |= POLLERR | POLLHUP | POLLRDNORM;
+    eof = true;
+  } else if ((flags & shared::kResetConsumed) != 0) {
+    result = static_cast<SHORT>((result & ~POLLERR) | POLLHUP | POLLRDNORM);
+  } else if (eof) result |= POLLRDNORM;
+  else {
+    // Readiness observes only a complete queued record. The native peek is
+    // nonblocking and never advances broker positions or claims descriptors.
+    UnixRecordHeader header{};
+    size_t length = 0;
+    switch (PeekHead(s, &header, &length)) {
+      case RecordHead::kRecord: result |= POLLRDNORM; break;
+      case RecordHead::kEnd:
+      case RecordHead::kEof: result |= POLLRDNORM; eof = true; break;
+      case RecordHead::kResetMarker:
+      case RecordHead::kReset:
+      case RecordHead::kBroken: result |= POLLERR | POLLHUP | POLLRDNORM; eof = true; break;
+      case RecordHead::kEmpty:
+      case RecordHead::kPartial:
+        if ((result & POLLRDNORM) != 0) *suppressed = true;
+        result &= ~POLLRDNORM;
+        break;
+      case RecordHead::kError: break;
+    }
+  }
+  if (eof) result |= kSeqpacketPollRdHup;
+  if ((result & POLLRDNORM) != 0 && (events & kPollIn) == 0) *suppressed = true;
+  return result;
+}
+
+}  // namespace
+
+namespace {
 // Winsock's WSAPOLLFD is itself named `struct pollfd` (a SOCKET-wide one),
 // as is gesher-base's (an int fd). std::vector members of either would share
 // mangled names, and the linker keeps one copy for both: a vector of the
@@ -3290,6 +3805,8 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
   bool has_netlink = false;
   bool has_netlink_ready = false;
   bool has_relay = false, has_relay_ready = false;
+  bool has_shared_source = false;
+  bool has_shared_ready = false;
   for (size_t i = 0; i < count; ++i) {
     if (HasLoopbackRelay(entries[i].description)) {
       has_relay = true;
@@ -3309,6 +3826,11 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
       std::lock_guard<std::mutex> lock(entries[i].description->error_mutex);
       owned_pending[i] = entries[i].description->connect_operation != nullptr;
       closed[i] = entries[i].description->native_closed || entries[i].description->native_closing;
+      if (SharedPollSource(*entries[i].description, entries[i].events, &has_shared_ready)) {
+        // Broker publication is authoritative for backlog and connect.
+        owned_pending[i] = true;
+        has_shared_source = true;
+      }
       has_owned_pending |= owned_pending[i];
     }
     fds[i].fd = static_cast<SOCKET>(entries[i].socket);
@@ -3322,11 +3844,16 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     if (entries[i].description && entries[i].description->native_nonblocking_datagram)
       fds[i].events |= POLLRDNORM;
     if (closed[i]) { fds[i].revents = POLLNVAL; continue; }
+    if (owned_pending[i] && entries[i].description && entries[i].description->shared) continue;
     // Windows gates failed-connect ERR/HUP on normal interest, even though
     // those errors are unconditional in Linux poll. Arm write interest only
     // for connecting, non-listening streams. Connected writable sockets and
     // unconnected datagrams must not cause an unrequested-write busy loop.
-    if ((fds[i].events & POLLWRNORM) == 0 || entries[i].description) {
+    // Broker-owned connect can leave this alias's provider name context
+    // stale. Its authoritative completion still uses native WSAPoll for
+    // actual data readiness; a stale name query must not synthesize HUP.
+    const bool shared_connected = entries[i].description && HasSharedConnection(*entries[i].description);
+    if (!shared_connected && ((fds[i].events & POLLWRNORM) == 0 || entries[i].description)) {
       int type = 0, accepting = 0, length = sizeof(type);
       if (Api().getsockopt(fds[i].fd, SOL_SOCKET, SO_TYPE,
                            reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM) {
@@ -3357,7 +3884,7 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
   }
   // Band-only WSAPoll never wakes for failed ConnectEx. Sample its owned
   // completion on the same bounded slices already used for mixed poll sources.
-  const int wait = (has_lifecycle_hup || has_netlink_ready || has_relay_ready)
+  const int wait = (has_lifecycle_hup || has_netlink_ready || has_relay_ready || has_shared_ready)
                        ? 0
                        : (has_owned_pending || has_netlink || has_relay) &&
                                  (timeout_ms < 0 || timeout_ms > 10)
@@ -3429,6 +3956,10 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     }
     for (size_t k = 0; k < active.size(); ++k) fds[active_index[k]].revents = active[k].revents;
   } else if (wait > 0) Sleep(static_cast<DWORD>(wait));
+  for (size_t i = 0; !has_shared_source && i < count; ++i)
+    has_shared_source = entries[i].description && entries[i].description->shared &&
+        (fds[i].revents & (POLLHUP | POLLERR)) != 0;
+  if (has_shared_source) gesher::RefreshSocketLifetimes();
   int ready = 0;
   bool suppressed_datagram_read = false;
   for (size_t i = 0; i < count; ++i) {
@@ -3448,7 +3979,12 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
       RefreshConnect(entries[i].description);
       auto& description = *entries[i].description;
       std::lock_guard<std::mutex> lock(description.error_mutex);
+      bool shared_handled = false;
+      if (!description.native_closed && !description.native_closing)
+        r = SharedPollEvents(entries[i].socket, description, r, entries[i].events,
+                              &shared_handled, &suppressed_datagram_read);
       if (description.native_closed || description.native_closing) r = POLLNVAL;
+      else if (shared_handled) {}
       else if (description.unix_seqpacket_pair.load())
         r = SeqpacketPollAdjust(entries[i].socket, description, r, entries[i].events, &suppressed_datagram_read);
       else if (description.native_nonblocking_datagram && (r & POLLRDNORM)) {

@@ -33,6 +33,7 @@ def section(source: str, begin: str, end: str) -> str:
 
 
 def generated(source: str) -> str:
+    canonical = 'bool TryCloseSocketHandles(' in source
     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
     # Network admission/endpoint publication is not Binder transaction/output
     # ownership. Its declarations now sit between the driver's globals. Keep
@@ -94,13 +95,15 @@ bool DispatchBufferFinish(Thread* thread, uint32_t op, In req, WireReply& reply)
 }
 }  // the unchanged production anonymous namespace
 '''.replace('@BODY@', body).replace('@FINISH_BODY@', finish_body)
-    production = core + io + dispatch + wrapper
+    native_close = section(source, 'bool CloseNativeSocket(HANDLE native) {', 'int32_t SocketError(') if canonical else ''
+    production = core + native_close + io + dispatch + wrapper
     anchor = '    bytes.insert(bytes.end(), b, b + n);'
     if production.count(anchor) != 1:
         raise RuntimeError('Production output accounting anchor changed')
     production = production.replace(anchor, '    accounting::Copy(n);\n' + anchor)
-    return (ROOT / 'tests/native/binder_output_ownership_test.cc.in').read_text().replace(
-        '@PRODUCTION@', production)
+    return ('#define BINDER_OUTPUT_CANONICAL ' + str(int(canonical)) + '\n' +
+            (ROOT / 'tests/native/binder_output_ownership_test.cc.in').read_text().replace(
+                '@PRODUCTION@', production))
 
 
 def main() -> None:
@@ -146,6 +149,8 @@ def main() -> None:
         if args.timing:
             command += ['-DBINDER_OUTPUT_COUNTING=0']
         command += [str(cpp), '-o', str(executable)]
+        if windows and 'bool TryCloseSocketHandles(' in source:
+            command += ['-lws2_32']
         print('binderd_sha256=' + hashlib.sha256(source.encode()).hexdigest(), flush=True)
         subprocess.run(command, check=True, timeout=120)
         receipt = {'source_ref': args.source_ref, 'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
@@ -183,7 +188,9 @@ def main() -> None:
                 mutant_cpp = folder / 'broker-output.cc'
                 mutant_cpp.write_text(generated(mutant))
                 mutant_exe = folder / executable.name
-                mutant_command = command[:-3] + [str(mutant_cpp), '-o', str(mutant_exe)]
+                mutant_command = command.copy()
+                mutant_command[mutant_command.index(str(cpp))] = str(mutant_cpp)
+                mutant_command[mutant_command.index(str(executable))] = str(mutant_exe)
                 subprocess.run(mutant_command, check=True, timeout=120)
                 result = subprocess.run([str(mutant_exe), 'gate'], capture_output=True, text=True, timeout=120)
                 (folder / 'result.log').write_text(result.stdout + result.stderr)

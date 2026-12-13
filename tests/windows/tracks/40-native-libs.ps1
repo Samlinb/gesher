@@ -235,11 +235,15 @@ Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and d
     Start-Sleep -Milliseconds 500
     $env:GESHER_BINDER = $device
     & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+    $withBrokerExit = $LASTEXITCODE
   } finally {
     Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
     Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
   }
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+  $withoutBrokerExit = $LASTEXITCODE
+  # Both runs must pass; the second run must not hide a broker-backed failure.
+  $global:LASTEXITCODE = if ($withBrokerExit -ne 0) { $withBrokerExit } else { $withoutBrokerExit }
 } @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
     'elf_load_test all passed')
 

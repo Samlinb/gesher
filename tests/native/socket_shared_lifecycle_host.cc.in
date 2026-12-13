@@ -1,0 +1,616 @@
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <pthread.h>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include "socket_internal.h"
+#include "socket_shared_wire.h"
+
+using DWORD = unsigned long;
+using ULONGLONG = unsigned long long;
+using SOCKET = uintptr_t;
+using HANDLE = void*;
+using SHORT = short;
+#define WINAPI
+constexpr DWORD ERROR_SUCCESS = 0;
+static DWORD last_error = 5;
+static int native_failures = 0, cap_failures = 0, native_closes = 0, old_drains = 0;
+static unsigned gates = 0, refreshes = 0;
+static uintptr_t next_cap = 100;
+static std::map<uintptr_t, bool> capabilities;
+static std::vector<std::string> events;
+static DWORD (*worker)(void*) = nullptr;
+static uint64_t now = 0;
+static int timeout_ms = 0, prepares = 0, sends = 0, receives = 0, polls = 0, live_prepared = 0;
+static int pin_captures = 0, live_pins = 0, connects = 0;
+static int native_modes = 0, native_peer_calls = 0, raw_sends = 0, raw_receives = 0;
+static int raw_shutdowns = 0, managed_shutdowns = 0, seqpacket_shutdowns = 0;
+static int capability_duplicate_failures = 0, pin_error = 0;
+static int shutdown_error = 0;
+static DWORD& wsa_error = last_error;
+static uintptr_t last_capability_source = 0, shutdown_socket = 0;
+static std::deque<int> shutdown_results;
+static bool shutdown_read = false, shutdown_write = false;
+struct ConnectStep { int error; bool managed = true; uint64_t phase = UINT64_MAX; };
+static std::deque<ConnectStep> connect_steps;
+static gesher::ws::SocketDescription* connect_target = nullptr;
+static std::atomic<bool> hold_poll{false}, entered_poll{false};
+static std::deque<ptrdiff_t> send_results;
+struct ReceiveStep { std::string bytes; int error = 0; bool boundary = false; int flags = 0; ptrdiff_t result = -2; };
+static std::deque<ReceiveStep> receive_steps;
+
+static DWORD GetLastError() { return last_error; }
+static void SetLastError(DWORD error) { last_error = error; }
+static HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(uintptr_t{1}); }
+static bool CloseHandle(HANDLE value) {
+  const uintptr_t number = reinterpret_cast<uintptr_t>(value);
+  if (number == 9) return true;
+  if (cap_failures != 0) { --cap_failures; events.push_back("cap-fail"); wsa_error = 10009; return false; }
+  if (capabilities.erase(number) != 1) std::abort();
+  events.push_back("cap-close");
+  return true;
+}
+static HANDLE CreateThread(void*, size_t, DWORD (*entry)(void*), void*, DWORD, void*) {
+  worker = entry;
+  return reinterpret_cast<HANDLE>(uintptr_t{9});
+}
+static void Sleep(DWORD milliseconds) { now += milliseconds; }
+static int closesocket(SOCKET socket) {
+  ++native_closes;
+  if (native_failures != 0) { --native_failures; events.push_back("native-fail"); wsa_error = 10035; return -1; }
+  (void)socket;
+  events.push_back("native-close");
+  return 0;
+}
+
+namespace gesher {
+@CAPABILITY_OWNER@
+int ErrnoFromWin32(DWORD) { return EIO; }
+void NetlinkClose(NetlinkState&) {}
+int RegisterSocket(const SocketFd&) { return 43; }
+void WakeEdgeWaiters() {}
+void RefreshSocketLifetimes() {
+  if (gates != 0) std::abort();
+  ++refreshes;
+  events.push_back("refresh");
+}
+namespace socket_shared {
+struct Linger { bool enabled; int32_t seconds; };
+class View {
+ public:
+  State data{};
+  State* Data() const { return const_cast<State*>(&data); }
+  uint64_t Flags() const { return Read(&data.flags); }
+  Linger GetLinger() const;
+  void SetLinger(bool enabled, int32_t seconds);
+ private:
+  State* state_ = &data;
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) { ++gates; }
+  ~Gate() { --gates; }
+  DWORD Error() const { return ERROR_SUCCESS; }
+};
+void RunAfterGates(void (*callback)()) { if (gates != 0) std::abort(); callback(); }
+DWORD DuplicateCapability(HANDLE source, HANDLE, HANDLE* out) {
+  events.push_back("cap-duplicate");
+  last_capability_source = reinterpret_cast<uintptr_t>(source);
+  if (capability_duplicate_failures) { --capability_duplicate_failures; return 5; }
+  if (capabilities.count(reinterpret_cast<uintptr_t>(source)) != 1) return 5;
+  *out = reinterpret_cast<HANDLE>(++next_cap);
+  capabilities[next_cap] = true;
+  return 0;
+}
+@LINGER@
+}  // namespace socket_shared
+
+struct PreparedSocketSend { PreparedSocketSend() { ++live_prepared; } ~PreparedSocketSend() { --live_prepared; } };
+struct PreparedSocketReceive { PreparedSocketReceive() { ++live_prepared; } ~PreparedSocketReceive() { --live_prepared; } };
+struct SocketTransferPin { SocketTransferPin() { ++live_pins; } ~SocketTransferPin() { --live_pins; } };
+int PinSocketTransfer(const SocketFd&, std::shared_ptr<SocketTransferPin>* out) {
+  ++pin_captures;
+  if (pin_error) return errno = pin_error, -1;
+  *out = std::make_shared<SocketTransferPin>(); return 0;
+}
+int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>&, bool read, bool write) {
+  if (gates != 0) std::abort();
+  ++managed_shutdowns; shutdown_read = read; shutdown_write = write;
+  const int error = shutdown_results.empty() ? 0 : shutdown_results.front();
+  if (!shutdown_results.empty()) shutdown_results.pop_front();
+  return error ? (errno = error, -1) : 0;
+}
+int ManagedSocketConnect(const std::shared_ptr<SocketTransferPin>&, const ws::Address&, bool* managed) {
+  ++connects;
+  const ConnectStep step = connect_steps.empty() ? ConnectStep{EAGAIN} : connect_steps.front();
+  if (!connect_steps.empty()) connect_steps.pop_front();
+  *managed = step.managed;
+  if (step.phase != UINT64_MAX && connect_target != nullptr)
+    socket_shared::Write(&connect_target->shared->Data()->phase, step.phase);
+  return step.error == 0 ? 0 : (errno = step.error, -1);
+}
+int PrepareSocketSend(const SocketFd&, const ws::Buffer*, size_t, int, const std::vector<int>&,
+                       uint64_t, std::shared_ptr<PreparedSocketSend>* out) {
+  ++prepares; *out = std::make_shared<PreparedSocketSend>(); return 0;
+}
+ptrdiff_t SendPreparedSocket(const std::shared_ptr<PreparedSocketSend>&) {
+  ++sends;
+  if (send_results.empty()) return errno = EAGAIN, -1;
+  const ptrdiff_t next = send_results.front(); send_results.pop_front();
+  return next >= 0 ? next : (errno = static_cast<int>(-next), -1);
+}
+int PrepareSocketReceive(const SocketFd&, std::shared_ptr<PreparedSocketReceive>* out) {
+  ++prepares; *out = std::make_shared<PreparedSocketReceive>(); return 0;
+}
+ptrdiff_t ReceivePreparedSocket(const std::shared_ptr<PreparedSocketReceive>&, ws::Buffer* buffers,
+                                size_t count, int, int* flags, ws::UnixCredentials*,
+                                std::vector<int>*, bool* boundary) {
+  ++receives;
+  if (receive_steps.empty()) return errno = EAGAIN, -1;
+  const auto step = receive_steps.front(); receive_steps.pop_front();
+  if (step.error != 0) return errno = step.error, -1;
+  size_t copied = 0;
+  for (size_t i = 0; i < count && copied < step.bytes.size(); ++i) {
+    const size_t bytes = std::min(buffers[i].len, step.bytes.size() - copied);
+    std::memcpy(buffers[i].data, step.bytes.data() + copied, bytes); copied += bytes;
+  }
+  *flags = step.flags; *boundary = step.boundary;
+  return step.result == -2 ? static_cast<ptrdiff_t>(copied) : step.result;
+}
+}  // namespace gesher
+
+// Loopback relays are never attached to these managed shared sockets; the
+// relay and datagram close paths have their own fixtures.
+namespace gesher::loopback_relay {
+class Client { public: void Close() { std::abort(); } };
+class DatagramClient { public: int CommitClose() { std::abort(); } void Close() { std::abort(); } };
+}
+namespace gesher::ws {
+namespace shared = gesher::socket_shared;
+constexpr SHORT POLLRDNORM = 1, POLLWRNORM = 2, POLLERR = 4, POLLHUP = 8;
+enum class RecordHead { kRecord, kEnd, kEof, kResetMarker, kReset, kBroken, kEmpty, kPartial, kError };
+static RecordHead peek_head = RecordHead::kRecord;
+struct UnixRecordHeader {};
+RecordHead PeekHead(Socket, UnixRecordHeader*, size_t*) { return peek_head; }
+int Fail() { return errno = EIO, -1; }
+int ErrnoFromWsa(int) { std::abort(); }
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->datagram_relay : nullptr;
+}
+std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->relay : nullptr;
+}
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
+void SeqpacketBeforeCloseImpl(Socket, SocketDescription&) { ++old_drains; }
+void UnixPairBeforeClose(Socket, SocketDescription& description) {
+  if (description.unix_stream_pair.load() || description.unix_datagram_pair.load() || description.unix_named_stream.load())
+    ++old_drains;
+}
+ULONGLONG DeadlineAfter(int milliseconds) { return now + milliseconds; }
+int MillisUntil(ULONGLONG deadline) { return now >= deadline ? 0 : static_cast<int>(deadline - now); }
+int GetOption(Socket, Option, int* out) { *out = timeout_ms; return 0; }
+int SetNonBlocking(Socket, bool) { ++native_modes; return 0; }
+int GetPeerName(Socket, Address*, const std::shared_ptr<SocketDescription>&) { ++native_peer_calls; return errno = ENOTCONN, -1; }
+int Shutdown(Socket socket, bool, bool, const std::shared_ptr<SocketDescription>&) {
+  ++raw_shutdowns; shutdown_socket = socket; events.push_back("shutdown");
+  if (shutdown_error) { wsa_error = 10054; errno = shutdown_error; return -1; }
+  return 0;
+}
+int UnixSeqpacketShutdown(Socket, SocketDescription&, bool, bool) { ++seqpacket_shutdowns; return 0; }
+int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*) {
+  ++polls; now += wait;
+  if (hold_poll.load()) {
+    entered_poll = true;
+    while (hold_poll.load()) std::this_thread::yield();
+  }
+  return 0;
+}
+@QUARANTINE@
+@CLOSE@
+@LEASE@
+@CONNECT_ERROR@
+@SHARED_CONNECTION@
+@SHARED_POLL@
+@IO_MODE@
+// glibc's C cleanup macro exposes setjmp to GCC. Cancellation leaves these
+// functions through pthread's cleanup chain; no clobbered local is resumed.
+// Windows production uses winpthreads and is independently compiled by Clang.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@MANAGED_IO@
+@AWAIT_CONNECT@
+@CONNECT@
+static ptrdiff_t SendOwnedBody(Socket, const Buffer*, size_t, int, const Address*,
+                               std::shared_ptr<SocketDescription>&, bool, const RightsToken*) {
+  ++raw_sends; return 1;
+}
+static ptrdiff_t RecvOwnedBody(Socket, Buffer*, size_t, int, Address*,
+                               std::shared_ptr<SocketDescription>&, bool, int*, UnixCredentials*,
+                               RightsToken*, std::vector<int>*) {
+  ++raw_receives; return 1;
+}
+@IO_ENTRY@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}  // namespace gesher::ws
+
+namespace ws = gesher::ws;
+namespace shared = gesher::socket_shared;
+using gesher::SocketFd;
+namespace public_socket {
+constexpr int SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2;
+SocketFd active;
+bool Lookup(int fd, SocketFd* out) {
+  if (fd != 1 || !active.description) { errno = EBADF; return false; }
+  *out = active;
+  return true;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@SHUTDOWN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}  // namespace public_socket
+@REGISTER_NEW@
+static int checks = 0, failures = 0;
+static void Check(const char* text, bool passed) {
+  ++checks; if (!passed) ++failures;
+  std::printf("%s: %s\n", text, passed ? "ok" : "FAIL");
+}
+static std::shared_ptr<ws::SocketDescription> Description(bool ownership = false) {
+  auto d = std::make_shared<ws::SocketDescription>();
+  d->shared = std::make_shared<shared::View>();
+  d->shared->data.broker.word[0] = 1;
+  d->shared->data.phase = static_cast<uint64_t>(shared::Phase::kConnected);
+  if (ownership) {
+    d->shared_capability = ++next_cap;
+    capabilities[next_cap] = true;
+  }
+  return d;
+}
+static void ResetIo() {
+  timeout_ms = prepares = sends = receives = polls = 0; now = 0;
+  pin_captures = connects = 0; connect_target = nullptr; connect_steps.clear();
+  send_results.clear(); receive_steps.clear();
+  if (live_prepared != 0) std::abort();
+}
+static void ResetControl() {
+  if (worker || live_pins) std::abort();
+  capability_duplicate_failures = pin_error = 0;
+  raw_shutdowns = managed_shutdowns = shutdown_error = native_failures = cap_failures = 0;
+  pin_captures = 0; last_capability_source = shutdown_socket = 0;
+  shutdown_results.clear(); events.clear();
+}
+static std::shared_ptr<ws::SocketDescription> BoundControlSource() {
+  auto d = Description(true);
+  auto* state = d->shared->Data();
+  state->native_family = shared::kNativeUnix;
+  state->native_type = shared::kNativeStream;
+  shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kBound));
+  shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kUnmanaged));
+  shared::Write(&state->io_flags, shared::kByteOnlyConnected);
+  public_socket::active = SocketFd{1, false, d};
+  return d;
+}
+static ptrdiff_t Receive(std::shared_ptr<ws::SocketDescription>& d, char* output, size_t size,
+                         int flags = 0, bool nonblocking = false, int* result_flags = nullptr) {
+  ws::Buffer buffer{output, size};
+  return ws::ReceiveManagedSocket(1, &buffer, 1, flags, nullptr, d, nonblocking,
+                                  result_flags, nullptr, nullptr);
+}
+
+int main() {
+  {
+    auto d = Description(true);
+    auto snapshot = d;
+    native_failures = 1; events.clear();
+    Check("native close failure retains ownership", ws::Close(1, d, true) == -1 &&
+          !d->native_closed && d->shared_capability != 0 && capabilities.size() == 1);
+    Check("failed canonical close performs no destructive legacy drain", old_drains == 0 && refreshes == 0);
+    Check("failed close schedules an automatic retry", worker != nullptr && d->failed_close_owner == d);
+    worker(nullptr); worker = nullptr;
+    Check("automatic retry closes native before capability and refresh", events ==
+          std::vector<std::string>{"native-fail", "native-close", "cap-close", "refresh"});
+    Check("metadata snapshot cannot retain native lifetime", snapshot->shared && d->native_closed &&
+          d->shared_capability == 0 && capabilities.empty() && !d->failed_close_owner);
+  }
+  {
+    auto d = Description(true); events.clear(); cap_failures = 1;
+    const int before = native_closes;
+    Check("capability close failure stays quarantined after native success",
+          ws::Close(1, d, true) == -1 && d->native_closed && d->shared_capability != 0);
+    worker(nullptr); worker = nullptr;
+    Check("capability retry never closes a recycled native number", native_closes == before + 1 &&
+          capabilities.empty() && d->shared_capability == 0);
+  }
+  {
+    auto d = Description(true);
+    ws::SocketOperationLease lease(d);
+    Check("active operation acquires a distinct capability", lease.Error() == 0 && capabilities.size() == 2);
+    ws::Close(1, d, true);
+    Check("native owner close leaves only active accounting lease", d->shared_capability == 0 && capabilities.size() == 1);
+    const auto before = refreshes;
+    lease.Reset();
+    Check("final accounting lease releases and refreshes after native close", capabilities.empty() && refreshes == before + 1);
+  }
+  {
+    auto d = Description(true);
+    ws::SocketOperationLease lease(d);
+    ws::Close(1, d, true);
+    const int before = native_closes;
+    cap_failures = 2;
+    lease.Reset();
+    Check("failed lease-capability close is retained for automatic retry", capabilities.size() == 1 && worker != nullptr);
+    worker(nullptr); worker = nullptr;
+    Check("lease retry releases section without closing any native number", capabilities.empty() && native_closes == before);
+  }
+  {
+    auto view = std::make_shared<shared::View>();
+    view->SetLinger(true, INT_MAX);
+    auto alias = view;
+    Check("shared linger retains exact INT_MAX", alias->GetLinger().enabled && alias->GetLinger().seconds == INT_MAX);
+    alias->SetLinger(false, 13);
+    Check("disabled shared linger retains earlier duration", !view->GetLinger().enabled && view->GetLinger().seconds == INT_MAX);
+    view->SetLinger(true, 0);
+    Check("later shared linger setter is visible to imported alias", alias->GetLinger().enabled && alias->GetLinger().seconds == 0);
+    ws::SharedSocketFlag first, second;
+    first.Bind(&view->data.flags, shared::kNamedStream); second.Bind(&view->data.flags, shared::kNamedStream);
+    second.store(true);
+    Check("pre-connect alias observes later named classification", first.load());
+  }
+  {
+    auto d = Description(); d->nonblocking.store(true); native_modes = 0;
+    Check("canonical adoption never reapplies a stale native mode snapshot",
+          RegisterNew(1, false, d) == 43 && native_modes == 0 && d->nonblocking.load());
+    Check("new native socket still normalizes its requested mode", RegisterNew(1, true) == 43 && native_modes == 1);
+  }
+  {
+    auto d = Description(true); auto* state = d->shared->Data();
+    state->native_family = shared::kNativeUnix;
+    state->native_type = shared::kNativeStream;
+    Check("completed shared endpoint overrides stale native peer inference", ws::HasSharedConnection(*d));
+    Check("managed completed endpoint selects broker I/O without native peer query",
+          ws::SocketIoMode(1, d) == 1 && native_peer_calls == 0);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kUnmanaged));
+    Check("unmanaged endpoint without completion proof keeps native peer validation",
+          !ws::HasSharedConnection(*d) && ws::SocketIoMode(1, d) == -1 && errno == ENOTCONN && native_peer_calls == 1);
+    shared::Write(&state->io_flags, shared::kByteOnlyConnected);
+    Check("positively associated byte-only endpoint uses actual native I/O without stale name query",
+          ws::HasSharedConnection(*d) && ws::SocketIoMode(1, d) == 0 && native_peer_calls == 1);
+    Check("blocking connect observes positive byte-only completion",
+          ws::AwaitSharedConnect(1, d, false) == 0);
+    Check("nonblocking byte-only submission preserves EINPROGRESS",
+          ws::AwaitSharedConnect(1, d, true) == -1 && errno == EINPROGRESS);
+    for (auto phase : {shared::Phase::kPreparing, shared::Phase::kConnecting,
+                       shared::Phase::kFailed, shared::Phase::kRetired}) {
+      shared::Write(&state->phase, static_cast<uint64_t>(phase));
+      Check("non-connected phase cannot inherit a stale byte-only completion flag", !ws::HasSharedConnection(*d));
+    }
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
+    d->native_closed = true;
+    Check("closed original handle does not become successful from retained shared completion",
+          ws::AwaitSharedConnect(1, d, false) == -1 && errno == EBADF &&
+          ws::SocketIoMode(1, d) == -1 && errno == EBADF);
+    d->native_closed = false;
+    shared::Write(&state->io_flags, 0);
+    shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kListener));
+    bool ready = false;
+    Check("managed listener uses shared empty backlog", ws::SharedPollSource(*d, ws::kPollIn, &ready) && !ready);
+    shared::Write(&state->pending_accepts, 1);
+    Check("dispatched accepted connection remains readable", ws::SharedPollSource(*d, ws::kPollIn, &ready) && ready);
+    ready = false;
+    Check("unrequested backlog read does not force readiness", ws::SharedPollSource(*d, ws::kPollOut, &ready) && !ready);
+    shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kClient));
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnecting));
+    bool handled = false, suppressed = false;
+    Check("pending shared connect suppresses premature native write", ws::SharedPollEvents(1, *d, ws::POLLWRNORM,
+          ws::kPollOut, &handled, &suppressed) == 0 && handled);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kFailed));
+    shared::Write(&state->connect_error, ECONNREFUSED);
+    Check("shared connect failure preserves its error token", (ws::SharedPollEvents(1, *d, 0,
+          ws::kPollOut, &handled, &suppressed) & ws::POLLERR) != 0);
+    Check("one alias consumes the connect error", ws::SharedConnectError(*d, true) == ECONNREFUSED &&
+          ws::SharedConnectError(*d, false) == 0);
+    const auto failed = ws::SharedPollEvents(1, *d, 0, ws::kPollOut, &handled, &suppressed);
+    Check("consumed connect error retains HUP but no error", (failed & ws::POLLHUP) != 0 && (failed & ws::POLLERR) == 0);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
+    Check("nonblocking pending submission stays EINPROGRESS after fast completion",
+          ws::AwaitSharedConnect(1, d, true) == -1 && errno == EINPROGRESS);
+    d->unix_seqpacket_pair = true;
+    shared::Write(&state->io_flags, shared::kTailPending); ws::peek_head = ws::RecordHead::kPartial;
+    const auto partial = ws::SharedPollEvents(1, *d, ws::POLLRDNORM | ws::POLLWRNORM,
+        ws::kPollIn | ws::kPollOut, &handled, &suppressed);
+    Check("partial record and pending tail suppress readiness", partial == 0 && suppressed);
+    shared::Write(&state->io_flags, shared::kResetPending);
+    Check("shared pending reset reports error and HUP", (ws::SharedPollEvents(1, *d, 0,
+          ws::kPollIn, &handled, &suppressed) & (ws::POLLERR | ws::POLLHUP)) == (ws::POLLERR | ws::POLLHUP));
+    shared::Write(&state->io_flags, shared::kResetConsumed);
+    Check("consumed shared reset leaves data or EOF readable", (ws::SharedPollEvents(1, *d, ws::POLLERR,
+          ws::kPollIn, &handled, &suppressed) & (ws::POLLERR | ws::POLLRDNORM)) == ws::POLLRDNORM);
+    shared::Write(&state->io_flags, shared::kPeerEof);
+    Check("peer write-half shutdown clears native FIN HUP", (ws::SharedPollEvents(1, *d, ws::POLLHUP,
+          ws::kPollIn, &handled, &suppressed) & ws::POLLHUP) == 0);
+    shared::Write(&state->io_flags, shared::kPeerEof | shared::kPeerReadShutdown);
+    Check("fully closed peer reports shared HUP", (ws::SharedPollEvents(1, *d, 0,
+          ws::kPollIn, &handled, &suppressed) & ws::POLLHUP) != 0);
+    shared::Write(&state->io_flags, shared::kReadShutdown);
+    ready = false;
+    ws::SharedPollSource(*d, ws::kPollIn, &ready);
+    Check("read shutdown wakes queued-data or EOF read", ready);
+    ws::peek_head = ws::RecordHead::kRecord;
+    Check("shared-name completion checks release their real capability", ws::Close(1, d) == 0);
+  }
+  {
+    ResetIo(); auto d = Description(true); auto* state = d->shared->Data();
+    state->native_family = shared::kNativeUnix;
+    state->native_type = shared::kNativeStream;
+    shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kBound));
+    public_socket::active = SocketFd{1, false, d};
+    char one = 'x'; ws::Buffer only{&one, 1};
+    for (auto phase : {shared::Phase::kPreparing, shared::Phase::kConnecting,
+                       shared::Phase::kFailed, shared::Phase::kRetired}) {
+      shared::Write(&state->phase, static_cast<uint64_t>(phase));
+      Check("pending or failed byte-only send never enters an unsupported descriptor transport",
+            ws::SendOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, 0) == -1 &&
+            errno == ENOTCONN && prepares == 0 && sends == 0 && raw_sends == 0);
+      Check("pending or failed byte-only receive cannot expose private association bytes",
+            ws::RecvOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, nullptr, nullptr) == -1 &&
+            errno == EINVAL && prepares == 0 && receives == 0 && raw_receives == 0);
+      Check("pending or failed byte-only shutdown cannot enter either transport before association",
+            public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == ENOTCONN &&
+            raw_shutdowns == 0 && managed_shutdowns == 0 && seqpacket_shutdowns == 0 && pin_captures == 0);
+    }
+    shared::Write(&state->io_flags, shared::kByteOnlyConnected);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kUnmanaged));
+    Check("a subsequent send reselects real native byte I/O after completed association",
+          ws::SendOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, 0) == 1 && raw_sends == 1 && prepares == 0);
+    Check("a subsequent receive reselects native transport without retrying a rights RPC",
+          ws::RecvOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, nullptr, nullptr) == 1 &&
+          raw_receives == 1 && prepares == 0);
+    Check("completed byte-only shutdown selects the authenticated owner RPC",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && raw_shutdowns == 0 &&
+          managed_shutdowns == 1 && seqpacket_shutdowns == 0 && pin_captures == 1 && live_pins == 0);
+    shared::Write(&state->flags, shared::kNamedStream);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
+    Check("named descriptor shutdown retains its broker protocol and releases the call pin",
+          public_socket::shutdown(1, public_socket::SHUT_RDWR) == 0 && raw_shutdowns == 0 &&
+          managed_shutdowns == 2 && pin_captures == 2 && live_pins == 0);
+    public_socket::active = {};
+    Check("transport selection releases its original capability", ws::Close(1, d) == 0);
+  }
+  for (const int how : {public_socket::SHUT_RD, public_socket::SHUT_WR, public_socket::SHUT_RDWR}) {
+    ResetControl(); auto d = BoundControlSource(); const auto cap = d->shared_capability;
+    Check("bound control pins the exact endpoint once and leaves native provider mode untouched",
+          public_socket::shutdown(1, how) == 0 && managed_shutdowns == 1 && raw_shutdowns == 0 &&
+          pin_captures == 1 && live_pins == 0 && d->shared_capability == cap && !d->native_closed &&
+          shutdown_read == (how != public_socket::SHUT_WR) && shutdown_write == (how != public_socket::SHUT_RD));
+    public_socket::active = {}; ws::Close(1, d);
+  }
+  {
+    ResetControl(); auto d = BoundControlSource(); pin_error = EMFILE;
+    Check("control pin acquisition failure performs neither a native call nor an RPC",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EMFILE &&
+          raw_shutdowns == 0 && managed_shutdowns == 0 && pin_captures == 1 && live_pins == 0);
+    public_socket::active = {}; ws::Close(1, d);
+  }
+  for (int error : {EIO, ECONNRESET, ENOTCONN, EAGAIN}) {
+    ResetControl(); auto d = BoundControlSource(); shutdown_results = {error, 0};
+    Check("definitive native failure or lost owner reply never replays shutdown",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == error &&
+          managed_shutdowns == 1 && raw_shutdowns == 0 && pin_captures == 1 && live_pins == 0 &&
+          shutdown_results.size() == 1);
+    public_socket::active = {}; ws::Close(1, d);
+  }
+  {
+    ResetControl(); auto d = BoundControlSource(); d->native_closed = true;
+    Check("a stale original description cannot acquire broker control ownership",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EBADF && pin_captures == 0);
+    d->native_closed = false;
+    shared::Write(&d->shared->Data()->role, static_cast<uint64_t>(shared::Role::kAccepted));
+    Check("already valid accepted provider contexts keep their ordinary native control path",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && managed_shutdowns == 0 && shutdown_socket == 1);
+    public_socket::active = {}; ws::Close(1, d);
+  }
+  char payload[] = "abcd"; ws::Buffer buffer{payload, 4};
+  {
+    ResetIo(); auto d = Description(); ws::Address address{}; bool managed = false;
+    connect_steps = {{EAGAIN}, {0}};
+    Check("blocking connect waits for real backlog admission with one pin",
+          ws::ConnectShared(1, address, d, &managed) == 0 && managed && connects == 2 &&
+          pin_captures == 1 && live_pins == 0 && now == 10);
+    ResetIo(); d->nonblocking.store(true); connect_steps = {{EAGAIN}, {0}};
+    Check("nonblocking connect returns backlog EAGAIN immediately", ws::ConnectShared(1, address, d, &managed) == -1 &&
+          errno == EAGAIN && connects == 1 && now == 0);
+    ResetIo(); d->nonblocking.store(false); timeout_ms = 7;
+    Check("backlog timeout remains EAGAIN on original deadline", ws::ConnectShared(1, address, d, &managed) == -1 &&
+          errno == EAGAIN && now == 7 && live_pins == 0);
+    ResetIo(); connect_steps = {{ECONNREFUSED}};
+    Check("definitive connect refusal is not retried", ws::ConnectShared(1, address, d, &managed) == -1 &&
+          errno == ECONNREFUSED && connects == 1);
+    ResetIo(); connect_steps = {{EIO, false}, {0}};
+    Check("lost connect reply cannot fall back or replay", ws::ConnectShared(1, address, d, &managed) == -1 &&
+          errno == EIO && connects == 1);
+    ResetIo(); connect_steps = {{0, false}};
+    Check("explicit unmanaged reply permits native fallback", ws::ConnectShared(1, address, d, &managed) == 0 && !managed);
+    ResetIo(); d = Description(true); connect_target = d.get(); timeout_ms = 15;
+    connect_steps = {{EAGAIN}, {EINPROGRESS, true, static_cast<uint64_t>(shared::Phase::kConnecting)}};
+    Check("backlog and pending connect share one finite deadline", ws::ConnectShared(1, address, d, &managed) == -1 &&
+          errno == EINPROGRESS && now == 15 && live_pins == 0);
+    ws::Close(1, d, true); connect_target = nullptr;
+  }
+  {
+    ResetIo(); auto d = Description(); send_results = {-EAGAIN, 3};
+    Check("blocking send retries one immutable prepared request", ws::SendManagedSocket(1, &buffer, 1, 0, nullptr, d, false, nullptr, 100) == 3 &&
+          prepares == 1 && sends == 2 && polls == 1 && live_prepared == 0);
+    ResetIo(); send_results = {-EIO, 4};
+    Check("lost send reply is never replayed", ws::SendManagedSocket(1, &buffer, 1, 0, nullptr, d, false, nullptr, 100) == -1 &&
+          errno == EIO && sends == 1 && polls == 0);
+    ResetIo(); send_results = {-EAGAIN, 4};
+    Check("nonblocking send does not wait", ws::SendManagedSocket(1, &buffer, 1, 0, nullptr, d, true, nullptr, 100) == -1 &&
+          errno == EAGAIN && sends == 1 && polls == 0);
+    ResetIo(); timeout_ms = 7;
+    Check("send timeout preserves original finite deadline", ws::SendManagedSocket(1, &buffer, 1, 0, nullptr, d, false, nullptr, 100) == -1 &&
+          errno == EAGAIN && now == 7 && polls == 1);
+  }
+  {
+    ResetIo(); auto d = Description(); char output[8]{};
+    receive_steps = {{"ab"}, {"", EAGAIN}, {"cd", 0, true}, {"ef"}};
+    Check("WAITALL joins earlier bytes and stops at descriptor boundary", Receive(d, output, 6, ws::kMsgWaitAll) == 4 &&
+          std::string(output, 4) == "abcd" && receives == 3 && polls == 1 && prepares == 1);
+    ResetIo(); receive_steps = {{"ab"}, {"cd"}};
+    Check("peek does not duplicate bytes through WAITALL retry", Receive(d, output, 4, ws::kMsgWaitAll | ws::kMsgPeek) == 2 && receives == 1);
+    ResetIo(); timeout_ms = 6; receive_steps = {{"ab"}};
+    Check("WAITALL timeout returns committed partial bytes", Receive(d, output, 4, ws::kMsgWaitAll) == 2 && now == 6);
+    ResetIo(); receive_steps = {{"", EIO}, {"cd"}};
+    Check("lost receive reply is never replayed", Receive(d, output, 4) == -1 && errno == EIO && receives == 1);
+    ResetIo(); d->unix_datagram_pair = true;
+    receive_steps = {{"ab", 0, false, ws::kMsgTrunc, 9}}; int flags = 0;
+    Check("datagram MSG_TRUNC preserves full result and returned flags",
+          Receive(d, output, 2, ws::kMsgTrunc, false, &flags) == 9 && flags == ws::kMsgTrunc && receives == 1);
+    ResetIo(); d->shared->data.io_flags = shared::kReadShutdown; receive_steps = {{"q"}};
+    Check("datagram read shutdown retains queued records", Receive(d, output, 2) == 1 && output[0] == 'q');
+    Check("empty blocking read-shut datagram returns EOF", Receive(d, output, 2) == 0 && polls == 0);
+    Check("empty nonblocking read-shut datagram retains EAGAIN", Receive(d, output, 2, 0, true) == -1 && errno == EAGAIN);
+    d->shared->data.io_flags = 0;
+    ResetIo(); d->unix_datagram_pair = false; receive_steps = {{"ab"}, {"cd"}};
+    Check("nonblocking WAITALL returns available partial bytes", Receive(d, output, 4, ws::kMsgWaitAll, true) == 2 && polls == 0);
+  }
+  {
+    ResetIo(); auto d = Description(); hold_poll = true; entered_poll = false;
+    auto entry = [](void* raw) -> void* {
+      auto& d = *static_cast<std::shared_ptr<ws::SocketDescription>*>(raw);
+      char byte = 0; ws::Buffer b{&byte, 1};
+      ws::SendManagedSocket(1, &b, 1, 0, nullptr, d, false, nullptr, 100);
+      return nullptr;
+    };
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, entry, &d) != 0) std::abort();
+    while (!entered_poll.load()) std::this_thread::yield();
+    pthread_cancel(thread); hold_poll = false;
+    void* result = nullptr; pthread_join(thread, &result);
+    Check("cancellation releases prepared ownership and caller snapshot", result == PTHREAD_CANCELED &&
+          live_prepared == 0 && !d);
+  }
+  Check("all native capabilities released", capabilities.empty());
+  std::printf("shared socket lifecycle: %d checks, %d failures\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

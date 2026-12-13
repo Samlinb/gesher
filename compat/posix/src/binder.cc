@@ -348,9 +348,10 @@ void CloseThreadPipe(BinderFile* file) {
 // fd's union), binderd duplicates it into the receiving process
 // (DuplicateHandle). That staging handle remains broker-owned; the receiver
 // duplicates it again and adopts only its distinct local copy. A socket's fd
-// (open on NUL) travels as its SOCKET handle, and its description's state in
-// pad_flags and the high 32 bits of the object's cookie (TransferSocket's low
-// and high 32 bits, ADR 0088 phase 3). binderd copies an fd object's cookie
+// (open on NUL) travels as its SOCKET handle. A canonical Unix description
+// also carries a section in the side table and its anonymous gate in
+// pad_flags and the high 32 bits of the object's cookie. Legacy sockets use
+// those bits for their metadata (ADR 0088 phase 3). binderd copies an fd object's cookie
 // unchanged; its low 32 bits keep libbinder's value (the sender's ownership
 // flag), which the receiver gets back as sent. A completed native fence
 // travels as its read-only completion event (kNativeFenceFileDescription), with
@@ -377,14 +378,25 @@ void ForEachFdObject(uint8_t* data, size_t data_size, const void* offsets, size_
 
 bool SendFds(uint8_t* data, size_t data_size, const void* offsets, size_t offsets_size,
              std::vector<wire::FileDescription>* descriptions,
-             std::vector<DescriptorSnapshotPtr>* pins) {
+             std::vector<std::shared_ptr<void>>* pins) {
   bool ok = true;
   ForEachFdObject(data, data_size, offsets, offsets_size, [&](uint64_t offset, binder_fd_object& obj) {
     if (!ok) { obj.pad_binder = 0; return; }
     const int fd = static_cast<int>(obj.fd);
-    uintptr_t socket = 0;
-    uint64_t metadata = 0;
     DescriptorSnapshotPtr snapshot;
+    std::shared_ptr<SocketTransferPin> socket_pin;
+    const int captured = CaptureSocketTransfer(fd, &socket_pin);
+    if (captured < 0) { ok = false; obj.pad_binder = 0; return; }
+    if (captured != 0) {
+      // Capture the native and its lifetime capability together, without
+      // nesting the descriptor-table transaction with a socket operation.
+      obj.pad_flags = static_cast<__u32>(socket_pin->metadata);
+      obj.cookie = (obj.cookie & 0xffffffffu) | (socket_pin->metadata & 0xffffffff00000000ull);
+      obj.pad_binder = socket_pin->socket;
+      descriptions->push_back({offset, socket_pin->shared, wire::kSocketFileDescription, 0});
+      pins->push_back(std::move(socket_pin));
+      return;
+    }
     {
       record_locks::DescriptorGuard guard;
       SocketFd socket_state;
@@ -406,20 +418,6 @@ bool SendFds(uint8_t* data, size_t data_size, const void* offsets, size_t offset
         obj.pad_flags = static_cast<__u32>(fence_metadata);
         obj.pad_binder = reinterpret_cast<uintptr_t>(pin->handle);
         descriptions->push_back({offset, 0, wire::kNativeFenceFileDescription, 0});
-        pins->push_back(std::move(pin));
-        return;
-      }
-      if (TransferSocket(fd, &socket, &metadata)) {
-        // Keep the actual socket alive until the broker consumes this stream.
-        auto pin = std::make_shared<DescriptorSnapshot>();
-        if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(socket),
-                             GetCurrentProcess(), &pin->handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-          ok = false; obj.pad_binder = 0; return;
-        }
-        obj.pad_flags = static_cast<__u32>(metadata);
-        obj.cookie = (obj.cookie & 0xffffffffu) | (metadata & 0xffffffff00000000ull);
-        obj.pad_binder = reinterpret_cast<uintptr_t>(pin->handle);
-        descriptions->push_back({offset, 0, wire::kSocketFileDescription, 0});
         pins->push_back(std::move(pin));
         return;
       }
@@ -446,12 +444,33 @@ bool ReceiveFds(uint8_t* data, size_t data_size, const void* offsets, size_t off
     HANDLE staging = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(obj.pad_binder));
     HANDLE owned = nullptr, shared = nullptr,gate=nullptr;
     int fd = -1;
-    if (DuplicateHandle(GetCurrentProcess(), staging, GetCurrentProcess(), &owned,
-                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
-      if (description.kind == wire::kSocketFileDescription) {
-        fd = AdoptSocket(reinterpret_cast<uintptr_t>(owned),
-                         uint64_t{obj.pad_flags} | (obj.cookie & 0xffffffff00000000ull));
-      } else if (description.kind == wire::kNativeFenceFileDescription) {
+    if (description.kind == wire::kSocketFileDescription) {
+      SocketCapabilityOwner capability;
+      uint64_t metadata = uint64_t{obj.pad_flags} | (obj.cookie & 0xffffffff00000000ull);
+      bool admitted = true;
+      if (description.shared_handle != 0) {
+        // Staging remains broker-owned through kFinishBuffer. Acquire our
+        // counted capability before the native socket, so process death at
+        // any step cannot leave an uncounted endpoint alive.
+        HANDLE shared_staging = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(description.shared_handle));
+        HANDLE gate_staging = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(metadata));
+        admitted = DuplicateHandle(GetCurrentProcess(), shared_staging, GetCurrentProcess(), &capability.section,
+                                   0, FALSE, DUPLICATE_SAME_ACCESS) &&
+                   DuplicateHandle(GetCurrentProcess(), gate_staging, GetCurrentProcess(), &capability.gate,
+                                   0, FALSE, DUPLICATE_SAME_ACCESS);
+        metadata = reinterpret_cast<uintptr_t>(capability.gate);
+      }
+      if (admitted && DuplicateHandle(GetCurrentProcess(), staging, GetCurrentProcess(), &owned,
+                                      0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        // Consumes the native, section and gate on both success and failure.
+        const auto section = reinterpret_cast<uintptr_t>(capability.section);
+        capability.Release();
+        fd = AdoptSocket(reinterpret_cast<uintptr_t>(owned), metadata,
+                         section);
+      }
+    } else if (DuplicateHandle(GetCurrentProcess(), staging, GetCurrentProcess(), &owned,
+                                0, FALSE, DUPLICATE_SAME_ACCESS)) {
+      if (description.kind == wire::kNativeFenceFileDescription) {
         // Consumes the handle; admits only an immutable signaled completion event.
         fd = AdoptNativeFence(owned, obj.pad_flags);
       } else if (description.kind == wire::kApplicationSharedMemoryDescription) {
@@ -560,7 +579,7 @@ int WriteRead(const std::shared_ptr<BinderFile>& file, binder_write_read* bwr) {
   if (pipe == INVALID_HANDLE_VALUE) return -1;
 
   Message m;
-  std::vector<DescriptorSnapshotPtr> outbound_fds;
+  std::vector<std::shared_ptr<void>> outbound_fds;
   m.Put<uint32_t>(wire::kWriteRead);
   uint64_t read_size = bwr->read_size > bwr->read_consumed ? bwr->read_size - bwr->read_consumed : 0;
   m.Put<uint64_t>(read_size);

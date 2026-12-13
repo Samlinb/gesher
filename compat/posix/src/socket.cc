@@ -27,6 +27,7 @@
 #include "linux_socket.h"
 #include "netlink_internal.h"
 #include "socket_internal.h"
+#include "socket_shared.h"
 #include "record_lock_descriptors.h"
 #include "../../binder/brokered_network.h"
 
@@ -53,12 +54,15 @@ bool Lookup(int fd, SocketFd* state) {
   return false;
 }
 
-int RegisterNew(ws::Socket s, bool nonblocking, bool relay_eligible = true) {
-  // accept does not inherit O_NONBLOCK on Linux. Normalize both directions
-  // before publishing the new open description and its shared status flag.
-  if (ws::SetNonBlocking(s, nonblocking) < 0) {
+int RegisterNew(ws::Socket s, bool nonblocking,
+                const std::shared_ptr<ws::SocketDescription>& description = {},
+                bool relay_eligible = true) {
+  // A fresh accept does not inherit O_NONBLOCK on Linux. An imported canonical
+  // endpoint already shares its native mode with every holder; replaying a
+  // stale option snapshot here would overwrite a concurrent alias setter.
+  if (!description && ws::SetNonBlocking(s, nonblocking) < 0) {
     int saved = errno;
-    ws::Close(s);
+    ws::Close(s, description, true);
     errno = saved;
     return -1;
   }
@@ -66,7 +70,14 @@ int RegisterNew(ws::Socket s, bool nonblocking, bool relay_eligible = true) {
   state.socket = s;
   state.initial_nonblocking = nonblocking;
   state.initial_relay_eligible = relay_eligible;
-  return gesher::RegisterSocket(state);
+  state.description = description;
+  const int fd = gesher::RegisterSocket(state);
+  if (fd < 0 && description) {
+    const int saved = errno;
+    ws::Close(s, description, true);
+    errno = saved;
+  }
+  return fd;
 }
 
 // An end of an AF_UNIX SOCK_SEQPACKET pair (N44): natively nonblocking for
@@ -124,12 +135,26 @@ void ReleaseCanceledConnectReferences(void* raw) {
   caller.state->description.reset();
 }
 
+struct SharedCallerReferences {
+  SocketFd* state;
+  ws::SocketOperationLease* lease;
+};
+void ReleaseSharedCaller(void* raw) {
+  auto& caller = *static_cast<SharedCallerReferences*>(raw);
+  caller.lease->Reset();
+  caller.state->description.reset();
+}
+
+void ReleaseSocketControlCaller(void* raw) {
+  static_cast<SocketFd*>(raw)->description.reset();
+}
+
 constexpr int kTypeFlags = SOCK_NONBLOCK | SOCK_CLOEXEC;
 
 // An AF_UNIX name is a path (path.cc): the names under /dev and /proc are
 // not files on Windows. Abstract names (a leading NUL) pass unchanged, and
 // Winsock rejects them.
-bool MapUnixPath(ws::Address* address, bool binding) {
+bool MapUnixPath(ws::Address* address, bool binding, bool absolute = false) {
   if (address->family != ws::Family::kUnix || address->data_len == 0 || address->data[0] == 0) {
     return true;
   }
@@ -137,23 +162,60 @@ bool MapUnixPath(ws::Address* address, bool binding) {
   std::string path(name, strnlen(name, address->data_len));
   std::wstring windows;
   switch (gesher::MapPath(path.c_str(), &windows)) {
-    case gesher::PathKind::kFile:
-      if (!gesher::CheckExternalStorageAccess(
-              windows, binding ? gesher::AccessKind::kWrite : gesher::AccessKind::kRead)) {
-        return false;
-      }
-      break;
+    case gesher::PathKind::kFile: break;
     case gesher::PathKind::kMissing:
       return errno = ENOENT, false;
     default:
       return errno = binding ? EADDRINUSE : ECONNREFUSED, false;
   }
+  if (absolute) {
+    // A broker has a different process cwd. Resolve in the caller before
+    // handing the native pathname to it; never change the broker's cwd.
+    const DWORD needed = GetFullPathNameW(windows.c_str(), 0, nullptr, nullptr);
+    if (!needed) return gesher::FailWithLastError(), false;
+    std::wstring full(needed, L'\0');
+    const DWORD length = GetFullPathNameW(windows.c_str(), needed, full.data(), nullptr);
+    if (!length) return gesher::FailWithLastError(), false;
+    if (length >= needed) return errno = ENAMETOOLONG, false;
+    full.resize(length);
+    windows = std::move(full);
+  }
+  if (!gesher::CheckExternalStorageAccess(
+          windows, binding ? gesher::AccessKind::kWrite : gesher::AccessKind::kRead)) return false;
   std::string mapped = gesher::Narrow(windows.c_str());
   if (mapped.size() >= sizeof(sockaddr_un::sun_path)) return errno = ENAMETOOLONG, false;
   memset(address->data, 0, sizeof(address->data));
   memcpy(address->data, mapped.data(), mapped.size());
-  if (address->data_len < mapped.size() + 1) address->data_len = mapped.size() + 1;
+  address->data_len = mapped.size() + 1;
   return true;
+}
+
+// 1 supplies a canonical name, 0 permits native fallback, -1 is a definitive
+// error. A broker operation can update the shared endpoint while a caller's
+// duplicated Winsock provider context still reports unbound/unconnected.
+int SharedUnixName(const std::shared_ptr<gesher::socket_shared::View>& view, bool peer,
+                    ws::Address* address) {
+  namespace shared = gesher::socket_shared;
+  if (!view || view->Data()->native_family != shared::kNativeUnix) return 0;
+  gesher::socket_shared::Gate gate(view);
+  if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
+  const auto* state = view->Data();
+  if (peer) {
+    const auto phase = static_cast<shared::Phase>(shared::Read(&state->phase));
+    const bool byte_only_connected = phase == shared::Phase::kUnmanaged &&
+        (shared::Read(&state->io_flags) & shared::kByteOnlyConnected) != 0;
+    // The listener's proposed name is recorded before native connect. It
+    // becomes a peer only after the actual connection has been established.
+    if (phase != shared::Phase::kConnected && !byte_only_connected)
+      return phase == shared::Phase::kUnmanaged ? 0 : (errno = ENOTCONN, -1);
+  }
+  const uint64_t encoded = gesher::socket_shared::Read(peer ? &state->peer_name_size : &state->local_name_size);
+  if (!encoded) return 0;
+  if (encoded > sizeof(state->local_name) + 1) return errno = EIO, -1;
+  *address = {ws::Family::kUnix};
+  address->data_len = static_cast<size_t>(encoded - 1);
+  if (address->data_len) memcpy(address->data, peer ? state->peer_name : state->local_name, address->data_len);
+  return 1;
 }
 
 // An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
@@ -169,49 +231,8 @@ bool IsUnixPairEnd(const ws::SocketDescription& description) {
 // one handle of the end (another process's, the descriptor broker's) linger
 // or reset the connection for every holder.
 bool RecordsLinger(const ws::SocketDescription& description) {
-  return IsUnixPairEnd(description) || description.unix_named_stream.load();
-}
-
-// SCM_RIGHTS on a named AF_UNIX stream connection (ADR 0088, N43): before a
-// client connects to a pathname, Gesher binds it to a hidden name of its own
-// (the broker's prefix and random digits), unless the application bound it
-// already. The connection then has a name at both ends (the client's own
-// name, the server's peer name) by which the broker gives both ends their
-// slots (kRightsNamed). Linux's client stays unnamed: Gesher reports the
-// hidden name as an unnamed address. False if no hidden name was bound.
-bool BindHiddenName(const SocketFd& state, const ws::Address& address, ws::Address* hidden) {
-  if (address.family != ws::Family::kUnix || address.data_len == 0 || address.data[0] == 0) return false;
-  const ws::SocketDescription& d = *state.description;
-  if (d.provider != ws::Provider::kOther || d.unix_named_stream.load() || IsUnixPairEnd(d)) return false;
-  const int saved = errno;
-  int type = 0;
-  ws::Address self;
-  const bool unbound = ws::GetSockName(state.socket, &self) < 0 || self.family != ws::Family::kUnix ||
-                       self.data_len == 0 || self.data[0] == 0;
-  const bool bound = ws::GetOption(state.socket, ws::Option::kType, &type) == 0 &&
-                     static_cast<ws::Type>(type) == ws::Type::kStream &&
-                     unbound && gesher::UnixRightsAvailable() && gesher::NewHiddenName(hidden) &&
-                     ws::Bind(state.socket, *hidden) == 0;
-  errno = saved;
-  return bound;
-}
-
-// An end of a named connection whose client bound a hidden name: a SO_LINGER
-// set natively before (on the socket, or the listener it was accepted from)
-// moves into its description (RecordsLinger); once connected, its slots,
-// so that its positions count from the first byte.
-void StartNamedStream(const SocketFd& state, bool connected = true) {
-  const int saved = errno;
-  ws::SocketDescription& d = *state.description;
-  d.unix_named_stream.store(true);
-  bool on = false;
-  int seconds = 0;
-  if (ws::GetLinger(state.socket, &on, &seconds) == 0 && on && ws::SetLinger(state.socket, false, 0) == 0) {
-    d.unix_linger.store(seconds < 0 ? 1 : seconds == INT_MAX ? INT_MAX : seconds + 1);
-  }
-  uint32_t local, peer;
-  if (connected) ws::StreamSlots(state.socket, d, &local, &peer);
-  errno = saved;
+  return (description.shared && (description.shared->Flags() & gesher::socket_shared::kVirtualLinger) != 0) ||
+         IsUnixPairEnd(description) || description.unix_named_stream.load();
 }
 
 }  // namespace
@@ -230,7 +251,10 @@ int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserve
     return gesher::NetlinkConnect(*state.description->netlink, raw, length);
   }
   ws::Address address;
-  if (!ToAddress(static_cast<const sockaddr*>(raw), length, &address) || !MapUnixPath(&address, false)) return -1;
+  if (!ToAddress(static_cast<const sockaddr*>(raw), length, &address)) return -1;
+  const bool managed_unix = state.description->shared && address.family == ws::Family::kUnix &&
+      address.data_len != 0 && address.data[0] != 0 && gesher::ManagedUnixAvailable();
+  if (!MapUnixPath(&address, false, managed_unix)) return -1;
   if (ws::HasDatagramRelay(state.description)) {
     int result, error;
     std::shared_ptr<ws::ConnectOperation> unused;
@@ -277,6 +301,15 @@ int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserve
       errno = saved;
       return result;
     }
+  }
+  if (managed_unix) {
+    if (observer != nullptr) return errno = EOPNOTSUPP, -1;
+    bool managed = false;
+    const int result = ws::ConnectShared(state.socket, address, state.description, &managed);
+    if (managed || result < 0) {
+      return result;
+    }
+    // External native listener: continue without an untracked hidden bind.
   }
   if (state.description->provider == ws::Provider::kNativeIpv4Tcp && address.family == ws::Family::kInet) {
     std::shared_ptr<ws::ConnectOperation> operation;
@@ -332,21 +365,8 @@ int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserve
     auto& o = *static_cast<Observation*>(raw);
     o.observer(o.socket, -2, 0, o.context);  // immutable private pre-native dependency
   };
-  ws::Address hidden;
-  const bool named = BindHiddenName(state, address, &hidden);
   const int result = ws::ConnectLegacy(state.socket, address, state.description, observer ? before : nullptr, &observation);
   const int saved = errno;
-  if (named) {
-    // Connected (or connecting): a named stream end, its slots asked now or
-    // on its first use. Refused: the hidden name goes.
-    if (result == 0) {
-      StartNamedStream(state);
-    } else if (saved == EINPROGRESS || saved == EALREADY || saved == EINTR) {
-      StartNamedStream(state, false);
-    } else {
-      gesher::RemoveHiddenName(hidden);
-    }
-  }
   {
     std::lock_guard<std::mutex> lock(state.description->error_mutex);
     state.description->legacy_connect_active = false;
@@ -565,19 +585,25 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
       end.description->unix_datagram_pair.store(ws_type == ws::Type::kDgram || seqpacket);
       end.description->unix_stream_pair.store(ws_type == ws::Type::kStream && !seqpacket);
       end.description->unix_seqpacket_pair.store(seqpacket);
-      // A stream pair's ends start at stream position 0 (binder_wire.h): their
-      // loopback ports are this connection's while it lives.
-      uint32_t local, peer;
-      const int saved = errno;
       if (protected_pair) {
         if (ws::AttachLocalRelay(end.socket, end.description, false) < 0) {
           const int error = errno; close(fd_a); close(fd_b); return errno = error, -1;
         }
-      } else if (ws_type == ws::Type::kStream && !seqpacket &&
-          ws::StreamSlots(end.socket, *end.description, &local, &peer)) {
-        gesher::StartStream(static_cast<uint16_t>(local));
+      } else if (!ws::InitializeSharedSocket(end.socket, *end.description, true)) {
+        const int saved = errno;
+        close(fd_a);
+        close(fd_b);
+        return errno = saved, -1;
       }
-      errno = saved;
+    }
+    SocketFd first, second;
+    if (!protected_pair && gesher::UnixRightsAvailable() &&
+        (!gesher::LookupSocket(fd_a, &first) || !gesher::LookupSocket(fd_b, &second) ||
+         gesher::RegisterSharedSocketPair(first, second) < 0)) {
+      const int saved = errno;
+      close(fd_a);
+      close(fd_b);
+      return errno = saved, -1;
     }
   }
   fds[0] = fd_a;
@@ -592,8 +618,18 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
     return gesher::NetlinkBind(*state.description->netlink, addr, len);
   }
   ws::Address address;
-  if (!ToAddress(addr, len, &address) || !MapUnixPath(&address, true)) {
-    return -1;
+  if (!ToAddress(addr, len, &address)) return -1;
+  const ws::Address public_name = address;
+  const bool managed_unix = state.description->shared && address.family == ws::Family::kUnix &&
+      state.description->shared->Data()->native_type == gesher::socket_shared::kNativeStream &&
+      address.data_len != 0 && address.data[0] != 0 && gesher::ManagedUnixAvailable();
+  if (!MapUnixPath(&address, true, managed_unix)) return -1;
+  if (managed_unix) {
+    int result;
+    pthread_cleanup_push(ReleaseSocketControlCaller, &state);
+    result = gesher::ManagedSocketBind(state, address, public_name);
+    pthread_cleanup_pop(0);
+    return result;
   }
   if (ws::HasDatagramRelay(state.description)) return ws::DatagramBind(address, state.description);
   if (state.description->provider == ws::Provider::kOther) return ws::Bind(state.socket, address);
@@ -610,6 +646,15 @@ int listen(int fd, int backlog) {
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
   if (ws::HasDatagramRelay(state.description)) return ws::RetainedListen(backlog, state.description);
+  if (state.description->shared &&
+      state.description->shared->Data()->native_family == gesher::socket_shared::kNativeUnix &&
+      gesher::ManagedUnixAvailable()) {
+    int result;
+    pthread_cleanup_push(ReleaseSocketControlCaller, &state);
+    result = gesher::ManagedSocketListen(state, backlog);
+    pthread_cleanup_pop(0);
+    return result;
+  }
   if (state.description->provider == ws::Provider::kOther) return ws::Listen(state.socket, backlog);
   if (!BeginControl(fd, state)) return -1;
   return EndControl(state, ws::Listen(state.socket, backlog, state.description));
@@ -620,6 +665,50 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
+  if (state.description->shared &&
+      gesher::socket_shared::Read(&state.description->shared->Data()->role) ==
+          static_cast<uint64_t>(gesher::socket_shared::Role::kListener)) {
+    ws::SocketOperationLease lease(state.description);
+    if (lease.Error() != 0) return errno = lease.Error(), -1;
+    const bool nonblocking = state.description->nonblocking.load();
+    int timeout = 0;
+    if (!nonblocking && ws::GetOption(state.socket, ws::Option::kRcvTimeo, &timeout) < 0) return -1;
+    const uint64_t deadline = timeout > 0 ? GetTickCount64() + static_cast<uint64_t>(timeout) : UINT64_MAX;
+    uintptr_t accepted = ws::kInvalidSocket, section = 0;
+    uint64_t gate = 0;
+    ws::Address peer;
+    int error = 0;
+    SharedCallerReferences references{&state, &lease};
+    pthread_cleanup_push(ReleaseSharedCaller, &references);
+    for (;;) {
+      pthread_testcancel();
+      {
+        std::lock_guard<std::mutex> native(state.description->error_mutex);
+        if (state.description->native_closed || state.description->native_closing) { error = EBADF; break; }
+      }
+      if (gesher::ManagedSocketAccept(state, &accepted, &gate, &section, &peer) == 0) break;
+      error = errno;
+      if (error != EAGAIN || nonblocking || GetTickCount64() >= deadline) break;
+      ws::PollEntry entry{state.socket, ws::kPollIn, 0, state.description};
+      const int wait = static_cast<int>(std::min<uint64_t>(10, deadline - GetTickCount64()));
+      if (ws::Poll(&entry, 1, wait) < 0) { error = errno; break; }
+    }
+    pthread_cleanup_pop(0);
+    if (accepted == ws::kInvalidSocket) return errno = error, -1;
+    const int result = gesher::AdoptSocket(accepted, gate, section);
+    if (result < 0) return -1;
+    SocketFd end;
+    if (!gesher::LookupSocket(result, &end) ||
+        ws::SetLogicalNonblocking(end.socket, *end.description, (flags & SOCK_NONBLOCK) != 0) < 0) {
+      const int saved = errno;
+      close(result);
+      return errno = saved, -1;
+    }
+    state.description->edge_consumed.fetch_add(1, std::memory_order_relaxed);
+    if (gesher::IsHiddenUnixName(peer)) peer = {ws::Family::kUnix};
+    FromAddress(peer, addr, len);
+    return result;
+  }
   ws::Address peer;
   const bool retained = ws::HasDatagramRelay(state.description);
   ws::Socket s;
@@ -649,10 +738,6 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
       }
     }
   }
-  SocketFd named_end;
-  if (named && accepted >= 0 && gesher::LookupSocket(accepted, &named_end)) {
-    StartNamedStream(named_end);
-  }
   return accepted;
 }
 
@@ -668,28 +753,49 @@ static int NetlinkName(gesher::NetlinkState& state, sockaddr* addr, socklen_t* l
   return ws::CopyToUser(len, &out_len, sizeof(out_len)) ? 0 : (errno = EFAULT, -1);
 }
 
+static int WriteSocketName(const ws::Address& address, sockaddr* addr, socklen_t* len) {
+  socklen_t capacity = 0;
+  if (!ws::CopyFromUser(&capacity, len, sizeof(capacity))) return errno = EFAULT, -1;
+  if (static_cast<int32_t>(capacity) < 0) return errno = EINVAL, -1;
+  sockaddr_storage local{};
+  socklen_t actual = sizeof(local);
+  FromAddress(address, reinterpret_cast<sockaddr*>(&local), &actual);
+  const size_t copied = capacity < actual ? capacity : actual;
+  if (!ws::CopyToUser(addr, &local, copied) || !ws::CopyToUser(len, &actual, sizeof(actual)))
+    return errno = EFAULT, -1;
+  return 0;
+}
+
 int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
+  {
+    std::lock_guard<std::mutex> native(state.description->error_mutex);
+    if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
+  }
   ws::Address address;
-  if (ws::GetSockName(state.socket, &address, state.description) < 0) return -1;
+  const int canonical = SharedUnixName(state.description->shared, false, &address);
+  if (canonical < 0 || (canonical == 0 && ws::GetSockName(state.socket, &address, state.description) < 0)) return -1;
   // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback
   // transport; a client's hidden name (BindHiddenName) is no name either.
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
-  FromAddress(address, addr, len);
-  return 0;
+  return WriteSocketName(address, addr, len);
 }
 
 int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
+  {
+    std::lock_guard<std::mutex> native(state.description->error_mutex);
+    if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
+  }
   ws::Address address;
-  if (ws::GetPeerName(state.socket, &address, state.description) < 0) return -1;
+  const int canonical = SharedUnixName(state.description->shared, true, &address);
+  if (canonical < 0 || (canonical == 0 && ws::GetPeerName(state.socket, &address, state.description) < 0)) return -1;
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
-  FromAddress(address, addr, len);
-  return 0;
+  return WriteSocketName(address, addr, len);
 }
 
 int shutdown(int fd, int how) {
@@ -697,6 +803,57 @@ int shutdown(int fd, int how) {
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
   if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return errno = EINVAL, -1;
+  if (state.description->shared) {
+    bool managed;
+    {
+      gesher::socket_shared::Gate gate(state.description->shared);
+      if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
+      std::lock_guard<std::mutex> native(state.description->error_mutex);
+      if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
+      managed = gesher::socket_shared::Read(&state.description->shared->Data()->phase) !=
+          static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+      if (managed && gesher::socket_shared::Read(&state.description->shared->Data()->role) ==
+            static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+          (state.description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
+        return errno = ENOTCONN, -1;
+      const auto* shared = state.description->shared->Data();
+      if (!managed && shared->native_family == gesher::socket_shared::kNativeUnix &&
+          shared->native_type == gesher::socket_shared::kNativeStream &&
+          gesher::socket_shared::Read(&shared->role) ==
+              static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+          (gesher::socket_shared::Read(&shared->io_flags) & gesher::socket_shared::kByteOnlyConnected) != 0)
+        managed = true;
+      if (!managed && !state.description->unix_seqpacket_pair.load()) {
+        return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
+      }
+    }
+    if (managed) {
+      std::shared_ptr<gesher::SocketTransferPin> pin;
+      if (gesher::PinSocketTransfer(state, &pin) < 0) return -1;
+      struct Caller { SocketFd* state; std::shared_ptr<gesher::SocketTransferPin>* pin; } caller{&state, &pin};
+      auto cleanup = [](void* raw) {
+        auto& saved = *static_cast<Caller*>(raw);
+        saved.pin->reset();
+        saved.state->description.reset();
+      };
+      int result = -1, error = 0;
+      pthread_cleanup_push(cleanup, &caller);
+      pthread_testcancel();
+      {
+        std::lock_guard<std::mutex> native(state.description->error_mutex);
+        if (state.description->native_closed || state.description->native_closing) error = EBADF;
+      }
+      if (!error) {
+        // Only the private pre-native gate-busy status is retried inside the
+        // captured control request. A native EAGAIN or lost reply is final.
+        result = gesher::ManagedSocketShutdown(pin, how != SHUT_WR, how != SHUT_RD);
+        error = errno;
+      }
+      pthread_cleanup_pop(0);
+      errno = error;
+      return result;
+    }
+  }
   if (state.description->unix_seqpacket_pair.load()) {
     return ws::UnixSeqpacketShutdown(state.socket, *state.description, how != SHUT_WR, how != SHUT_RD);
   }
@@ -723,7 +880,7 @@ int ToMsgFlags(int flags) {
 // MSG_DONTWAIT on a blocking socket: fail with EAGAIN unless the socket is
 // ready now. (Another thread may still take the data first.)
 bool WouldBlock(const SocketFd& state, int flags, int event) {
-  if (state.description->native_nonblocking_datagram) return false;
+  if (ws::NativeNonblocking(*state.description)) return false;
   if ((flags & MSG_DONTWAIT) == 0 || state.description->nonblocking.load()) return false;
   ws::PollEntry entry = {state.socket, event, 0, state.description};
   if (ws::Poll(&entry, 1, 0) > 0) return false;
@@ -733,7 +890,8 @@ bool WouldBlock(const SocketFd& state, int flags, int event) {
 
 ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
                     const sockaddr* addr, socklen_t addrlen,
-                    const ws::RightsToken* rights = nullptr) {
+                    const ws::RightsToken* rights = nullptr,
+                    const std::vector<int>* descriptors = nullptr, uint64_t limit = UINT64_MAX) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) {
@@ -747,7 +905,7 @@ ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
   if (addr != nullptr && (!ToAddress(addr, addrlen, &to) || !MapUnixPath(&to, false))) return -1;
   if (WouldBlock(state, flags, ws::kPollOut)) return -1;
   return ws::SendOwned(state.socket, buffers, count, ToMsgFlags(flags), addr != nullptr ? &to : nullptr,
-                       state.description, (flags & MSG_DONTWAIT) != 0, rights);
+                       state.description, (flags & MSG_DONTWAIT) != 0, rights, descriptors, limit);
 }
 
 ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockaddr* addr,
@@ -791,7 +949,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
                             state.description->unix_stream_pair.load() ||
                             state.description->unix_seqpacket_pair.load();
-  const bool named_stream = state.description->unix_named_stream.load();
+  const auto* shared = state.description->shared ? state.description->shared->Data() : nullptr;
+  const bool unix_stream = state.description->unix_named_stream.load() ||
+      (shared && shared->native_family == gesher::socket_shared::kNativeUnix &&
+       shared->native_type == gesher::socket_shared::kNativeStream);
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -800,7 +961,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (packet_info != nullptr) *packet_info = {};
   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
-                       addr != nullptr && !unnamed_pair && !named_stream ? &from : nullptr, state.description,
+                       addr != nullptr && !unnamed_pair && !unix_stream ? &from : nullptr, state.description,
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
@@ -819,17 +980,19 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
     // N44): a zero name length, the caller's bytes left untouched.
     // A client's hidden name (BindHiddenName) is no name either.
     bool unnamed_source = unnamed_pair;
-    if (named_stream) {
+    if (unix_stream) {
       // WSARecvFrom ignores its address output on streams. Ask the connected
       // endpoint instead; never interpret that untouched native buffer.
       // EOF has no message and therefore no source address. Failure to query
       // a peer after receiving must not replace the payload result or errno.
       const int saved = errno;
-      unnamed_source = n == 0 || ws::GetPeerName(state.socket, &from) < 0 ||
-                       gesher::IsHiddenUnixName(from);
+      const int canonical = n != 0 ? SharedUnixName(state.description->shared, true, &from) : 0;
+      const bool got_peer = n != 0 && (canonical > 0 ||
+          (canonical == 0 && ws::GetPeerName(state.socket, &from) == 0));
+      unnamed_source = n == 0 || !got_peer || from.data_len == 0 || gesher::IsHiddenUnixName(from);
       errno = saved;
     }
-    if (unnamed_source || (!named_stream && gesher::IsHiddenUnixName(from))) actual = 0;
+    if (unnamed_source || (!unix_stream && gesher::IsHiddenUnixName(from))) actual = 0;
     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;
@@ -939,39 +1102,31 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
   if (!AcceptSendControl(fd, local, &rights)) return -1;
   std::vector<ws::Buffer> buffers;
   if (!ToBuffers(&local, &buffers)) return -1;
-  // SCM_RIGHTS: the descriptors go to the broker first. A datagram carries the
-  // group's token; on a stream pair the group waits in the connection's queue
-  // before its bytes are written, at the position where they begin, so the
-  // read that returns their first byte takes it (RecvOwned); so on a named
-  // stream connection.
-  // As on Linux, a stream message without bytes carries no descriptors.
-  // A sender with more than its RLIMIT_NOFILE descriptors in flight gets
-  // ETOOMANYREFS, as on Linux (the broker counts them per sending process).
+  // The broker commits descriptor ownership and the real native byte send in
+  // one endpoint transaction. A lost reply therefore cannot leave a descriptor
+  // group waiting for a later, unrelated write. Prepared I/O captures each fd
+  // once and preserves that exact ownership through readiness retries.
+  struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
+  if (!rights.empty()) getrlimit(RLIMIT_NOFILE, &files);
+  // A relay datagram carries its group's token; the broker binds that group to
+  // the receiving relay socket (its carrier). Every other send commits its
+  // descriptors with the native payload in the broker (above).
   ws::RightsToken token;
   if (!rights.empty()) {
     SocketFd state;
     if (!Lookup(fd, &state)) return -1;
-    size_t total = 0;
-    for (const ws::Buffer& b : buffers) total += b.len;
-    struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
-    getrlimit(RLIMIT_NOFILE, &files);
-    if (state.description->unix_datagram_pair.load() || ws::HasDatagramRelay(state.description)) {
+    if (ws::HasDatagramRelay(state.description)) {
+      size_t total = 0;
+      for (const ws::Buffer& b : buffers) total += b.len;
       if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
-    } else if (total != 0) {
-      uint32_t own, peer;
-      if (!ws::StreamSlots(state.socket, *state.description, &own, &peer) ||
-          !gesher::DepositRights(rights, ws::StreamQueue(peer, own),
-                                 gesher::StreamPosition(own, true), total, files.rlim_cur,
-                                 state.socket, &token)) {
-        return -1;
-      }
     }
   }
   ssize_t result;
   pthread_cleanup_push(ReleaseCanceledBuffers, &buffers);
   result = SendBuffers(fd, buffers.data(), buffers.size(), flags,
                        static_cast<const sockaddr*>(local.msg_name), local.msg_namelen,
-                       token.count != 0 ? &token : nullptr);
+                       token.count != 0 ? &token : nullptr, token.count != 0 ? nullptr : &rights,
+                       files.rlim_cur);
   pthread_cleanup_pop(0);
   if (result < 0 && token.count != 0) {
     const int saved = errno;
@@ -1347,7 +1502,11 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     // within net.core.rmem_max (212992) and SOCK_MIN_RCVBUF.
     if (!ReadInt(value, len, &v)) return -1;
     const int capped = v < 0 ? 0 : v > 212992 ? 212992 : v;
-    state.description->seqpacket_rcvbuf.store(capped * 2 < 2304 ? 2304 : capped * 2);
+    const int normalized = capped * 2 < 2304 ? 2304 : capped * 2;
+    if (state.description->shared)
+      gesher::socket_shared::Write(&state.description->shared->Data()->seqpacket_rcvbuf,
+                                   static_cast<uint64_t>(normalized));
+    else state.description->seqpacket_rcvbuf.store(normalized);
     return 0;
   }
   if (level == SOL_SOCKET && name == SO_SNDBUF && state.description->unix_seqpacket_pair.load() && !ws::HasDatagramRelay(state.description)) {
@@ -1422,6 +1581,10 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     // close of any one handle of the end (another process's, the descriptor
     // broker's) linger or reset the connection for every holder.
     if (RecordsLinger(*state.description)) {
+      if (state.description->shared) {
+        state.description->shared->SetLinger(l.l_onoff != 0, l.l_linger < 0 ? 0 : l.l_linger);
+        return 0;
+      }
       state.description->unix_linger.store(
           l.l_onoff == 0 ? 0 : l.l_linger < 0 ? 1 : l.l_linger == INT_MAX ? INT_MAX : l.l_linger + 1);
       return 0;
@@ -1479,8 +1642,12 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return 0;
   }
   int v;
-  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load() && !ws::HasDatagramRelay(state.description)) {
-    return WriteInt(state.description->seqpacket_rcvbuf.load(), value, len) ? 0 : -1;
+  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load() &&
+      !ws::HasDatagramRelay(state.description)) {
+    const int size = state.description->shared
+        ? static_cast<int>(gesher::socket_shared::Read(&state.description->shared->Data()->seqpacket_rcvbuf))
+        : state.description->seqpacket_rcvbuf.load();
+    return WriteInt(size, value, len) ? 0 : -1;
   }
   if (ToIntOption(level, name, &option)) {
     if (option == ws::Option::kError) {
@@ -1488,6 +1655,33 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
         v = 0;
         if (ws::LoopbackRelayOption(state.description, option, false, &v) < 0) return -1;
         return WriteInt(v, value, len) ? 0 : -1;
+      }
+      if (state.description->shared) {
+        auto& description = *state.description;
+        gesher::socket_shared::Gate gate(description.shared);
+        if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
+        std::lock_guard<std::mutex> native(description.error_mutex);
+        if (description.native_closed || description.native_closing) return errno = EBADF, -1;
+        const auto phase = static_cast<gesher::socket_shared::Phase>(
+            gesher::socket_shared::Read(&description.shared->Data()->phase));
+        if ((gesher::socket_shared::Read(&description.shared->Data()->io_flags) &
+             gesher::socket_shared::kResetPending) != 0) {
+          if (!WriteInt(ECONNRESET, value, len)) return -1;
+          gesher::socket_shared::ChangeBits(&description.shared->Data()->io_flags,
+              gesher::socket_shared::kResetPending, gesher::socket_shared::kResetConsumed);
+          return 0;
+        }
+        if (phase == gesher::socket_shared::Phase::kPreparing ||
+            phase == gesher::socket_shared::Phase::kConnecting ||
+            phase == gesher::socket_shared::Phase::kFailed || phase == gesher::socket_shared::Phase::kRetired) {
+          // A native pending-connect error belongs to the broker until the
+          // matching listener has confirmed this exact connection. Every
+          // alias consumes the same published completion token once.
+          v = ws::SharedConnectError(description, false);
+          if (!WriteInt(v, value, len)) return -1;
+          if (v != 0) ws::SharedConnectError(description, true);
+          return 0;
+        }
       }
       gesher::record_locks::DescriptorGuard descriptor_guard;
       SocketFd current;
@@ -1579,9 +1773,15 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (ws::HasDatagramRelay(state.description)) {
       if (ws::RetainedLinger(false, &on, &seconds, state.description) < 0) return -1;
     } else if (RecordsLinger(*state.description)) {
-      const int stored = state.description->unix_linger.load();
-      on = stored != 0;
-      seconds = stored != 0 ? stored - 1 : 0;
+      if (state.description->shared) {
+        const auto stored = state.description->shared->GetLinger();
+        on = stored.enabled;
+        seconds = stored.seconds;
+      } else {
+        const int stored = state.description->unix_linger.load();
+        on = stored != 0;
+        seconds = stored != 0 ? stored - 1 : 0;
+      }
     } else if (ws::GetLinger(state.socket, &on, &seconds) < 0) {
       return -1;
     }
@@ -1629,16 +1829,9 @@ constexpr uint32_t kTransferUnixNamed = 0x80;  // a named stream end (unix_named
 // The pid fills bits 8..31: pid / 4 < 2^24, pids below 2^26.
 constexpr int kTransferPidShift = 8;
 static_assert((uint64_t{1} << kTransferPidShift) > kTransferUnixNamed, "bits overlap");
-}  // namespace
-
-bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
-  SocketFd state;
-  if (!gesher::LookupSocket(fd, &state)) return false;
-  const ws::SocketDescription& d = *state.description;
-  const bool datagram = ws::HasDatagramRelay(state.description);
-  if (d.netlink || (ws::HasLoopbackRelay(state.description) && !datagram)) return false;
-  uint64_t m = kTransferredSocket;
-  if (datagram) m |= kTransferBrokeredDatagram;
+uint64_t LegacySocketMetadata(const ws::SocketDescription& d, bool brokered_datagram) {
+  uint64_t m = gesher::kTransferredSocket;
+  if (brokered_datagram) m |= kTransferBrokeredDatagram;
   if (d.unix_datagram_pair.load()) m |= kTransferUnixDatagram;
   if (d.unix_stream_pair.load()) m |= kTransferUnixStream;
   // A SOCK_SEQPACKET end (N44) sets both formerly exclusive pair bits.
@@ -1654,12 +1847,113 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
          uint64_t{static_cast<uint32_t>(d.peer_pid) >> 2} << kTransferPidShift |
          uint64_t{d.peer_uid} << 32;
   }
+  return m;
+}
+
+int PrepareSharedSocket(uintptr_t socket, uint64_t gate, uintptr_t capability,
+                        std::shared_ptr<ws::SocketDescription>* description) {
+  gesher::SocketCapabilityOwner redundant_gate;
+  auto d = std::make_shared<ws::SocketDescription>();
+  d->shared_capability = capability;
+  d->shared_gate_owner = static_cast<uintptr_t>(gate);
+  *description = d;  // failures still have an owner for cleanup/quarantine
+  if (!ws::Startup()) return -1;
+  if (gate == 0 || gate > UINTPTR_MAX || capability == 0) return errno = EINVAL, -1;
+  std::shared_ptr<gesher::socket_shared::View> view;
+  const DWORD error = gesher::socket_shared::View::Map(reinterpret_cast<HANDLE>(capability),
+      reinterpret_cast<HANDLE>(static_cast<uintptr_t>(gate)), &view);
+  if (error != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(error), -1;
+  d->shared = view;
+  uint32_t family = 0, type = 0;
+  if (!ws::NativeSocketKind(socket, &family, &type)) return -1;
+  if (family != view->Data()->native_family || type != view->Data()->native_type) return errno = EINVAL, -1;
+  ws::BindSharedSocket(*d, capability, view);
+  redundant_gate.gate = reinterpret_cast<HANDLE>(d->shared_gate_owner);
+  d->shared_gate_owner = 0;
+  d->provider = ws::ClassifyProvider(socket);
+  return 0;
+}
+}  // namespace
+
+bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintptr_t* shared) {
+  SocketFd state;
+  if (!gesher::LookupSocket(fd, &state)) return false;
+  auto& d = *state.description;
+  const bool datagram = ws::HasDatagramRelay(state.description);
+  if (d.netlink || (ws::HasLoopbackRelay(state.description) && !datagram)) return errno = EOPNOTSUPP, false;
+  std::lock_guard<std::mutex> native(d.error_mutex);
+  if (d.native_closing || d.native_closed) return errno = EBADF, false;
+  if (d.shared) {
+    if (shared == nullptr) return errno = EOPNOTSUPP, false;
+    if (d.shared_capability == 0) return errno = EBADF, false;
+    *shared = d.shared_capability;
+    *metadata = reinterpret_cast<uintptr_t>(d.shared->GateHandle());
+  } else {
+    if (shared) *shared = 0;
+    *metadata = LegacySocketMetadata(d, datagram);
+  }
   *socket = state.socket;
-  *metadata = m;
   return true;
 }
 
-void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
+bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
+  return TransferSocket(fd, socket, metadata, nullptr);
+}
+
+int gesher::PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTransferPin>* out) {
+  out->reset();
+  auto pin = std::make_shared<SocketTransferPin>();
+  SocketCapabilityOwner capability;
+  auto& d = *state.description;
+  // A loopback TCP relay's native socket carries none of its authority.
+  const bool datagram = ws::HasDatagramRelay(state.description);
+  if (d.netlink || (ws::HasLoopbackRelay(state.description) && !datagram)) return errno = EOPNOTSUPP, -1;
+  // The original capability stays live while this process's ownership guard
+  // prevents native close. No nested carrier/transferred-end gates are needed.
+  std::lock_guard<std::mutex> native(d.error_mutex);
+  if (d.native_closing || d.native_closed || (d.shared && d.shared_capability == 0)) return errno = EBADF, -1;
+  HANDLE socket = nullptr;
+  bool ok = true;
+  if (d.shared) {
+    ok = DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(d.shared_capability),
+                         GetCurrentProcess(), &capability.section, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+         DuplicateHandle(GetCurrentProcess(), d.shared->GateHandle(), GetCurrentProcess(),
+                         &capability.gate, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  }
+  ok = ok && DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(state.socket),
+                             GetCurrentProcess(), &socket, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  if (!ok) {
+    const int saved = gesher::ErrnoFromWin32(GetLastError());
+    return errno = saved, -1;
+  }
+  pin->socket = reinterpret_cast<uintptr_t>(socket);
+  pin->shared = reinterpret_cast<uintptr_t>(capability.section);
+  pin->metadata = d.shared ? reinterpret_cast<uintptr_t>(capability.gate) : LegacySocketMetadata(d, datagram);
+  capability.Release();
+  *out = std::move(pin);
+  return 0;
+}
+
+int gesher::CaptureSocketTransfer(int fd, std::shared_ptr<SocketTransferPin>* out) {
+  SocketFd state;
+  if (!gesher::LookupSocket(fd, &state)) return 0;
+  return PinSocketTransfer(state, out) < 0 ? -1 : 1;
+}
+
+gesher::SocketTransferPin::~SocketTransferPin() {
+  if (socket == ws::kInvalidSocket) return;
+  const int saved = errno;
+  DiscardTransferredSocket(socket, metadata, shared);
+  errno = saved;
+}
+
+void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared) {
+  if (shared != 0) {
+    std::shared_ptr<ws::SocketDescription> description;
+    PrepareSharedSocket(socket, metadata, shared, &description);
+    ws::Close(socket, description, true);
+    return;
+  }
   // Retained IPC/network queues are owned centrally. Closing this actual
   // in-flight placeholder releases its kernel reference; the monitor retires
   // only after every real holder and staged descriptor has gone.
@@ -1678,10 +1972,23 @@ void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
   description->unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
   description->unix_named_stream.store((metadata & kTransferUnixNamed) != 0);
   description->native_nonblocking_datagram = seqpacket;
-  ws::Close(socket, description);
+  ws::Close(socket, description, true);
 }
 
-int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
+void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
+  DiscardTransferredSocket(socket, metadata, 0);
+}
+
+int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared) {
+  if (shared != 0) {
+    std::shared_ptr<ws::SocketDescription> description;
+    if (PrepareSharedSocket(socket, metadata, shared, &description) < 0) {
+      const int saved = errno;
+      ws::Close(socket, description, true);
+      return errno = saved, -1;
+    }
+    return RegisterNew(socket, description->nonblocking.load(), description);
+  }
   if (!ws::Startup()) {
     int saved = errno;
     ws::Close(socket);
@@ -1690,7 +1997,7 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
   const uint64_t seqpacket_bits = kTransferUnixDatagram | kTransferUnixStream;
   const bool seqpacket = (metadata & seqpacket_bits) == seqpacket_bits;
   int fd = seqpacket ? RegisterSeqpacket(socket, (metadata & kTransferNonBlocking) != 0)
-                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0, false);
+                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0, {}, false);
   if (fd < 0) return -1;
   SocketFd end;
   if (gesher::LookupSocket(fd, &end)) {
@@ -1715,4 +2022,8 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
     }
   }
   return fd;
+}
+
+int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
+  return AdoptSocket(socket, metadata, 0);
 }
