@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <iterator>
 #include <mutex>
 
@@ -24,7 +25,29 @@ struct RoutingState {
   bool protected_mode = false;
   wchar_t locator[kLocatorCapacity]{};
   binder::ProtectedDataEndpoint endpoint{};
+  // Where the route was first queried, kept to name an early caller when the
+  // native startup option later finds the route already sealed.
+  void* sealed_by[8]{};
+  USHORT sealed_frames = 0;
 };
+
+void ReportEarlySeal(const RoutingState& state) {
+  std::fprintf(stderr, "binder: route was sealed before protected startup configuration by:\n");
+  for (USHORT i = 0; i < state.sealed_frames; ++i) {
+    HMODULE module = nullptr;
+    wchar_t name[MAX_PATH] = L"?";
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            static_cast<LPCWSTR>(state.sealed_by[i]), &module) && module) {
+      DWORD length = GetModuleFileNameW(module, name, MAX_PATH);
+      if (length == 0 || length >= MAX_PATH) name[0] = L'?', name[1] = 0;
+    }
+    const wchar_t* leaf = name;
+    for (const wchar_t* at = name; *at; ++at) if (*at == L'\\' || *at == L'/') leaf = at + 1;
+    std::fprintf(stderr, "  #%u %ls+0x%llx\n", static_cast<unsigned>(i), leaf,
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(state.sealed_by[i]) -
+                                        reinterpret_cast<uintptr_t>(module)));
+  }
+}
 constinit RoutingState g_routing;
 
 // gesher_posix is linked into the executable and into Android DLLs. Native
@@ -66,7 +89,7 @@ DWORD ConfigureProtectedBinder(const binder::ProtectedDataEndpoint& routing) {
   auto* state = Owner();
   if (!state) return ERROR_PROC_NOT_FOUND;
   std::lock_guard lock(state->mutex);
-  if (state->sealed) return ERROR_ALREADY_INITIALIZED;
+  if (state->sealed) { ReportEarlySeal(*state); return ERROR_ALREADY_INITIALIZED; }
   state->sealed = state->protected_mode = true;
   if (!binder::data_pipe::ValidLocator(routing.locator) ||
       routing.authority_pid == 0 || routing.authority_session != 0) return ERROR_INVALID_PARAMETER;
@@ -85,6 +108,9 @@ const binder::ProtectedDataEndpoint* ProtectedBinderEndpoint() {
     return &unavailable;
   }
   std::lock_guard lock(state->mutex);
+  if (!state->sealed)
+    state->sealed_frames = RtlCaptureStackBackTrace(0, static_cast<DWORD>(std::size(state->sealed_by)),
+                                                    state->sealed_by, nullptr);
   state->sealed = true;
   return state->protected_mode ? &state->endpoint : nullptr;
 }
