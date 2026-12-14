@@ -44,6 +44,7 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.IServiceManager;
 import android.os.Looper;
+import android.os.LocaleList;
 import android.os.Process;
 import android.os.ServiceManager;
 import android.permission.IPermissionChecker;
@@ -81,6 +82,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 import sun.misc.Unsafe;
@@ -545,6 +547,334 @@ public final class ContactsProviderContractTest {
         }
     }
 
+    private static long addContact(ContentProvider provider, String name, String phone, String email,
+            String sip) {
+        Uri raw = provider.insert(ContactsContract.RawContacts.CONTENT_URI, new ContentValues());
+        long rawId = ContentUris.parseId(raw);
+        addData(provider, rawId, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, name);
+        addData(provider, rawId, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE, phone);
+        addData(provider, rawId, ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE, email);
+        addData(provider, rawId, ContactsContract.CommonDataKinds.SipAddress.CONTENT_ITEM_TYPE, sip);
+        return rawId;
+    }
+
+    private static void addData(ContentProvider provider, long rawId, String mimetype, String data1) {
+        ContentValues values = new ContentValues();
+        values.put("raw_contact_id", rawId);
+        values.put("mimetype", mimetype);
+        values.put("data1", data1);
+        provider.insert(ContactsContract.Data.CONTENT_URI, values);
+    }
+
+    private static List<String> data1Values(ContentProvider provider, Uri uri, String sortOrder) {
+        List<String> values = new ArrayList<>();
+        try (Cursor c = provider.query(uri, new String[] {"mimetype", "data1"}, null, null, sortOrder)) {
+            while (c.moveToNext()) {
+                check(ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE.equals(c.getString(0))
+                                || ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE.equals(c.getString(0)),
+                        "contactables never returns a different data kind");
+                values.add(c.getString(1));
+            }
+        }
+        return values;
+    }
+
+    private static void testContactablesRoutes(File dbDir) throws Exception {
+        ContentProvider provider = newContactsProvider(null, null, new File(dbDir, "contacts-contactables.db"));
+        Class<?> support = Class.forName("com.gesher.server.ContactsProviderSupport");
+        ProviderInfo info = (ProviderInfo) method(support, "contactsProviderInfo").invoke(null);
+        provider.attachInfo(observerRecordingContext(provider, new ArrayList<>(), new ArrayList<>()), info);
+        try {
+            long alice = addContact(provider, "Alice Anderson", "+16505550101", "alice@example.invalid", "alice@sip.invalid");
+            long bob = addContact(provider, "Bob Brown", "+16505550102", "bob@example.invalid", "bob@sip.invalid");
+            Uri contactables = ContactsContract.CommonDataKinds.Contactables.CONTENT_URI;
+            Uri filter = ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI;
+
+            check(contactables.toString().equals("content://com.android.contacts/data/contactables")
+                            && filter.toString().equals("content://com.android.contacts/data/contactables/filter"),
+                    "Contactables URIs are the framework constants");
+            check(data1Values(provider, contactables, "data1").equals(List.of(
+                            "+16505550101", "+16505550102", "alice@example.invalid", "bob@example.invalid")),
+                    "contactables lists the phone and email rows of every contact and no SIP rows");
+            try (Cursor c = provider.query(contactables, new String[] {"mimetype", "data1"}, null, null, null)) {
+                check(c.getColumnCount() == 2 && c.getColumnName(0).equals("mimetype")
+                                && c.getColumnName(1).equals("data1"), "contactables honors the projection");
+            }
+            check(count(provider, contactables.buildUpon().appendQueryParameter("limit", "1").build()) == 1,
+                    "contactables honors the limit parameter");
+            check(count(provider, contactables.buildUpon()
+                    .appendQueryParameter(ContactsContract.CommonDataKinds.Contactables.VISIBLE_CONTACTS_ONLY,
+                            "true").build()) == 4, "visible-contacts-only keeps contacts in the default directory");
+
+            check(count(provider, filter) == 0 && count(provider, Uri.withAppendedPath(filter, "")) == 0,
+                    "contactables filter without text returns no rows");
+            check(data1Values(provider, Uri.withAppendedPath(filter, "alice@"), "data1").equals(List.of(
+                            "+16505550101", "alice@example.invalid")),
+                    "an email prefix returns the phone and email rows of the matching contact");
+            check(data1Values(provider, Uri.withAppendedPath(filter, "Bob"), "data1").equals(List.of(
+                            "+16505550102", "bob@example.invalid")),
+                    "a name prefix returns the phone and email rows of the matching contact");
+            check(data1Values(provider, Uri.withAppendedPath(filter, "Brown"), "data1").equals(List.of(
+                            "+16505550102", "bob@example.invalid")),
+                    "a later name word matches");
+            check(count(provider, Uri.withAppendedPath(filter, "+1650555010")) == 4,
+                    "a phone-number prefix matches every contact with that prefix");
+            check(data1Values(provider, Uri.withAppendedPath(filter, "+16505550102"), "data1").equals(List.of(
+                            "+16505550102", "bob@example.invalid")),
+                    "a full phone number matches one contact");
+            check(count(provider, Uri.withAppendedPath(filter, "sip.invalid")) == 0
+                            && count(provider, Uri.withAppendedPath(filter, "bob@sip")) == 0,
+                    "SIP addresses are neither matched nor returned");
+            check(count(provider, Uri.withAppendedPath(filter, "zzz")) == 0,
+                    "a filter that matches nothing returns no rows");
+            try (Cursor c = provider.query(Uri.withAppendedPath(filter, "alice@"), null,
+                    "mimetype = ?", new String[] {ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE}, null)) {
+                check(c.getCount() == 1, "caller selection narrows the contactables filter");
+            }
+            check(count(provider, filter.buildUpon().appendPath("%").build()) == 4,
+                    "contactables email search keeps Android's percent wildcard semantics");
+            check(data1Values(provider, filter.buildUpon().appendPath("al_ce@").build(), "data1").equals(List.of(
+                            "+16505550101", "alice@example.invalid")),
+                    "contactables email search keeps Android's single-character wildcard semantics");
+            addData(provider, alice, ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE,
+                    "slash\\box@example.invalid");
+            check(count(provider, filter.buildUpon().appendPath("slash\\_").build()) == 3,
+                    "backslash is literal while underscore remains a wildcard for contactables email search");
+
+            // Query-only fixture: the existing provider does not yet maintain
+            // default-directory membership from group visibility changes.
+            SQLiteDatabase db = (SQLiteDatabase) method(provider.getClass(), "openDatabase").invoke(provider);
+            db.execSQL("UPDATE contacts SET in_default_directory = 0 WHERE _id = "
+                    + "(SELECT contact_id FROM raw_contacts WHERE _id = ?)", new Object[] {bob});
+            check(count(provider, contactables) == 5
+                            && count(provider, contactables.buildUpon().appendQueryParameter(
+                                    ContactsContract.CommonDataKinds.Contactables.VISIBLE_CONTACTS_ONLY, "true").build()) == 3
+                            && count(provider, filter.buildUpon().appendPath("Bob").appendQueryParameter(
+                                    ContactsContract.CommonDataKinds.Contactables.VISIBLE_CONTACTS_ONLY, "true").build()) == 0,
+                    "visible-contacts-only excludes a contact outside the default directory in both routes");
+        } finally {
+            provider.shutdown();
+        }
+    }
+
+    private static void testContactablesPhonePrefixes(File dbDir) throws Exception {
+        ContentProvider provider = newContactsProvider(null, null, new File(dbDir, "contacts-contactables-phones.db"));
+        Class<?> support = Class.forName("com.gesher.server.ContactsProviderSupport");
+        ProviderInfo info = (ProviderInfo) method(support, "contactsProviderInfo").invoke(null);
+        provider.attachInfo(observerRecordingContext(provider, new ArrayList<>(), new ArrayList<>()), info);
+        try {
+            long raw = addContact(provider, "National spelling", "(650) 555-0199", "number@example.invalid", "number@sip.invalid");
+            ContentValues canonical = new ContentValues();
+            canonical.put("data1", "(650) 555-0199");
+            canonical.put("data4", "+16505550199");
+            String[] selected = {Long.toString(raw), ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE};
+            check(provider.update(ContactsContract.Data.CONTENT_URI, canonical,
+                            "raw_contact_id = ? AND mimetype = ?", selected) == 1,
+                    "phone fixture stores a valid supplied E.164 spelling independently of locale");
+            try (Cursor c = provider.query(ContactsContract.Data.CONTENT_URI, new String[] {"data4"},
+                    "raw_contact_id = ? AND mimetype = ?", selected, null)) {
+                check(c.moveToFirst() && "+16505550199".equals(c.getString(0)),
+                        "phone-prefix fixture really has a canonical number different from data1");
+            }
+            Uri filter = ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI;
+            List<String> expected = List.of("(650) 555-0199", "number@example.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("+1 (650)").build(), "data1").equals(expected),
+                    "international prefix matches data4 and returns every contactable row of that contact");
+            check(data1Values(provider, filter.buildUpon().appendPath("650 555").build(), "data1").equals(expected),
+                    "national prefix still matches the normalized raw number");
+            addContact(provider, "Vanity spelling", "1-800-FLOWERS", "vanity@example.invalid", "vanity@sip.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("1800356").build(), "data1").equals(List.of(
+                            "1-800-FLOWERS", "vanity@example.invalid")),
+                    "raw phone-prefix matching preserves Android keypad-letter normalization");
+            addContact(provider, "Unicode digits", "٠٥٠١٢٣٤٥٦٧", "unicode@example.invalid", "unicode@sip.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("050123").build(), "data1").equals(List.of(
+                            "unicode@example.invalid", "٠٥٠١٢٣٤٥٦٧")),
+                    "raw phone-prefix matching preserves Android non-ASCII digit normalization");
+
+            canonical.put("data1", "(650) 555-0200"); canonical.put("data4", "+16505550200");
+            check(provider.update(ContactsContract.Data.CONTENT_URI, canonical,
+                            "raw_contact_id = ? AND mimetype = ?", selected) == 1
+                            && count(provider, filter.buildUpon().appendPath("+16505550199").build()) == 0
+                            && count(provider, filter.buildUpon().appendPath("+16505550200").build()) == 2,
+                    "phone-prefix results follow a number update without retaining earlier matches");
+            check(provider.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, raw), null, null) == 1
+                            && count(provider, filter.buildUpon().appendPath("+16505550200").build()) == 0,
+                    "deleted contacts do not leave stale phone-prefix matches");
+        } finally {
+            provider.shutdown();
+        }
+    }
+
+    private static void testContactablesNamesAndUpgrade(File dbDir) throws Exception {
+        File dbFile = new File(dbDir, "contacts-contactables-names.db");
+        Class<?> support = Class.forName("com.gesher.server.ContactsProviderSupport");
+        ProviderInfo info = (ProviderInfo) method(support, "contactsProviderInfo").invoke(null);
+        Locale previousLocale = Locale.getDefault();
+        LocaleList previousLocales = LocaleList.getDefault();
+        Uri filter = ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI;
+        ContentProvider provider = newContactsProvider(null, null, dbFile);
+        provider.attachInfo(observerRecordingContext(provider, new ArrayList<>()), info);
+        try {
+            LocaleList.setDefault(new LocaleList(Locale.ENGLISH));
+            long cold = addContact(provider, "Removed before indexing", "+33155550999",
+                    "removed@opaque.invalid", "removed@sip.invalid");
+            check(provider.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, cold), null, null) == 1,
+                    "an ordinary contact can be deleted before the first Contactables filter builds its index");
+            long first = addContact(provider, "Álvaro de la Cruz", "+33155550001",
+                    "a@opaque.invalid", "a@sip.invalid");
+            long second = addContact(provider, "Different Person", "+33155550002",
+                    "b@opaque.invalid", "b@sip.invalid");
+            List<String> firstRows = List.of("+33155550001", "a@opaque.invalid");
+            List<String> secondRows = List.of("+33155550002", "b@opaque.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("Cruz Alv").build(), "data1").equals(firstRows),
+                    "name tokens match in any order with Android primary collation");
+            check(data1Values(provider, filter.buildUpon().appendPath("ALVARO").build(), "data1").equals(firstRows),
+                    "name search ignores case and diacritics");
+            check(count(provider, filter.buildUpon().appendPath("Cruz Different").build()) == 0,
+                    "all query tokens must belong to the same contact");
+
+            ContentValues organization = new ContentValues();
+            organization.put("raw_contact_id", second);
+            organization.put("mimetype", ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE);
+            organization.put("data1", "Northwind");
+            organization.put("data4", "Chief Engineer");
+            Uri organizationUri = provider.insert(ContactsContract.Data.CONTENT_URI, organization);
+            check(data1Values(provider, filter.buildUpon().appendPath("Engineer").build(), "data1").equals(secondRows)
+                            && data1Values(provider, filter.buildUpon().appendPath("Chief North").build(), "data1").equals(secondRows),
+                    "organization title and company contribute to one contact's name index");
+            addData(provider, second, ContactsContract.CommonDataKinds.Nickname.CONTENT_ITEM_TYPE, "Jean-Luc");
+            check(data1Values(provider, filter.buildUpon().appendPath("Luc Jean").build(), "data1").equals(secondRows)
+                            && data1Values(provider, filter.buildUpon().appendPath("JeanLuc").build(), "data1").equals(secondRows),
+                    "hyphenated nickname supports both FTS tokens and the normalized complete value");
+
+            ContentValues phonetic = new ContentValues();
+            phonetic.put("data7", "Koji");
+            phonetic.put("data9", "Takeda");
+            check(provider.update(ContactsContract.Data.CONTENT_URI, phonetic,
+                            "raw_contact_id = ? AND mimetype = ?",
+                            new String[] {Long.toString(first), ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE}) == 1,
+                    "phonetic name fixture updates the real structured-name row");
+            check(data1Values(provider, filter.buildUpon().appendPath("Koji Take").build(), "data1").equals(firstRows)
+                            && data1Values(provider, filter.buildUpon().appendPath("TakedaKo").build(), "data1").equals(firstRows),
+                    "phonetic components and their family-middle-given concatenation are indexed");
+
+            addContact(provider, "やまもと たろう", "+33155550003", "c@opaque.invalid", "c@sip.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("yamamoto").build(), "data1").equals(List.of(
+                            "+33155550003", "c@opaque.invalid")),
+                    "Japanese name search uses AOSP's Romaji lookup keys");
+            long explicitStyle = ContentUris.parseId(provider.insert(ContactsContract.RawContacts.CONTENT_URI, new ContentValues()));
+            addData(provider, explicitStyle, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE, "+33155550006");
+            ContentValues styled = new ContentValues();
+            styled.put("raw_contact_id", explicitStyle);
+            styled.put("mimetype", ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE);
+            styled.put("data1", "さとう");
+            styled.put("data10", ContactsContract.FullNameStyle.UNDEFINED);
+            Uri styledUri = provider.insert(ContactsContract.Data.CONTENT_URI, styled);
+            check(count(provider, filter.buildUpon().appendPath("satou").build()) == 1,
+                    "display-only insertion derives a Japanese style even when style zero was supplied");
+            ContentValues components = new ContentValues();
+            components.putNull("data1");
+            components.put("data2", "Kim");
+            components.put("data3", "Hong");
+            components.put("data10", ContactsContract.FullNameStyle.KOREAN);
+            check(provider.update(styledUri, components, null, null) == 1
+                            && count(provider, filter.buildUpon().appendPath("Kim").build()) == 1,
+                    "component-only names derive their style instead of concatenating Latin parts as Korean");
+            addContact(provider, "홍길동", "+33155550004", "d@opaque.invalid", "d@sip.invalid");
+            check(data1Values(provider, filter.buildUpon().appendPath("길동").build(), "data1").equals(List.of(
+                            "+33155550004", "d@opaque.invalid"))
+                            && count(provider, filter.buildUpon().appendPath("ㅎㄱㄷ").build()) == 2,
+                    "Korean given-name and leading-consonant lookup keys match");
+            addContact(provider, "王小明", "+33155550005", "e@opaque.invalid", "e@sip.invalid");
+            check(count(provider, filter.buildUpon().appendPath("xiao").build()) == 0,
+                    "English-only locale does not supply Chinese Pinyin lookup keys");
+            LocaleList.setDefault(new LocaleList(Locale.SIMPLIFIED_CHINESE));
+            check(data1Values(provider, filter.buildUpon().appendPath("xiao").build(), "data1").equals(List.of(
+                            "+33155550005", "e@opaque.invalid")),
+                    "changing locale rebuilds the name index with Chinese Pinyin lookup keys");
+            LocaleList.setDefault(new LocaleList(Locale.ENGLISH));
+            check(count(provider, filter.buildUpon().appendPath("xiao").build()) == 0,
+                    "returning to the former locale removes obsolete transliteration keys");
+            int ordinaryRows = count(provider, ContactsContract.CommonDataKinds.Contactables.CONTENT_URI);
+            long profileRaw = ContentUris.parseId(provider.insert(ContactsContract.Profile.CONTENT_RAW_CONTACTS_URI, new ContentValues()));
+            addData(provider, profileRaw, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE, "PrivateProfileUnique");
+            addData(provider, profileRaw, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE, "+33155550777");
+            check(count(provider, Uri.withAppendedPath(ContactsContract.Profile.CONTENT_URI, "data")) == 2
+                            && count(provider, ContactsContract.CommonDataKinds.Contactables.CONTENT_URI) == ordinaryRows
+                            && count(provider, filter.buildUpon().appendPath("PrivateProfileUnique").build()) == 0,
+                    "real Profile phone/name rows stay outside ordinary Contactables and its name index");
+
+            Uri beforeRename = filter.buildUpon().appendPath("Cruz Alv").build();
+            try (Cursor deferred = provider.query(beforeRename, new String[] {"display_name"}, null, null, null)) {
+                ContentValues newName = new ContentValues();
+                newName.put("data1", "Beatrice Brookes");
+                check(provider.update(ContactsContract.Data.CONTENT_URI, newName,
+                                "raw_contact_id = ? AND mimetype = ?",
+                                new String[] {Long.toString(first), ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE}) == 1,
+                        "rename commits after the filtered cursor is created but before its first read");
+                while (deferred.moveToNext()) {
+                    check("Álvaro de la Cruz".equals(deferred.getString(0)),
+                            "a deferred cursor cannot match the old FTS name against newly renamed Data rows");
+                }
+            }
+            check(count(provider, beforeRename) == 0
+                            && data1Values(provider, filter.buildUpon().appendPath("Brookes Bea").build(), "data1").equals(firstRows),
+                    "name tokens and Data become visible together after the committed rename");
+
+            ArrayList<ContentProviderOperation> rollback = new ArrayList<>();
+            rollback.add(ContentProviderOperation.newUpdate(organizationUri).withValue("data4", "TransientChief").build());
+            rollback.add(ContentProviderOperation.newAssertQuery(filter.buildUpon().appendPath("TransientChief").build())
+                    .withExpectedCount(2).build());
+            rollback.add(ContentProviderOperation.newUpdate(organizationUri).withValue("unsupported_column", "fail").build());
+            rejects(IllegalArgumentException.class, () -> provider.applyBatch(rollback));
+            check(count(provider, filter.buildUpon().appendPath("TransientChief").build()) == 0
+                            && count(provider, filter.buildUpon().appendPath("Engineer").build()) == 2,
+                    "a name-index refresh inside a failed batch rolls back with the source rows");
+            ContentValues renamed = new ContentValues();
+            renamed.put("data4", "Principal Architect");
+            check(provider.update(organizationUri, renamed, null, null) == 1
+                            && count(provider, filter.buildUpon().appendPath("Engineer").build()) == 0
+                            && count(provider, filter.buildUpon().appendPath("Architect").build()) == 2,
+                    "committed name edits replace the previous FTS matches");
+            check(provider.delete(organizationUri, null, null) == 1
+                            && count(provider, filter.buildUpon().appendPath("Architect").build()) == 0,
+                    "deleting a contributing data row removes its name matches");
+            check(provider.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, first), null, null) == 1
+                            && count(provider, filter.buildUpon().appendPath("Brookes").build()) == 0,
+                    "deleting a raw contact removes the aggregate's name-index entry");
+        } finally {
+            provider.shutdown();
+            LocaleList.setDefault(previousLocales);
+            Locale.setDefault(previousLocale);
+        }
+
+        // An isolated version-1 fixture: retain all real contact data and the
+        // original schema, removing only the version-2 derived index objects.
+        try (SQLiteDatabase db = SQLiteDatabase.openDatabase(dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READWRITE)) {
+            ArrayList<String> triggers = new ArrayList<>();
+            try (Cursor c = db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                    + " AND name GLOB 'contactables_name_*'", null)) {
+                while (c.moveToNext()) triggers.add(c.getString(0));
+            }
+            for (String trigger : triggers) db.execSQL("DROP TRIGGER " + trigger);
+            db.execSQL("DROP TABLE contactables_name_index");
+            db.execSQL("DROP TABLE contactables_name_dirty");
+            db.execSQL("DROP TABLE contactables_name_metadata");
+            db.setVersion(1);
+        }
+        ContentProvider upgraded = newContactsProvider(null, null, dbFile);
+        upgraded.attachInfo(observerRecordingContext(upgraded, new ArrayList<>()), info);
+        try {
+            check(data1Values(upgraded, filter.buildUpon().appendPath("Person Different").build(), "data1").equals(List.of(
+                            "+33155550002", "b@opaque.invalid")),
+                    "schema upgrade builds the index from existing data without changing contactable rows");
+            SQLiteDatabase db = (SQLiteDatabase) method(upgraded.getClass(), "openDatabase").invoke(upgraded);
+            check(db.getVersion() == 2, "version-1 Contacts database upgrades to the name-index schema");
+        } finally {
+            upgraded.shutdown();
+        }
+    }
+
     private static void testOrdinaryThumbnails(File dbDir) throws Exception {
         ContentProvider provider = newContactsProvider(
                 null, null, new File(dbDir, "contacts-thumbnails.db"));
@@ -625,7 +955,7 @@ public final class ContactsProviderContractTest {
         }
         try (SQLiteDatabase db = SQLiteDatabase.openDatabase(
                 dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY)) {
-            check(db.getVersion() == 1, "Fresh Contacts schema starts at version 1");
+            check(db.getVersion() == 2, "Fresh Contacts schema includes the Contactables name index");
         }
         ContentProvider reopened = newContactsProvider(null, null, dbFile);
         reopened.attachInfo(observerRecordingContext(reopened, new ArrayList<>()), info);
@@ -1397,6 +1727,9 @@ public final class ContactsProviderContractTest {
         try {
             testContactsSchemaViewsStrictAndFallback(dbDir);
             testOrdinaryDiscoveryRoutes(dbDir);
+            testContactablesRoutes(dbDir);
+            testContactablesPhonePrefixes(dbDir);
+            testContactablesNamesAndUpgrade(dbDir);
             testOrdinaryThumbnails(dbDir);
             testProfileNamespaceAndLifecycle(dbDir);
             testProfileAssetsAndSyncState(dbDir);
@@ -1432,6 +1765,11 @@ public final class ContactsProviderContractTest {
                             ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE);
                     nm.put(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, "Contact " + (i + 1));
                     h.provider.insert(source(13303, PKG_WRITE), ContactsContract.Data.CONTENT_URI, nm, null);
+                    ContentValues phone = new ContentValues();
+                    phone.put(ContactsContract.Data.RAW_CONTACT_ID, rawId);
+                    phone.put(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE);
+                    phone.put(ContactsContract.CommonDataKinds.Phone.NUMBER, "+1650555010" + (i + 1));
+                    h.provider.insert(source(13303, PKG_WRITE), ContactsContract.Data.CONTENT_URI, phone, null);
                     try (Cursor rc = h.provider.query(source(13303, PKG_WRITE),
                             ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, rawId),
                             new String[] { ContactsContract.RawContacts.CONTACT_ID }, null, null)) {
@@ -1464,6 +1802,10 @@ public final class ContactsProviderContractTest {
                     check(c != null && c.getCount() == 2,
                             "Read app queries contacts via IContentProvider cleanly");
                 }
+                try (Cursor c = h.provider.query(source(13302, PKG_READ),
+                        ContactsContract.CommonDataKinds.Contactables.CONTENT_URI, new String[] {"data1"}, null, null)) {
+                    check(c != null && c.getCount() == 2, "READ_CONTACTS admits the populated contactables route");
+                }
                 ArrayList<ContentProviderOperation> queries = new ArrayList<>();
                 queries.add(ContentProviderOperation.newAssertQuery(ContactsContract.Contacts.CONTENT_URI)
                         .withExpectedCount(2).build());
@@ -1493,6 +1835,12 @@ public final class ContactsProviderContractTest {
                         new String[] { ContactsContract.Contacts._ID }, null, null)) {
                     check(c != null && c.getCount() == 2, "Legacy targetSdk 22 app initially reads contacts");
                 }
+                for (Uri uri : List.of(ContactsContract.CommonDataKinds.Contactables.CONTENT_URI,
+                        ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI.buildUpon().appendPath("+1650").build())) {
+                    try (Cursor c = h.provider.query(source(13304, PKG_LEGACY), uri, new String[] {"data1"}, null, null)) {
+                        check(c != null && c.getCount() == 2, "legacy caller initially receives real rows from both contactables routes");
+                    }
+                }
             });
             as(Process.myPid(), Process.SYSTEM_UID, () -> pm.permissions().updatePermissionFlags(
                     PKG_LEGACY, Manifest.permission.READ_CONTACTS,
@@ -1509,6 +1857,12 @@ public final class ContactsProviderContractTest {
                         new String[] {ContactsContract.Contacts._ID}, null, null)) {
                     check(c != null && c.getCount() == 0,
                             "Revoked legacy AppOp returns a rejected query with no rows");
+                }
+                for (Uri uri : List.of(ContactsContract.CommonDataKinds.Contactables.CONTENT_URI,
+                        ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI.buildUpon().appendPath("+1650").build())) {
+                    try (Cursor c = h.provider.query(source(13304, PKG_LEGACY), uri, new String[] {"data1"}, null, null)) {
+                        check(c != null && c.getCount() == 0, "revoked READ_CONTACTS AppOp blocks both contactables routes");
+                    }
                 }
             });
 
@@ -1536,6 +1890,11 @@ public final class ContactsProviderContractTest {
                 rejects(SecurityException.class, () -> h.provider.query(caller,
                         ContactsContract.Contacts.CONTENT_URI,
                         new String[] {ContactsContract.Contacts._ID}, null, null));
+                rejects(SecurityException.class, () -> h.provider.query(caller,
+                        ContactsContract.CommonDataKinds.Contactables.CONTENT_URI, new String[] {"data1"}, null, null));
+                rejects(SecurityException.class, () -> h.provider.query(caller,
+                        ContactsContract.CommonDataKinds.Contactables.CONTENT_FILTER_URI.buildUpon().appendPath("+1650").build(),
+                        new String[] {"data1"}, null, null));
                 rejects(SecurityException.class, () -> h.provider.delete(caller, grantedUri, null));
                 rejects(SecurityException.class, () -> h.provider.query(caller,
                         ContactsContract.Profile.CONTENT_URI, new String[] {"_id"}, null, null));
