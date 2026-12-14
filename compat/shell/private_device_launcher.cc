@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gesher::shell {
@@ -82,18 +83,65 @@ bool ApkPath(const std::u16string& value) {
   const auto dot = path.find_last_of(L'.');
   return dot != std::wstring::npos && AnyOf(path.substr(dot), {L".apk", L".apks", L".apkm", L".xapk", L".apk+"});
 }
-DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, bool desktop,
+std::wstring PublicShellCachePath(const std::wstring& selected_profile) {
+  if (!selected_profile.empty()) return selected_profile + L"\\public-shell";
+  PWSTR local = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)))
+    return {};
+  const std::wstring cache = std::wstring(local) + L"\\Gesher\\public-shell";
+  CoTaskMemFree(local);
+  return cache;
+}
+constexpr wchar_t kPublicShellSynced[] = L"\\.packages-synced-v1";
+constexpr char kPublicShellSyncReceipt[] = "Gesher public shell bootstrap v1\n";
+bool PublicShellSynced(const std::wstring& cache) {
+  HANDLE file = CreateFileW((cache + kPublicShellSynced).c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  char receipt[sizeof(kPublicShellSyncReceipt) - 1]{};
+  DWORD read = 0;
+  const bool complete = GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+      !info.nFileSizeHigh && info.nFileSizeLow == sizeof(receipt) &&
+      ReadFile(file, receipt, sizeof(receipt), &read, nullptr) && read == sizeof(receipt) &&
+      std::string_view(receipt, sizeof(receipt)) == kPublicShellSyncReceipt;
+  CloseHandle(file);
+  return complete;
+}
+DWORD MarkPublicShellSynced(const std::wstring& cache) {
+  if (!CreateDirectoryW(cache.c_str(), nullptr)) {
+    const DWORD status = GetLastError();
+    if (status != ERROR_ALREADY_EXISTS) return status;
+  }
+  wchar_t temporary[32768]{};
+  if (!GetTempFileNameW(cache.c_str(), L"gsp", 0, temporary)) return GetLastError();
+  HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    const DWORD status = GetLastError(); DeleteFileW(temporary); return status;
+  }
+  DWORD written = 0;
+  DWORD status = ERROR_SUCCESS;
+  if (!WriteFile(file, kPublicShellSyncReceipt, sizeof(kPublicShellSyncReceipt) - 1, &written, nullptr) ||
+      written != sizeof(kPublicShellSyncReceipt) - 1 || !FlushFileBuffers(file)) status = ERROR_WRITE_FAULT;
+  CloseHandle(file);
+  // Publish only after every helper succeeds and this receipt is durable. A
+  // partial cache, helper failure or interrupted write must remain retryable.
+  if (status == ERROR_SUCCESS && !MoveFileExW(temporary, (cache + kPublicShellSynced).c_str(),
+      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) status = GetLastError();
+  DeleteFileW(temporary);
+  return status;
+}
+DWORD DesktopShell(const std::wstring& selected_profile, const std::wstring& operation,
+                   const std::wstring& value, bool desktop,
                    const std::wstring& receipt = {}) {
   std::vector<wchar_t> module(32768);
   const DWORD count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
   if (!count || count >= module.size()) return ERROR_INVALID_NAME;
-  PWSTR local = nullptr;
-  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)))
-    return ERROR_PATH_NOT_FOUND;
-  const auto selected_profile = Profile();
-  const std::wstring cache = selected_profile.empty() ? std::wstring(local) + L"\\Gesher\\public-shell"
-      : selected_profile + L"\\public-shell";
-  CoTaskMemFree(local);
+  const std::wstring cache = PublicShellCachePath(selected_profile);
+  if (cache.empty()) return ERROR_PATH_NOT_FOUND;
   const std::wstring executable(module.data(), count);
   std::wstring command = Quote(executable) + L" public-shell-helper " + operation + L" " +
       Quote(value) + L" " + Quote(cache) + (desktop ? L" --desktop-shortcut" : L"");
@@ -149,7 +197,7 @@ DWORD SyncPublicPackage(const usb_storage::PrivateDeviceRequest& operation, cons
   DWORD written = 0;
   if (!WriteFile(file, reply.output.data(), static_cast<DWORD>(reply.output.size()), &written, nullptr) ||
       written != reply.output.size() || !FlushFileBuffers(file)) status = ERROR_WRITE_FAULT;
-  else status = DesktopShell(L"sync", path, desktop);
+  else status = DesktopShell(std::wstring(operation.profile.begin(), operation.profile.end()), L"sync", path, desktop);
   CloseHandle(file); DeleteFileW(path); return status;
 }
 std::vector<std::u16string> ReceiptPackages(const std::string& output) {
@@ -167,6 +215,25 @@ std::vector<std::u16string> ReceiptPackages(const std::string& output) {
     }
   }
   return packages;
+}
+DWORD SyncPublicPackagesOnStart(const usb_storage::PrivateDeviceRequest& operation) {
+  const auto cache = PublicShellCachePath(std::wstring(operation.profile.begin(), operation.profile.end()));
+  if (cache.empty()) return ERROR_PATH_NOT_FOUND;
+  if (PublicShellSynced(cache)) return ERROR_SUCCESS;
+  usb_storage::PrivateDeviceRequest request;
+  request.operation = usb_storage::PrivateDeviceOperation::kList;
+  request.profile = operation.profile;
+  usb_storage::PrivateDeviceReply reply;
+  DWORD status = CallDesktop(request, &reply);
+  if (status != ERROR_SUCCESS) return status;
+  if (reply.status != ERROR_SUCCESS) return reply.status;
+  // One existing package does not prove the upgrade's cache is complete: an
+  // earlier launch or an interrupted bootstrap may have published only it.
+  for (const auto& package : ReceiptPackages(reply.output)) {
+    const DWORD result = SyncPublicPackage(operation, package, false);
+    if (result != ERROR_SUCCESS) status = result;
+  }
+  return status == ERROR_SUCCESS ? MarkPublicShellSynced(cache) : status;
 }
 bool PrintObservedExit(const std::string& output, DWORD status) {
   bool observed = false;
@@ -259,7 +326,7 @@ int CompletePrivateApkInfo(const std::wstring& report) {
   DWORD written = 0;
   if (!WriteFile(file, metadata.data(), static_cast<DWORD>(metadata.size()), &written, nullptr) ||
       written != metadata.size() || !FlushFileBuffers(file)) status = ERROR_WRITE_FAULT;
-  else status = DesktopShell(L"report-installed", report, false, path);
+  else status = DesktopShell(profile, L"report-installed", report, false, path);
   CloseHandle(file); DeleteFileW(path);
   return static_cast<int>(status);
 }
@@ -411,14 +478,15 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (status == ERROR_SUCCESS && !elevated_retry) {
     DWORD integrated = ERROR_SUCCESS;
     if (request.operation == PrivateDeviceOperation::kUninstall && request.arguments.size() == 1) {
-      integrated = DesktopShell(L"remove", std::wstring(request.arguments[0].begin(), request.arguments[0].end()), false);
+      integrated = DesktopShell(profile, L"remove", std::wstring(request.arguments[0].begin(), request.arguments[0].end()), false);
     } else if (request.operation == PrivateDeviceOperation::kInstall || request.operation == PrivateDeviceOperation::kLaunch || command == L"sync-shortcuts") {
       const bool desktop = std::find(request.arguments.begin(), request.arguments.end(), u"--desktop-shortcut") != request.arguments.end();
       for (const auto& package : ReceiptPackages(reply.output)) {
         const DWORD result = SyncPublicPackage(request, package, desktop);
         if (result != ERROR_SUCCESS) integrated = result;
       }
-    }
+    } else if (request.operation == PrivateDeviceOperation::kEnsureDevice)
+      integrated = SyncPublicPackagesOnStart(request);
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));
   }
   const bool application_exit = request.operation == PrivateDeviceOperation::kLaunch && PrintObservedExit(reply.output, status);

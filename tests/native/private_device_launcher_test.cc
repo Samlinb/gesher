@@ -1,5 +1,7 @@
-// Isolated desktop routing boundary, with an explicit IPC stand-in. Actual SCM
-// authentication, private application execution and consent run in installed CI.
+// Isolated desktop routing boundary, with explicit IPC and public-shell helper
+// stand-ins. Startup synchronization uses the real launcher, temporary receipt
+// files and child processes. Actual SCM authentication, Java shell integration,
+// private application execution and consent run in installed CI.
 #include "../../compat/shell/private_device_launcher.h"
 #include "../../compat/usb_storage/private_device_control.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
@@ -16,6 +18,13 @@ using namespace gesher::usb_storage;
 PrivateDeviceRequest captured;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
 int calls = 0, checks = 0;
+struct SyncReplies {
+  bool enabled = false;
+  DWORD list_transport = ERROR_SUCCESS, list_status = ERROR_SUCCESS;
+  std::string list_output = "package\torg.example.first\tFirst\npackage\torg.example.second\tSecond\n";
+  std::u16string failed_package;
+  std::vector<PrivateDeviceRequest> requests;
+} sync_replies;
 void Check(bool value, const char* message) {
   ++checks;
   if (!value) { std::fprintf(stderr, "FAIL private desktop route: %s\n", message); std::exit(1); }
@@ -26,6 +35,207 @@ std::optional<int> Route(std::initializer_list<const wchar_t*> arguments) {
   std::vector<wchar_t*> argv;
   for (auto& argument : owned) argv.push_back(argument.data());
   return gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
+}
+std::string PublicReceipt(const std::string& package) {
+  return "format=Gesher public shell v1\npackage=" + package +
+      "\nowner=00000000-0000-0000-0000-000000000001\nlabel=Startup fixture\n"
+      "version_code=1\nversion_name=1.0\nlauncher=" +
+      (package == "org.example.first" ? "true" : "false") + "\nschemes=\nicon=\n";
+}
+bool IsFile(const std::wstring& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+bool ReadText(const std::wstring& path, std::string* text) {
+  // The launcher still owns the receipt with write access while its helper reads it.
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER size{};
+  bool ok = GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart <= 65536;
+  if (ok) {
+    text->resize(static_cast<size_t>(size.QuadPart));
+    DWORD count = 0;
+    ok = ReadFile(file, text->data(), static_cast<DWORD>(text->size()), &count, nullptr) &&
+        count == text->size();
+  }
+  CloseHandle(file);
+  return ok;
+}
+bool WriteText(const std::wstring& path, const std::string& text) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  DWORD count = 0;
+  const bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &count, nullptr) &&
+      count == text.size();
+  CloseHandle(file);
+  return ok;
+}
+bool MakeDirectory(const std::wstring& path) {
+  if (CreateDirectoryW(path.c_str(), nullptr)) return true;
+  if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+int PublicShellHelper(int argc, wchar_t** argv) {
+  // Reject an unexpected --desktop-shortcut as well as any other operation.
+  if (argc != 5 || std::wstring(argv[2]) != L"sync") return ERROR_INVALID_PARAMETER;
+  wchar_t expected[32768]{};
+  const DWORD length = GetEnvironmentVariableW(L"GESHER_TEST_PUBLIC_SHELL_CACHE", expected, std::size(expected));
+  if (!length || length >= std::size(expected) ||
+      CompareStringOrdinal(expected, -1, argv[4], -1, TRUE) != CSTR_EQUAL)
+    return ERROR_INVALID_PARAMETER;
+  std::string receipt;
+  if (!ReadText(argv[3], &receipt)) return ERROR_READ_FAULT;
+  std::wstring package;
+  if (receipt == PublicReceipt("org.example.first")) package = L"org.example.first";
+  else if (receipt == PublicReceipt("org.example.second")) package = L"org.example.second";
+  else return ERROR_INVALID_DATA;
+  const std::wstring cache(argv[4]);
+  if (package == L"org.example.second" && IsFile(cache + L"\\.fail-helper-second"))
+    return ERROR_WRITE_FAULT;
+  if (!MakeDirectory(cache) || !MakeDirectory(cache + L"\\" + package)) return ERROR_CANNOT_MAKE;
+  return WriteText(cache + L"\\" + package + L"\\metadata.properties", receipt)
+      ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
+}
+struct SyncFixture {
+  std::wstring profile, cache, marker;
+  explicit SyncFixture(const wchar_t* name) {
+    wchar_t temp[32768]{};
+    Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "startup fixture temporary root");
+    profile = std::wstring(temp) + L"gesher start sync " + std::to_wstring(GetCurrentProcessId()) + L" " + name;
+    cache = profile + L"\\public-shell";
+    marker = cache + L"\\.packages-synced-v1";
+    Check(CreateDirectoryW(profile.c_str(), nullptr), "create fresh owned startup profile");
+    Check(SetEnvironmentVariableW(L"GESHER_PROFILE", profile.c_str()) &&
+        SetEnvironmentVariableW(L"GESHER_TEST_PUBLIC_SHELL_CACHE", cache.c_str()), "select isolated startup profile");
+    sync_replies = {}; sync_replies.enabled = true;
+    transport = response = ERROR_SUCCESS;
+  }
+  ~SyncFixture() {
+    for (const auto* package : {L"org.example.first", L"org.example.second"}) {
+      const auto directory = cache + L"\\" + package;
+      const auto metadata = directory + L"\\metadata.properties";
+      if (IsFile(metadata)) Check(DeleteFileW(metadata.c_str()), "remove owned helper metadata");
+      if (GetFileAttributesW(directory.c_str()) != INVALID_FILE_ATTRIBUTES)
+        Check(RemoveDirectoryW(directory.c_str()), "remove owned package directory");
+    }
+    for (const auto& path : {marker, cache + L"\\.fail-helper-second"})
+      if (IsFile(path)) Check(DeleteFileW(path.c_str()), "remove owned startup fixture state");
+    if (GetFileAttributesW(cache.c_str()) != INVALID_FILE_ATTRIBUTES)
+      Check(RemoveDirectoryW(cache.c_str()), "remove empty public cache");
+    Check(RemoveDirectoryW(profile.c_str()), "remove owned startup profile");
+    SetEnvironmentVariableW(L"GESHER_PROFILE", nullptr);
+    SetEnvironmentVariableW(L"GESHER_TEST_PUBLIC_SHELL_CACHE", nullptr);
+    sync_replies.enabled = false;
+  }
+  void Requests(std::initializer_list<PrivateDeviceOperation> expected) const {
+    Check(sync_replies.requests.size() == expected.size() &&
+        std::equal(expected.begin(), expected.end(), sync_replies.requests.begin(),
+            [](auto operation, const auto& request) { return operation == request.operation; }),
+        "startup makes exactly the expected IPC calls");
+    for (const auto& request : sync_replies.requests) {
+      const std::wstring selected(request.profile.begin(), request.profile.end());
+      Check(CompareStringOrdinal(selected.c_str(), -1, profile.c_str(), -1, TRUE) == CSTR_EQUAL,
+          "all startup requests keep the selected profile");
+    }
+    sync_replies.requests.clear();
+  }
+  bool Metadata(const wchar_t* package) const {
+    std::string text;
+    const std::wstring name(package);
+    return ReadText(cache + L"\\" + name + L"\\metadata.properties", &text) &&
+        text == PublicReceipt(std::string(name.begin(), name.end()));
+  }
+};
+void StartSynchronization() {
+  using Op = PrivateDeviceOperation;
+  {
+    SyncFixture fixture(L"partial");
+    Check(MakeDirectory(fixture.cache) && MakeDirectory(fixture.cache + L"\\org.example.first") &&
+        WriteText(fixture.cache + L"\\org.example.first\\metadata.properties", ""),
+        "seed one incomplete package entry from an earlier launch");
+    sync_replies.failed_package = u"org.example.second";
+    Check(Route({L"start"}) == ERROR_SUCCESS, "package sync failure does not undo a successful start");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
+        !IsFile(fixture.marker), "partial cache is repaired but incomplete synchronization is not committed");
+    sync_replies.failed_package.clear();
+    Check(Route({L"start"}) == ERROR_SUCCESS, "next start retries incomplete package synchronization");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
+        IsFile(fixture.marker), "both launchable and non-launchable packages are published before completion");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "completed synchronization keeps the fast startup path");
+    fixture.Requests({Op::kEnsureDevice});
+    Check(WriteText(fixture.marker, ""), "simulate a truncated completion record");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "a truncated completion record does not suppress recovery");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(Route({L"start"}) == ERROR_SUCCESS, "recovery writes a usable completion record");
+    fixture.Requests({Op::kEnsureDevice});
+  }
+  {
+    SyncFixture fixture(L"list errors");
+    sync_replies.list_transport = ERROR_TIMEOUT;
+    Check(Route({L"start"}) == ERROR_SUCCESS, "list transport failure preserves the successful start");
+    fixture.Requests({Op::kEnsureDevice, Op::kList});
+    Check(!IsFile(fixture.marker), "transport failure cannot mark synchronization complete");
+    sync_replies.list_transport = ERROR_SUCCESS; sync_replies.list_status = ERROR_ACCESS_DENIED;
+    Check(Route({L"start"}) == ERROR_SUCCESS, "list service failure preserves the successful start");
+    fixture.Requests({Op::kEnsureDevice, Op::kList});
+    Check(!IsFile(fixture.marker), "service failure cannot mark synchronization complete");
+    sync_replies.list_status = ERROR_SUCCESS;
+    Check(Route({L"start"}) == ERROR_SUCCESS, "list failure is retried on the following start");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
+        IsFile(fixture.marker), "list recovery publishes every package");
+  }
+  {
+    SyncFixture fixture(L"helper failure");
+    const auto blocker = fixture.cache + L"\\.fail-helper-second";
+    Check(MakeDirectory(fixture.cache) && WriteText(blocker, ""), "arrange an isolated helper write failure");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "helper failure does not undo a successful start");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
+        !IsFile(fixture.marker), "a failed child helper cannot complete synchronization");
+    Check(DeleteFileW(blocker.c_str()), "remove the isolated helper failure");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "next start retries after a child helper failure");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.second") && IsFile(fixture.marker), "helper recovery commits the complete cache");
+  }
+  {
+    SyncFixture fixture(L"empty");
+    sync_replies.list_output.clear();
+    Check(Route({L"start"}) == ERROR_SUCCESS, "start with no installed packages succeeds");
+    fixture.Requests({Op::kEnsureDevice, Op::kList});
+    Check(IsFile(fixture.marker) && !fixture.Metadata(L"org.example.first"),
+        "a successfully enumerated empty device completes without a package helper");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "an empty device does not repeat enumeration on every start");
+    fixture.Requests({Op::kEnsureDevice});
+  }
+  {
+    SyncFixture fixture(L"profile selection");
+    response = ERROR_ACCESS_DENIED;
+    Check(Route({L"start"}) == ERROR_ACCESS_DENIED, "a refused start does not attempt public synchronization");
+    fixture.Requests({Op::kEnsureDevice});
+    response = ERROR_SUCCESS;
+    Check(Route({L"--private-elevated", L"--private-profile", fixture.profile.c_str(), L"start"}) == ERROR_SUCCESS,
+        "the elevated preparation child does not integrate the desktop");
+    fixture.Requests({Op::kEnsureDevice});
+    Check(!IsFile(fixture.marker), "refused and elevated-only starts do not create completion records");
+    const auto unselected = fixture.profile + L"\\unselected";
+    Check(CreateDirectoryW(unselected.c_str(), nullptr) &&
+        SetEnvironmentVariableW(L"GESHER_PROFILE", unselected.c_str()), "select a different environment profile");
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"start"}) == ERROR_SUCCESS,
+        "an explicit profile overrides the environment for public synchronization");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
+        IsFile(fixture.marker) &&
+        GetFileAttributesW((unselected + L"\\public-shell").c_str()) == INVALID_FILE_ATTRIBUTES,
+        "metadata and completion record belong to the requested profile only");
+    Check(RemoveDirectoryW(unselected.c_str()), "remove unused environment profile");
+  }
+  std::puts("PASS startup synchronization: real routing, receipt files and child processes; IPC and helper stand-ins");
 }
 void ConfirmedInputs() {
   wchar_t temp[32768]{};
@@ -92,10 +302,30 @@ void PublishedFiles() {
 }
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
-  ++calls; captured = request; reply->status = response; return transport;
+  ++calls; captured = request; reply->status = response;
+  if (sync_replies.enabled) {
+    sync_replies.requests.push_back(request);
+    if (transport != ERROR_SUCCESS || response != ERROR_SUCCESS) return transport;
+    if (request.operation == PrivateDeviceOperation::kList) {
+      reply->status = sync_replies.list_status;
+      reply->output = sync_replies.list_output;
+      return sync_replies.list_transport;
+    }
+    if (request.operation == PrivateDeviceOperation::kPublicShell) {
+      if (request.arguments.size() != 1) return ERROR_INVALID_PARAMETER;
+      const auto& package = request.arguments[0];
+      if (package == sync_replies.failed_package) reply->status = ERROR_READ_FAULT;
+      else reply->output = PublicReceipt(std::string(package.begin(), package.end()));
+    }
+  }
+  return transport;
 }
 }
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+  if (argc > 1) {
+    if (std::wstring(argv[1]) == L"public-shell-helper") return PublicShellHelper(argc, argv);
+    return ERROR_INVALID_PARAMETER;
+  }
   PublishedFiles();
   ConfirmedInputs();
   const auto block = [](std::initializer_list<const wchar_t*> entries) {
@@ -149,6 +379,7 @@ int wmain() {
   Check(!Route({L"input.apk", L"--single-process"}) && calls == before, "explicit cohost mode stays separately supervised");
   Check(!Route({L"input.apk", L"--Single-Process"}) && calls == before, "existing case-insensitive cohost flag stays separately supervised");
   Check(!Route({L"input.apk", L"--system-server"}) && calls == before, "explicit scoped mode stays separately supervised");
-  std::printf("PASS: %d private desktop routing boundary checks (IPC stand-in only)\n", checks);
+  StartSynchronization();
+  std::printf("PASS: %d private desktop routing checks (IPC and public-shell helper stand-ins)\n", checks);
   return 0;
 }

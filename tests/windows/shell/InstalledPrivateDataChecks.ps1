@@ -7,6 +7,59 @@ $ErrorActionPreference = 'Stop'
 $app = $RuntimeDirectory
 $null = New-Item -ItemType Directory -Force $EvidenceDirectory
 $package = 'com.gesher.lifecycle'
+# Emulate an upgraded/partially published desktop cache without modifying the
+# installed package or the sealed private data. Exercise the real service,
+# native start command and Java public-shell helper, then the panel's reader.
+$script:PublicShellRoot = Join-Path $env:LOCALAPPDATA 'Gesher/public-shell'
+$publicMetadata = Join-Path $script:PublicShellRoot "$package/metadata.properties"
+$publicIcon = Join-Path $script:PublicShellRoot "$package/icon.ico"
+$publicBootstrap = Join-Path $script:PublicShellRoot '.packages-synced-v1'
+if (-not (Test-Path -LiteralPath $publicMetadata -PathType Leaf)) {
+    throw 'The installed lifecycle fixture has no public metadata before the recovery probe'
+}
+$desktop = [Environment]::GetFolderPath('DesktopDirectory')
+$desktopLinksBefore = @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File | ForEach-Object Name | Sort-Object)
+Remove-Item -LiteralPath $publicMetadata
+if (Test-Path -LiteralPath $publicIcon) { Remove-Item -LiteralPath $publicIcon }
+if (Test-Path -LiteralPath $publicBootstrap) { Remove-Item -LiteralPath $publicBootstrap }
+$recovery = Invoke-InstalledGesher start | Out-String
+$recoveryCode = $LASTEXITCODE
+$recovery | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'public-shell-recovery.txt')
+if ($recoveryCode -ne 0 -or $recovery -match 'desktop integration failed' -or
+    -not (Test-Path -LiteralPath $publicMetadata -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $publicBootstrap -PathType Leaf)) {
+    throw 'Start did not republish the real installed package and finish public-shell recovery'
+}
+if ([IO.File]::ReadAllText($publicBootstrap) -cne "Gesher public shell bootstrap v1`n") {
+    throw 'Public-shell recovery did not publish a complete bootstrap receipt'
+}
+# Support both the existing panel and its module-based composition (#817).
+# Extract only the readers: loading a full UI module would also run its setup.
+foreach ($reader in @(
+    @{ Name = 'ConvertFrom-PropertiesEscapes'; Module = 'gesher-panel-proxy.ps1' },
+    @{ Name = 'Get-InstalledApps'; Module = 'gesher-panel-apps.ps1' }
+)) {
+    $name = $reader.Name
+    $source = Join-Path $app $reader.Module
+    if (-not (Test-Path -LiteralPath $source)) { $source = Join-Path $app 'gesher-control-panel.ps1' }
+    $tokens = $null; $parseErrors = $null
+    $panel = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+    $definition = $panel.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    if (-not $definition) { throw "Missing installed panel function: $name" }
+    Invoke-Expression $definition.Extent.Text
+}
+$recovered = @(Get-InstalledApps | Where-Object { $_.Package -ceq $package })
+if ($recovered.Count -ne 1 -or -not $recovered[0].Launchable -or -not $recovered[0].IconPath) {
+    throw 'The production panel reader did not recover the installed app, its launcher and icon'
+}
+$desktopLinksAfter = @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' -File | ForEach-Object Name | Sort-Object)
+if (($desktopLinksBefore -join "`n") -cne ($desktopLinksAfter -join "`n")) {
+    throw 'Automatic public-shell recovery added or removed desktop shortcuts without a request'
+}
+'PASS  installed public-shell recovery: real service and Java helper restore the panel entry without desktop shortcuts'
 $marker = 'Gesher installed private-data fixture ' + [guid]::NewGuid()
 $file = Join-Path $privateData "data/$package/files/gesher-ci-private.txt"
 $null = New-Item -ItemType Directory -Force (Split-Path $file)
