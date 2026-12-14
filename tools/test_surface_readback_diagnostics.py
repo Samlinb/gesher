@@ -79,10 +79,13 @@ public static class GesherWin32 {
   public static int Captures;
   public static string Mode;
   public static bool IsWindow(IntPtr hwnd) {
-    if (Mode == "window-observation-error") throw new InvalidOperationException("controlled observation boundary");
     return hwnd == (IntPtr)0x1234;
   }
-  public static uint ProcessId(IntPtr hwnd) { return 4321; }
+  public static uint ProcessId(IntPtr hwnd) {
+    // IsWindow also selects live windows; fail only inside the diagnostic observer.
+    if (Mode == "window-observation-error") throw new InvalidOperationException("controlled observation boundary");
+    return 4321;
+  }
   public static int[] ClientSize(IntPtr hwnd) { return new int[] { 2, 2 }; }
   public static int[] Capture(IntPtr hwnd) {
     Captures++;
