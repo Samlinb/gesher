@@ -2177,7 +2177,7 @@ function Show-ModernMessageDialog {
     $dialog.FindName('BtnOk').Content = Get-GesherText 'cp_dialog_ok'
     $diagnostics = $dialog.FindName('BtnDiagnostics')
     if ($IsError) {
-        $diagnostics.Visibility = [System.Windows.Visibility]::Visible
+        $diagnostics.Visibility = 'Visible'
         $diagnostics.Content = Get-GesherText 'cp_btn_export_logs'
         $diagnostics.Add_Click({ Start-PanelDiagnostics 'Export' })
     }

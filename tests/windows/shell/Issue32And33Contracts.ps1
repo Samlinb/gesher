@@ -153,6 +153,7 @@ Write-Host "PASS: $($script:DialogChecks - $beforeActionChecks) production dialo
 
 # Run the actual XAML preparation and post-load text assignments. Only WPF
 # construction is modeled, using controls named by the production XAML itself.
+function Start-PanelDiagnostics([string] $Action) { $script:DiagnosticsAction = $Action }
 function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
     $definition = $panelAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
@@ -184,7 +185,9 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
             Text = $element.GetAttribute('Text')
             Content = $element.GetAttribute('Content')
             Visibility = $element.GetAttribute('Visibility')
+            Handler = $null
         }
+        $controls[$element.GetAttribute('Name')] | Add-Member -MemberType ScriptMethod -Name Add_Click -Value { param($handler) $this.Handler = $handler }
     }
     $dialog = [pscustomobject]@{ Title = $dialogXaml.DocumentElement.GetAttribute('Title'); Controls = $controls; Resources = @{} }
     $dialog | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($name) $this.Controls[$name] }
@@ -204,6 +207,15 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
         }
     } else {
         Assert-Dialog ($dialog.FindName('BtnOk').Content -ceq (Get-GesherText 'cp_dialog_ok')) 'Message action retains the actual localized label'
+        $diagnostics = $dialog.FindName('BtnDiagnostics')
+        if ($OptionalText) {
+            Assert-Dialog ($diagnostics.Visibility -eq 'Visible' -and $null -ne $diagnostics.Handler) 'Error dialog offers diagnostics'
+            $script:DiagnosticsAction = $null
+            & $diagnostics.Handler
+            Assert-Dialog ($script:DiagnosticsAction -ceq 'Export') 'Error action invokes full diagnostics export'
+        } else {
+            Assert-Dialog ($diagnostics.Visibility -eq 'Collapsed' -and $null -eq $diagnostics.Handler) 'Information dialog does not offer error diagnostics'
+        }
     }
 }
 $beforeTextChecks = $script:DialogChecks
