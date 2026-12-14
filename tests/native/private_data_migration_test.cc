@@ -93,6 +93,89 @@ int wmain() try {
   reopened.close();
   metadata.close(); nodes.clear(); root.close(); saved_nodes.clear(); backup.close();
   Check(DeleteFileW(saved.c_str()), "delete backup"); Check(RemoveDirectoryW(source.c_str()), "remove source"); Check(RemoveDirectoryW(recovery.c_str()), "remove recovery");
+
+  primitive_phase = "LX FIFO inventory and retirement";
+  const auto fifo_source = base + L"-fifo-source", fifo_recovery = base + L"-fifo-recovery", fifo_regular = base + L"-fifo-regular";
+  Check(CreateDirectoryW(fifo_source.c_str(), nullptr), "fifo source dir");
+  Check(CreateDirectoryW(fifo_recovery.c_str(), nullptr), "fifo recovery dir");
+  Check(CreateDirectoryW(fifo_regular.c_str(), nullptr), "fifo regular dir");
+  const auto fifo_src_leaf = fifo_source + L"\\Lokalise.note", fifo_rec_leaf = fifo_recovery + L"\\Lokalise.note", fifo_reg_leaf = fifo_regular + L"\\Lokalise.note";
+  Put(fifo_src_leaf, {}); Put(fifo_rec_leaf, {}); Put(fifo_reg_leaf, {});
+  {
+    auto f1 = File(fifo_src_leaf, GENERIC_READ | GENERIC_WRITE, 0); SetFifo(f1.value); Check(IsFifo(f1.value), "source tagged as LX FIFO");
+    auto f2 = File(fifo_rec_leaf, GENERIC_READ | GENERIC_WRITE, 0); SetFifo(f2.value); Check(IsFifo(f2.value), "recovery tagged as LX FIFO");
+  }
+  {
+    Handle raw_fifo(CreateFileW(fifo_src_leaf.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    Check(raw_fifo.value != INVALID_HANDLE_VALUE, "open raw fifo");
+    bool denied = false; try { Info(raw_fifo.value, false); } catch (const Failure& failure) { denied = failure.code == ERROR_CANT_ACCESS_FILE; }
+    Check(denied, "Info rejects FIFO when allow_fifo is false");
+  }
+  {
+    auto froot = File(fifo_source, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto fbackup = File(fifo_recovery, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto fregular = File(fifo_regular, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto fnodes = Inventory(froot.value, {}, true);
+    auto fsaved = Inventory(fbackup.value);
+    auto fplain = Inventory(fregular.value);
+    Check(fnodes.size() == 2 && fnodes[1].fifo && fsaved.size() == 2 && fsaved[1].fifo, "Inventory marks LX FIFO nodes");
+    Check(InventoryDigest(fnodes, false) == InventoryDigest(fsaved, false), "LX FIFO digest matches");
+    Check(InventoryDigest(fnodes, false) != InventoryDigest(fplain, false), "LX FIFO digest differs from regular empty file");
+    // Fixed version-2 journal digests from before FIFO support. The fixture is
+    // an empty root and empty Lokalise.note, without EAs or alternate streams.
+    // Use zero FileIDs only for this digest fixture so the identity-bound value
+    // is independent of the volume and of the actual temporary-file allocation.
+    static_assert(sizeof(FILE_ID_INFO) == 24);
+    for (auto& node : fplain) node.id = {};
+    const auto legacy_content = InventoryDigest(fplain, false), legacy_inventory = InventoryDigest(fplain);
+    Check(Hex(legacy_content.data(), legacy_content.size()) == L"90698345ee79054318aa0d641c936bf06fc4f2b2b769e77c4a2240ca1f3028e4",
+        "version-2 recovery content digest remains compatible");
+    Check(Hex(legacy_inventory.data(), legacy_inventory.size()) == L"27764adc81863e114830bffa22d2b3ab9826ee68658682b2d3b6ccf60d799cc7",
+        "version-2 source inventory digest remains compatible");
+    {
+      const auto copy_leaf = base + L"-fifo-copy";
+      auto fcopy = File(copy_leaf, GENERIC_READ | GENERIC_WRITE, 0, CREATE_ALWAYS);
+      CopyStream(fnodes[1].file.value, fcopy.value);
+      SetFifo(fcopy.value);
+      Check(IsFifo(fcopy.value), "CopyStream + SetFifo preserves LX FIFO");
+      fcopy.close();
+      Check(DeleteFileW(copy_leaf.c_str()), "delete fifo copy control");
+    }
+    FILE_BASIC_INFO basic{}; Check(GetFileInformationByHandleEx(fnodes[1].file.value, FileBasicInfo, &basic, sizeof(basic)) != 0, "query FIFO basic info");
+    basic.FileAttributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+    Check(SetFileInformationByHandle(fsaved[1].file.value, FileBasicInfo, &basic, sizeof(basic)) != 0, "publish FIFO basic info");
+    Check(IsFifo(fsaved[1].file.value), "FIFO tag preserved after basic info publish");
+    const auto fids = ReadManifest(Manifest(fnodes));
+    Retire(&fnodes, fids, fsaved);
+  }
+  Check(DeleteFileW(fifo_rec_leaf.c_str()), "delete fifo backup");
+  Check(DeleteFileW(fifo_reg_leaf.c_str()), "delete regular control");
+  Check(RemoveDirectoryW(fifo_source.c_str()), "remove fifo source");
+  Check(RemoveDirectoryW(fifo_recovery.c_str()), "remove fifo recovery");
+  Check(RemoveDirectoryW(fifo_regular.c_str()), "remove fifo regular");
+
+  primitive_phase = "non-FIFO reparse point rejection";
+  const auto junc_base = base + L"-junction", junc_target = junc_base + L"\\target", junc_scan = junc_base + L"\\scan", junc_link = junc_scan + L"\\link";
+  Check(CreateDirectoryW(junc_base.c_str(), nullptr), "junction base");
+  Check(CreateDirectoryW(junc_target.c_str(), nullptr), "junction target");
+  Check(CreateDirectoryW(junc_scan.c_str(), nullptr), "junction scan");
+  {
+    std::wstring cmd = L"cmd.exe /c mklink /J \"" + junc_link + L"\" \"" + junc_target + L"\" >nul 2>&1";
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+    Check(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0, "mklink /J launch");
+    WaitForSingleObject(pi.hProcess, INFINITE); DWORD exit_code = 1; GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); Check(exit_code == 0, "mklink /J exit");
+  }
+  {
+    auto jroot = File(junc_scan, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    bool denied = false; try { auto jnodes = Inventory(jroot.value); } catch (const Failure& failure) { denied = failure.code == ERROR_CANT_ACCESS_FILE; }
+    Check(denied, "directory junction reparse point still rejected");
+  }
+  Check(RemoveDirectoryW(junc_link.c_str()), "remove junction link");
+  Check(RemoveDirectoryW(junc_scan.c_str()), "remove junction scan");
+  Check(RemoveDirectoryW(junc_target.c_str()), "remove junction target");
+  Check(RemoveDirectoryW(junc_base.c_str()), "remove junction base");
+
   std::puts("private data primitives passed: real DPAPI purposes/tamper, exclusive read denial, ADS snapshot, scrubbed metadata-handle retirement"); return 0;
 }
 

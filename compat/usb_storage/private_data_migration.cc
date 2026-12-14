@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #include <sddl.h>
 #include <wincrypt.h>
+#include <winioctl.h>
 #include <winternl.h>
 #include <algorithm>
 #include <array>
@@ -89,13 +90,29 @@ HANDLE Open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispositi
   if (status < 0) throw Failure{NativeError(status), status == static_cast<NTSTATUS>(0xc0000056u)};
   return result;
 }
-BY_HANDLE_FILE_INFORMATION Info(HANDLE file, bool directory) {
+constexpr DWORD kReparseTagLxFifo = 0x80000024;  // IO_REPARSE_TAG_LX_FIFO (ADR 0097)
+bool IsFifo(HANDLE file) {
+  FILE_ATTRIBUTE_TAG_INFO tag{};
+  return GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+         (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+         !(tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+         tag.ReparseTag == kReparseTagLxFifo;
+}
+void SetFifo(HANDLE file) {
+  struct { DWORD tag; WORD length, reserved; } reparse{kReparseTagLxFifo, 0, 0};
+  DWORD returned = 0;
+  Win(DeviceIoControl(file, FSCTL_SET_REPARSE_POINT, &reparse, sizeof(reparse), nullptr, 0, &returned, nullptr));
+}
+BY_HANDLE_FILE_INFORMATION Info(HANDLE file, bool directory, bool allow_fifo = false, bool* is_fifo = nullptr) {
   BY_HANDLE_FILE_INFORMATION info{};
   Need(GetFileType(file) == FILE_TYPE_DISK, ERROR_INVALID_HANDLE);
   Win(GetFileInformationByHandle(file, &info));
-  Need(!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), ERROR_CANT_ACCESS_FILE);
+  const bool reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  const bool fifo = reparse && !directory && allow_fifo && IsFifo(file);
+  Need(!reparse || fifo, ERROR_CANT_ACCESS_FILE);
   Need(bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == directory, ERROR_DIRECTORY);
   Need(directory || info.nNumberOfLinks == 1, ERROR_TOO_MANY_LINKS);
+  if (is_fifo) *is_fifo = fifo;
   return info;
 }
 FILE_ID_INFO Id(HANDLE file) { FILE_ID_INFO id{}; Win(GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id))); return id; }
@@ -301,7 +318,7 @@ bool Encrypted(HANDLE file, std::wstring_view relative) {
   return bytes == 4 && (!std::memcmp(magic.data(), "GKP1", 4) || !std::memcmp(magic.data(), "GAC2", 4));
 }
 struct Stream { std::wstring name; Handle file; };
-struct Node { Handle file; std::vector<Stream> streams; size_t parent = 0; std::wstring leaf, relative; bool directory = true; FILE_ID_INFO id{}; bool readonly_snapshot = false; };
+struct Node { Handle file; std::vector<Stream> streams; size_t parent = 0; std::wstring leaf, relative; bool directory = true; FILE_ID_INFO id{}; bool readonly_snapshot = false; bool fifo = false; };
 std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_view)>& retired = {}, bool writable = false,
     const std::function<bool(HANDLE, std::wstring_view, std::wstring_view)>& readonly_intent = {}, HANDLE authorize_token = nullptr,
     bool immutable = false, const std::function<bool(std::wstring_view)>& omit = {}, const std::function<bool()>& cancelled = {}) {
@@ -342,7 +359,8 @@ std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_v
         if (writable && readonly_intent) readonly_snapshot = readonly_intent(result[parent].file.value, leaf, relative);
         file.value = Open(result[parent].file.value, leaf, immutable ? GENERIC_READ : GENERIC_READ | (writable ? GENERIC_WRITE : 0) | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | DELETE, FILE_OPEN, false, immutable ? FILE_SHARE_READ : 0);
       }
-      Info(file.value, directory);
+      bool fifo = false;
+      Info(file.value, directory, /*allow_fifo=*/true, &fifo);
       if (!directory) { const auto size = Size(file.value); Need(size <= (512ULL << 30) - bytes, ERROR_FILE_TOO_LARGE); bytes += size; }
       const auto id = Id(file.value); if (authorize_token) Need(Same(authorized, id), ERROR_NOT_SAME_OBJECT);
       std::vector<Stream> streams;
@@ -354,7 +372,7 @@ std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_v
         const auto size = Size(stream.value); Need(size <= (512ULL << 30) - bytes, ERROR_FILE_TOO_LARGE); bytes += size;
         streams.push_back({name, std::move(stream)});
       }
-      result.push_back({std::move(file), std::move(streams), parent, leaf, relative, directory, id, readonly_snapshot});
+      result.push_back({std::move(file), std::move(streams), parent, leaf, relative, directory, id, readonly_snapshot, fifo});
     }
   }
   return result;
@@ -363,6 +381,10 @@ std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identi
   Digest hash;
   for (const auto& node : nodes) {
     hash.Add(node.relative.c_str(), (node.relative.size() + 1) * sizeof(wchar_t)); if (identities) hash.Add(&node.id, sizeof(node.id));
+    // Version-2 journals already contain this digest for regular files and
+    // directories. Keep their byte sequence unchanged so interrupted migrations
+    // can resume after an upgrade; only the newly supported FIFO kind adds a tag.
+    if (node.fifo) hash.Add(&kReparseTagLxFifo, sizeof(kReparseTagLxFifo));
     const auto ea = Eas(node.file.value); hash.Add(ea.data(), ea.size());
     if (!node.directory) { const auto bytes = HashFile(node.file.value); hash.Add(bytes.data(), bytes.size()); }
     Need(Streams(node.file.value).size() == node.streams.size(), ERROR_RETRY);
@@ -423,7 +445,13 @@ HANDLE TargetCrypto(const PrivateDataMigration& value) { return value.crypto_tar
 HANDLE SourceAuthorization(const PrivateDataMigration& value) { return value.source_authorization_token ? value.source_authorization_token : value.desktop_token; }
 void ClearReadOnly(HANDLE file) {
   FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)));
-  if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) { basic.FileAttributes &= ~FILE_ATTRIBUTE_READONLY; Win(SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic))); }
+  if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) {
+    basic.FileAttributes &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT);
+    // Zero means "leave attributes unchanged", including READONLY on a FIFO
+    // with no other settable attributes. NORMAL explicitly clears those flags.
+    if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    Win(SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic)));
+  }
 }
 // Each destination is newly created with the private descriptor; legacy ACEs
 // are never copied. The source handles remain exclusive throughout verification.
@@ -444,13 +472,18 @@ void CopyTree(const std::vector<Node>& nodes, HANDLE root, const Security& secur
     Handle output(Open(destinations[node.parent].value, node.leaf, access, FILE_OPEN_IF, node.directory,
         FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
     mark("data.private-migration.copy.output-security");
-    Info(output.value, node.directory); security.Verify(output.value);
+    bool existing_fifo = false;
+    Info(output.value, node.directory, node.fifo, &existing_fifo); security.Verify(output.value);
     if (!node.directory) {
-      if (rewrap && Encrypted(node.file.value, node.relative)) {
+      if (!node.fifo && rewrap && Encrypted(node.file.value, node.relative)) {
         mark("data.private-migration.copy.rewrap");
         const auto raw = ReadSmall(node.file.value); std::vector<BYTE> rewrapped;
         const auto status = RewrapPrivateDataBlob(SourceCrypto(migration), TargetCrypto(migration), raw, &rewrapped); Need(status == ERROR_SUCCESS, status); Write(output.value, rewrapped);
       } else { mark("data.private-migration.copy.stream"); CopyStream(node.file.value, output.value); }
+      if (node.fifo) {
+        if (!existing_fifo) SetFifo(output.value);
+        Need(IsFifo(output.value), ERROR_CRC);
+      }
       for (const auto& stream : node.streams) {
         mark("data.private-migration.copy.alternate-stream");
         Handle output_stream(Open(destinations[node.parent].value, node.leaf + stream.name, GENERIC_READ | GENERIC_WRITE,
@@ -478,6 +511,8 @@ void CopyTree(const std::vector<Node>& nodes, HANDLE root, const Security& secur
     mark("data.private-migration.copy.basic-metadata-query");
     FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(nodes[i].file.value, FileBasicInfo, &basic, sizeof(basic)));
     if (nodes[i].readonly_snapshot) basic.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    basic.FileAttributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+    if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
     mark("data.private-migration.copy.basic-metadata-publish");
     Win(SetFileInformationByHandle(destinations[i].value, FileBasicInfo, &basic, sizeof(basic)));
   }
@@ -733,9 +768,9 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   Need(published.size() == saved.size(), ERROR_CRC);
   for (size_t i = 0; i < saved.size(); ++i) {
     const auto& before = saved[i]; const auto& after = published[i];
-    Need(before.relative == after.relative && before.directory == after.directory && Eas(before.file.value) == Eas(after.file.value), ERROR_CRC);
+    Need(before.relative == after.relative && before.directory == after.directory && before.fifo == after.fifo && Eas(before.file.value) == Eas(after.file.value), ERROR_CRC);
     if (!before.directory) {
-      if (Encrypted(before.file.value, before.relative)) {
+      if (!before.fifo && Encrypted(before.file.value, before.relative)) {
         Secret first, second; Unprotect(SourceCrypto(migration), ReadSmall(before.file.value), &first); Unprotect(TargetCrypto(migration), ReadSmall(after.file.value), &second);
         Need(first.blob.cbData == second.blob.cbData && !std::memcmp(first.blob.pbData, second.blob.pbData, first.blob.cbData), ERROR_CRC);
       } else Need(HashFile(before.file.value) == HashFile(after.file.value), ERROR_CRC);
