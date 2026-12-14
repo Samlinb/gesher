@@ -608,11 +608,16 @@ int main(int argc, char** argv) {
     // Moved onto another mapping, the source unmapped.
     CHECK(mremap(from, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to) == to && all(to, size, 0x5a));
     unsigned char vec[4] = {1, 1, 1, 1};
-    CHECK(mincore(from, size, vec) == 0 && vec[0] == 0 && vec[3] == 0);
+    // An unmapped source is an error, not a mapped range with nonresident pages.
+    errno = 0;
+    CHECK(mincore(from, size, vec) == -1 && errno == ENOMEM);
+    CHECK(mincore(to, size, vec) == 0);
     // Moved back with MREMAP_DONTUNMAP: the source stays, as zero pages.
     from = mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     CHECK(from != MAP_FAILED);
     CHECK(mremap(to, size, size, MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, from) == from);
+    CHECK(mincore(from, size, vec) == 0);
+    CHECK(mincore(to, size, vec) == 0);
     CHECK(all(from, size, 0x5a) && all(to, size, 0));
     static_cast<unsigned char*>(to)[0] = 1;  // still writable
     // ART's probe: MREMAP_DONTUNMAP without MREMAP_FIXED moves somewhere else.

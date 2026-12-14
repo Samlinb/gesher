@@ -784,10 +784,27 @@ int PollWithTimeout(pollfd* fds, uint64_t n, PollTimeout* timeout) {
   }
 }
 
-int BIONIC_SYSV Ppoll(pollfd* fds, uint64_t n, const LinuxTimespec* ts, const void* /*sigmask*/) {
+int PpollImpl(pollfd* fds, uint64_t n, const LinuxTimespec* ts, const void* sigmask,
+              LinuxTimespec* remaining) {
   if (!ValidPollTimeout(ts)) return errno = kEINVAL, -1;
+  // Applying a mask and then polling leaves a signal race. Until the wait
+  // transport supports their atomic combination, do not claim it happened.
+  if (sigmask != nullptr) return errno = kENOSYS, -1;
+  const bool write_remaining = remaining != nullptr && (ts->tv_sec != 0 || ts->tv_nsec != 0);
   PollTimeout timeout(ts);
-  return PollWithTimeout(fds, n, &timeout);
+  const int rc = PollWithTimeout(fds, n, &timeout);
+  if (write_remaining) *remaining = timeout.Remaining();
+  return rc;
+}
+
+int BIONIC_SYSV Ppoll(pollfd* fds, uint64_t n, const LinuxTimespec* ts, const void* sigmask) {
+  return PpollImpl(fds, n, ts, sigmask, nullptr);
+}
+
+// Raw syscalls write the remaining timeout, including after EINTR; libc's
+// public wrappers above and below keep their const input unchanged.
+int BIONIC_SYSV RawPpoll(pollfd* fds, uint32_t n, LinuxTimespec* ts) {
+  return PpollImpl(fds, n, ts, nullptr, ts);
 }
 
 // bionic's fd_set: 1024 bits in 64-bit words.
@@ -847,11 +864,25 @@ int BIONIC_SYSV Select(int nfds, BionicFdSet* r, BionicFdSet* w, BionicFdSet* e,
   }
   return rc;
 }
-int BIONIC_SYSV Pselect(int nfds, BionicFdSet* r, BionicFdSet* w, BionicFdSet* e,
-                        const LinuxTimespec* ts, const void* /*sigmask*/) {
+int PselectImpl(int nfds, BionicFdSet* r, BionicFdSet* w, BionicFdSet* e,
+                const LinuxTimespec* ts, const void* sigmask, LinuxTimespec* remaining) {
   if (!ValidPollTimeout(ts)) return errno = kEINVAL, -1;
+  if (sigmask != nullptr) return errno = kENOSYS, -1;
+  const bool write_remaining = remaining != nullptr && (ts->tv_sec != 0 || ts->tv_nsec != 0);
   PollTimeout timeout(ts);
-  return SelectImpl(nfds, r, w, e, &timeout);
+  const int rc = SelectImpl(nfds, r, w, e, &timeout);
+  if (write_remaining) *remaining = timeout.Remaining();
+  return rc;
+}
+
+int BIONIC_SYSV Pselect(int nfds, BionicFdSet* r, BionicFdSet* w, BionicFdSet* e,
+                        const LinuxTimespec* ts, const void* sigmask) {
+  return PselectImpl(nfds, r, w, e, ts, sigmask, nullptr);
+}
+
+int BIONIC_SYSV RawPselect(int nfds, BionicFdSet* r, BionicFdSet* w, BionicFdSet* e,
+                           LinuxTimespec* ts) {
+  return PselectImpl(nfds, r, w, e, ts, nullptr, ts);
 }
 
 [[noreturn]] void FdSetOverflow(int fd) {
@@ -966,9 +997,11 @@ void RegisterSocket(SymbolTable& t) {
   E("ppoll64", Ppoll);
   E("__ppoll_chk", Ppoll);
   E("__ppoll64_chk", Ppoll);
+  E("__gesher_raw_ppoll", RawPpoll);
   E("select", Select);
   E("pselect", Pselect);
   E("pselect64", Pselect);
+  E("__gesher_raw_pselect", RawPselect);
   E("__FD_SET_chk", FdSetChk);
   E("__FD_CLR_chk", FdClrChk);
   E("__FD_ISSET_chk", FdIssetChk);

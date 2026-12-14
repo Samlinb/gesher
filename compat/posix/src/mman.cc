@@ -2064,13 +2064,26 @@ int msync(void* addr, size_t length, int flags) {
 }
 
 int mincore(void* addr, size_t length, unsigned char* vec) {
-  size_t page = state().page_size;
-  uint8_t* p = static_cast<uint8_t*>(addr);
-  for (size_t i = 0; i < (length + page - 1) / page; ++i) {
-    MEMORY_BASIC_INFORMATION info;
-    vec[i] = VirtualQuery(p + i * page, &info, sizeof(info)) != 0 && info.State == MEM_COMMIT;
-  }
-  return 0;
+  State& s = state();
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(addr);
+  if (begin % s.page_size != 0) return errno = EINVAL, -1;
+  if (length > SIZE_MAX - (s.page_size - 1)) return errno = ENOMEM, -1;
+  length = RoundUp(length, s.page_size);
+  if (length > UINTPTR_MAX - begin) return errno = ENOMEM, -1;
+  if (length == 0) return 0;
+  if (vec == nullptr) return errno = EFAULT, -1;
+  std::lock_guard<std::mutex> registry_guard(s.lock);
+  if (!IsMappedRange(s, begin, length)) return errno = ENOMEM, -1;
+  // Commitment alone is not residency. Query without touching the pages so
+  // PROT_NONE and nonresident mappings stay valid and keep their state.
+  size_t written = 0;
+  return ForEachWorkingSetBatch(begin, length, s.page_size,
+      [&](const auto* entries, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+          vec[written++] = entries[i].VirtualAttributes.Valid ? 1 : 0;
+        }
+        return true;
+      }) ? 0 : -1;
 }
 
 int mlock(const void* addr, size_t length) {

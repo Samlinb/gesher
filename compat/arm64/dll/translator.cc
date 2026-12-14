@@ -3285,17 +3285,17 @@ void GESHER_SYSV HaltForExternalWrites() {
 // The bionic shim clones the process for a guest fork with gesher-base's
 // fork set held (gesher/fork.h) and these hooks: every translator lock is
 // held across the clone (only tried: when one is busy the shim releases
-// everything and starts again), and the exclusive monitor's spin lock last.
+// everything and starts again), and the exclusive monitor's address locks last.
 // No thread is then inside them, so the child's copies of the tables they
 // guard are consistent.
 namespace {
 DWORD g_fork_thread = 0;  // the forking thread's id in the parent
 
 bool TryLockMonitor() {
-  return __atomic_exchange_n(Dynarmic::GetExclusiveMonitorLockPointer(&Monitor()), 1, __ATOMIC_ACQUIRE) == 0;
+  return Monitor().TryLockAll();
 }
 void UnlockMonitor() {
-  __atomic_store_n(Dynarmic::GetExclusiveMonitorLockPointer(&Monitor()), 0, __ATOMIC_RELEASE);
+  Monitor().UnlockAll();
 }
 
 template <typename Lock>

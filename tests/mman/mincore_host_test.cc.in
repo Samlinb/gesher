@@ -1,0 +1,135 @@
+// Production mincore and mapping helpers over a recording Windows transport.
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <set>
+#include <vector>
+
+#define BIONIC_SYSV
+constexpr size_t kPage = 4096;
+constexpr int MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000;
+using DWORD = uint32_t;
+struct Region { size_t size; std::vector<bool> live; };
+struct State { size_t page_size = kPage; std::mutex lock; std::map<uintptr_t, Region> regions; };
+State& state() { static State value; return value; }
+struct MEMORY_BASIC_INFORMATION { void* BaseAddress; size_t RegionSize; int State; };
+struct PSAPI_WORKING_SET_EX_INFORMATION {
+  void* VirtualAddress;
+  struct { bool Valid; } VirtualAttributes;
+};
+struct NativeRegion { size_t size; int state; };
+std::map<uintptr_t, NativeRegion> native;
+std::set<uintptr_t> resident;
+size_t query_calls, working_set_calls, largest_batch;
+bool fail_working_set;
+
+size_t VirtualQuery(void* address, MEMORY_BASIC_INFORMATION* info, size_t) {
+  ++query_calls;
+  uintptr_t at = reinterpret_cast<uintptr_t>(address);
+  auto found = native.upper_bound(at);
+  if (found == native.begin()) return 0;
+  --found;
+  if (at >= found->first + found->second.size) return 0;
+  *info = {reinterpret_cast<void*>(found->first), found->second.size, found->second.state};
+  return sizeof(*info);
+}
+void* GetCurrentProcess() { return nullptr; }
+bool QueryWorkingSetEx(void*, PSAPI_WORKING_SET_EX_INFORMATION* entries, DWORD bytes) {
+  ++working_set_calls;
+  const size_t count = bytes / sizeof(*entries);
+  largest_batch = std::max(largest_batch, count);
+  if (fail_working_set) return false;
+  for (size_t i = 0; i < count; ++i)
+    entries[i].VirtualAttributes.Valid = resident.count(reinterpret_cast<uintptr_t>(entries[i].VirtualAddress)) != 0;
+  return true;
+}
+namespace gesher { void FailWithLastError() { errno = EIO; } }
+
+@PRODUCTION_MINCORE@
+
+int failures;
+void Check(const char* name, bool ok) {
+  std::printf("mincore contracts: %s %s\n", name, ok ? "PASS" : "FAIL");
+  failures += !ok;
+}
+void Reset() {
+  state().regions.clear();
+  native.clear();
+  resident.clear();
+  query_calls = working_set_calls = largest_batch = 0;
+  fail_working_set = false;
+  errno = 0;
+}
+void Map(uintptr_t begin, size_t pages, int native_state, bool tracked) {
+  native[begin] = {pages * kPage, native_state};
+  if (tracked) state().regions[begin] = {pages * kPage, std::vector<bool>(pages, true)};
+}
+void* Address(uintptr_t value) { return reinterpret_cast<void*>(value); }
+int main() {
+  constexpr uintptr_t begin = 0x10000;
+  for (auto call : {&mincore, &Mincore}) {
+    Reset();
+    unsigned char vec[4] = {0xa5, 0xa5, 0xa5, 0xa5};
+    Check("unaligned address, including zero length, is EINVAL",
+          call(Address(begin + 1), 0, nullptr) == -1 && errno == EINVAL &&
+          call(Address(begin + 1), 1, vec) == -1 && errno == EINVAL);
+    Check("aligned empty range needs neither mapping nor vector", call(nullptr, 0, nullptr) == 0);
+    Check("length rounding overflow is ENOMEM", call(Address(begin), SIZE_MAX, vec) == -1 && errno == ENOMEM);
+    Check("address range overflow is ENOMEM",
+          call(Address(UINTPTR_MAX - kPage + 1), kPage, vec) == -1 && errno == ENOMEM);
+    Check("nonempty null vector is EFAULT", call(Address(begin), kPage, nullptr) == -1 && errno == EFAULT);
+    Check("invalid and empty ranges never query or write",
+          query_calls == 0 && working_set_calls == 0 && vec[0] == 0xa5);
+
+    Reset();
+    Map(begin, 2, MEM_RESERVE, true);
+    Check("live PROT_NONE reservation is mapped and not resident",
+          call(Address(begin), kPage + 1, vec) == 0 && vec[0] == 0 && vec[1] == 0 &&
+          vec[2] == 0xa5 && working_set_calls == 1);
+
+    Reset();
+    Map(begin, 3, MEM_COMMIT, true);
+    state().regions.at(begin).live[1] = false;
+    resident.insert(begin);
+    vec[0] = 0xa5;
+    Check("committed native view cannot hide a logical munmap hole",
+          call(Address(begin), 3 * kPage, vec) == -1 && errno == ENOMEM &&
+          vec[0] == 0xa5 && working_set_calls == 0);
+    Check("live part of the same view remains available",
+          call(Address(begin), 1, vec) == 0 && vec[0] == 1);
+
+    Reset();
+    Map(begin, 1, MEM_RESERVE, false);
+    Check("untracked native reservation is not a guest mapping",
+          call(Address(begin), 1, vec) == -1 && errno == ENOMEM && working_set_calls == 0);
+    native[begin].state = MEM_COMMIT;
+    Check("committed does not imply resident", call(Address(begin), 1, vec) == 0 && vec[0] == 0);
+    resident.insert(begin);
+    Check("native working-set validity is reported", call(Address(begin), 1, vec) == 0 && vec[0] == 1);
+    Check("range crossing unmapped memory fails", call(Address(begin), 2 * kPage, vec) == -1 && errno == ENOMEM);
+
+    Reset();
+    Map(begin, 3, MEM_COMMIT, false);
+    state().regions[begin + kPage] = {kPage, {false}};
+    Check("native run stops at a tracked logical hole",
+          call(Address(begin), 3 * kPage, vec) == -1 && errno == ENOMEM && working_set_calls == 0);
+
+    Reset();
+    constexpr size_t pages = 257;
+    Map(begin, pages, MEM_COMMIT, true);
+    for (size_t i = 0; i < pages; i += 2) resident.insert(begin + i * kPage);
+    std::vector<unsigned char> many(pages + 1, 0xa5);
+    bool correct = call(Address(begin), pages * kPage, many.data()) == 0;
+    for (size_t i = 0; i < pages; ++i) correct &= many[i] == (i % 2 == 0 ? 1 : 0);
+    Check("residency uses bounded batches and writes one byte per page",
+          correct && many[pages] == 0xa5 && working_set_calls == 3 && largest_batch == 128);
+    fail_working_set = true;
+    vec[0] = 0xa5;
+    Check("native query failure is returned without invented residency",
+          call(Address(begin), kPage, vec) == -1 && errno == EIO && vec[0] == 0xa5);
+  }
+  return failures != 0;
+}

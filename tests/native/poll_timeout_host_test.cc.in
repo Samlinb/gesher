@@ -2,6 +2,7 @@
 // adapters. Public cases use real host pipes and the real monotonic clock.
 #include "shim_internal.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -80,6 +81,48 @@ static void* wait_symbol(void*, const char* name) {
   }();
   auto found = table.find(name);
   return found == table.end() ? nullptr : found->second;
+}
+
+// The guest adapter calls the real registered raw wait exports. Only the
+// unrelated signal-mask transport is recorded here; the size gate is production.
+namespace mask_transport {
+static int calls, how_seen, failure;
+static const void* input_seen;
+static void* output_seen;
+static int BIONIC_SYSV sigprocmask(int how, const void* in, void* out) {
+  ++calls;
+  how_seen = how;
+  input_seen = in;
+  output_seen = out;
+  if (failure) return errno = failure, -1;
+  if (out != nullptr) *static_cast<uint64_t*>(out) = 0x80;
+  return 0;
+}
+}
+namespace gesher_arm64 {
+#define GESHER_SYSV BIONIC_SYSV
+constexpr int kEINVAL = EINVAL, kENOSYS = ENOSYS, kEFAULT = EFAULT;
+int* HostErrno() { return &errno; }
+void SetErrno(int error) { errno = error; }
+void* Host(const char* name) {
+  if (std::strcmp(name, "sigprocmask") == 0)
+    return reinterpret_cast<void*>(&mask_transport::sigprocmask);
+  return wait_symbol(nullptr, name);
+}
+@GUEST_WAIT_IMPLEMENTATION@
+int64_t DoSyscall(uint64_t nr, const int64_t a[6]) {
+  switch (nr) {
+@GUEST_WAIT_DISPATCH@
+    default: SetErrno(kENOSYS); return -1;
+  }
+}
+int64_t GuestClone(const uint64_t[6]) { return -kENOSYS; }
+@GUEST_RAW_SYSCALL@
+@GUEST_SYSCALL@
+void BindWaits() {
+@GUEST_WAIT_BINDINGS@
+}
+#undef GESHER_SYSV
 }
 #define dlsym wait_symbol
 #include "poll_timeout_contract_test.inc"
@@ -236,12 +279,146 @@ static void test_errors() {
   read_set = {}; wait_set(&read_set, 7);
   check("select: null timeout remains infinite", select_api()(8, &read_set, nullptr, nullptr, nullptr) == 1 && complete());
 }
+
+static int64_t raw_call(uint64_t nr, std::initializer_list<uint64_t> values) {
+  uint64_t args[6]{};
+  std::copy(values.begin(), values.end(), args);
+  return gesher_arm64::GuestRawSyscall(nr, args);
+}
+template <typename T> static uint64_t address(T* p) { return reinterpret_cast<uint64_t>(p); }
+static void test_raw() {
+  using gesher_arm64::KernelTimespec;
+  using gesher_arm64::KernelSigsetArg;
+  gesher_arm64::BindWaits();
+  check("raw wait exports resolve through production registrations",
+        gesher_arm64::g_raw_ppoll != nullptr && gesher_arm64::g_raw_pselect != nullptr &&
+        gesher_arm64::g_sigprocmask != nullptr);
+  uint64_t mask = 0x40;
+  KernelSigsetArg packed{address(&mask), 8};
+  for (uint64_t nr : {72, 73}) {
+    auto call = [&](KernelTimespec* ts, bool masked, uint64_t size, bool package = true) {
+      packed = {masked ? address(&mask) : 0, size};
+      return nr == 72 ? raw_call(nr, {0, 0, 0, 0, address(ts), package ? address(&packed) : 0}) :
+                       raw_call(nr, {0, 0, address(ts), masked ? address(&mask) : 0, size});
+    };
+    for (uint64_t size : {0, 4, 16, 128}) {
+      start({});
+      KernelTimespec timeout{1, 0};
+      errno = EBUSY;
+      check("raw nonnull mask with wrong kernel size is EINVAL before waiting",
+            call(&timeout, true, size) == -EINVAL && errno == EBUSY && complete() &&
+            timeout.tv_sec == 1 && timeout.tv_nsec == 0);
+    }
+    start({});
+    KernelTimespec timeout{1, 0};
+    errno = EBUSY;
+    check("raw atomic mask wait is explicitly unsupported without side effects",
+          call(&timeout, true, 8) == -ENOSYS && errno == EBUSY && complete() &&
+          timeout.tv_sec == 1 && timeout.tv_nsec == 0);
+    for (const KernelTimespec invalid : {KernelTimespec{-1, 0}, KernelTimespec{0, -1},
+                                         KernelTimespec{0, 1000000000}}) {
+      start({});
+      timeout = invalid;
+      check("raw invalid timeout is EINVAL before mask validation or wait",
+            call(&timeout, true, 8) == -EINVAL && complete() &&
+            std::memcmp(&timeout, &invalid, sizeof(timeout)) == 0);
+    }
+    start({{1000, 250000000, -1, 0, EINTR}});
+    timeout = {1, 0};
+    errno = EBUSY;
+    check("raw null-mask wait ignores sigsetsize and writes remaining time on EINTR",
+          call(&timeout, false, 123) == -EINTR && errno == EBUSY && complete() &&
+          timeout.tv_sec == 0 && timeout.tv_nsec == 750000000);
+    start({{1, 2000000, 0, 0}});
+    timeout = {0, 1};
+    check("raw timeout completion clamps remainder to zero",
+          call(&timeout, false, 0, false) == 0 && complete() &&
+          timeout.tv_sec == 0 && timeout.tv_nsec == 0);
+    start({{0, 0, 0, 0}});
+    timeout = {0, 0};
+    check("raw zero timeout remains a nonblocking query",
+          call(&timeout, false, 0) == 0 && complete() && timeout.tv_sec == 0 && timeout.tv_nsec == 0);
+    start({{-1, 1000000, -1, 0, EINTR}});
+    check("raw null timeout remains an unbounded wait",
+          call(nullptr, false, 0) == -EINTR && complete());
+    start({{cap, cap_ns, 0, 0}, {1353, 1000000, -1, 0, EINTR}});
+    timeout = {2147485, 0};
+    check("raw wait keeps one budget across bounded native slices",
+          call(&timeout, false, 0) == -EINTR && complete() &&
+          timeout.tv_sec == 1 && timeout.tv_nsec == 352000000);
+    start({{cap, 123456000, -1, 0, EINTR}});
+    timeout = {INT64_MAX, 999999999};
+    check("raw INT64_MAX-second timeout subtraction does not overflow",
+          call(&timeout, false, 0) == -EINTR && complete() &&
+          timeout.tv_sec == INT64_MAX && timeout.tv_nsec == 876543999);
+  }
+
+  start({{1000, 250000000, 1, POLLIN}}, {{7, POLLIN, 0}});
+  KernelTimespec timeout{1, 0};
+  pollfd fd{7, POLLIN, 0};
+  check("raw ppoll narrows nfds to the kernel unsigned-int ABI and reports readiness",
+        raw_call(73, {address(&fd), (uint64_t{1} << 32) | 1, address(&timeout), 0, 0}) == 1 &&
+        complete() && fd.revents == POLLIN && timeout.tv_sec == 0 && timeout.tv_nsec == 750000000);
+  start({{1000, 125000000, 1, POLLIN}}, {{7, POLLIN, 0}});
+  wait_fd_set read_set{};
+  wait_set(&read_set, 7);
+  timeout = {1, 0};
+  check("raw pselect6 null argpack reports ready descriptors and remaining time",
+        raw_call(72, {8, address(&read_set), 0, 0, address(&timeout), 0}) == 1 &&
+        complete() && wait_isset(&read_set, 7) && timeout.tv_nsec == 875000000);
+  start({});
+  timeout = {1, 0};
+  check("raw pselect6 invalid nfds is EINVAL without a native wait",
+        raw_call(72, {UINT64_MAX, 0, 0, 0, address(&timeout), 0}) == -EINVAL && complete());
+  start({{1000, 125000000, 1, POLLNVAL}}, {{7, POLLIN, 0}});
+  read_set = {}; wait_set(&read_set, 7);
+  timeout = {1, 0};
+  check("raw pselect6 EBADF preserves descriptor input and updates elapsed timeout",
+        raw_call(72, {8, address(&read_set), 0, 0, address(&timeout), 0}) == -EBADF &&
+        complete() && wait_isset(&read_set, 7) && timeout.tv_nsec == 875000000);
+
+  start({{1000, 250000000, -1, 0, EINTR}});
+  timeout = {1, 0};
+  errno = EBUSY;
+  check("libc syscall wrapper publishes errno while retaining raw timeout semantics",
+        gesher_arm64::GuestSyscall(73, 0, 0, static_cast<int64_t>(address(&timeout)), 0, 0, 0) == -1 &&
+        errno == EINTR && complete() && timeout.tv_nsec == 750000000);
+  for (const char* name : wait_ppoll_names) {
+    start({});
+    wait_timespec original{1, 0};
+    errno = 0;
+    check("libc ppoll aliases reject unsupported masks without changing const timeout",
+          wait_call_ppoll(name, nullptr, 0, &original, &mask) == -1 && errno == ENOSYS &&
+          complete() && original.tv_sec == 1 && original.tv_nsec == 0);
+  }
+  for (const char* name : wait_pselect_names) {
+    start({});
+    wait_timespec original{1, 0};
+    errno = 0;
+    check("libc pselect aliases reject unsupported masks without changing const timeout",
+          pselect_api(name)(0, nullptr, nullptr, nullptr, &original, &mask) == -1 && errno == ENOSYS &&
+          complete() && original.tv_sec == 1 && original.tv_nsec == 0);
+  }
+  mask_transport::calls = 0;
+  uint64_t old = 0;
+  check("rt_sigprocmask validates size even when just reading the current mask",
+        raw_call(135, {0, 0, address(&old), 0}) == -EINVAL && mask_transport::calls == 0 && old == 0);
+  check("rt_sigprocmask forwards valid how, input and output to real mask transport",
+        raw_call(135, {2, address(&mask), address(&old), 8}) == 0 && mask_transport::calls == 1 &&
+        mask_transport::how_seen == 2 && mask_transport::input_seen == &mask &&
+        mask_transport::output_seen == &old && old == 0x80);
+  mask_transport::failure = EINVAL;
+  errno = EBUSY;
+  check("rt_sigprocmask native errors use raw errno encoding without changing libc errno",
+        raw_call(135, {3, address(&mask), 0, 8}) == -EINVAL && errno == EBUSY);
+}
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   if (std::strcmp(argv[1], "public") == 0) test_poll_timeout_contracts();
   else if (std::strcmp(argv[1], "boundaries") == 0) test_boundaries();
   else if (std::strcmp(argv[1], "budgets") == 0) test_budgets();
   else if (std::strcmp(argv[1], "errors") == 0) test_errors();
+  else if (std::strcmp(argv[1], "raw") == 0) test_raw();
   else return 2;
   return failures == 0 ? 0 : 1;
 }
