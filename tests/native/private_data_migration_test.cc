@@ -121,6 +121,17 @@ int wmain() try {
     Check(fnodes.size() == 2 && fnodes[1].fifo && fsaved.size() == 2 && fsaved[1].fifo, "Inventory marks LX FIFO nodes");
     Check(InventoryDigest(fnodes, false) == InventoryDigest(fsaved, false), "LX FIFO digest matches");
     Check(InventoryDigest(fnodes, false) != InventoryDigest(fplain, false), "LX FIFO digest differs from regular empty file");
+    // Fixed version-2 journal digests from before FIFO support. The fixture is
+    // an empty root and empty Lokalise.note, without EAs or alternate streams.
+    // Use zero FileIDs only for this digest fixture so the identity-bound value
+    // is independent of the volume and of the actual temporary-file allocation.
+    static_assert(sizeof(FILE_ID_INFO) == 24);
+    for (auto& node : fplain) node.id = {};
+    const auto legacy_content = InventoryDigest(fplain, false), legacy_inventory = InventoryDigest(fplain);
+    Check(Hex(legacy_content.data(), legacy_content.size()) == L"90698345ee79054318aa0d641c936bf06fc4f2b2b769e77c4a2240ca1f3028e4",
+        "version-2 recovery content digest remains compatible");
+    Check(Hex(legacy_inventory.data(), legacy_inventory.size()) == L"27764adc81863e114830bffa22d2b3ab9826ee68658682b2d3b6ccf60d799cc7",
+        "version-2 source inventory digest remains compatible");
     {
       const auto copy_leaf = base + L"-fifo-copy";
       auto fcopy = File(copy_leaf, GENERIC_READ | GENERIC_WRITE, 0, CREATE_ALWAYS);
@@ -150,7 +161,7 @@ int wmain() try {
   Check(CreateDirectoryW(junc_scan.c_str(), nullptr), "junction scan");
   {
     std::wstring cmd = L"cmd.exe /c mklink /J \"" + junc_link + L"\" \"" + junc_target + L"\" >nul 2>&1";
-    STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
     Check(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) != 0, "mklink /J launch");
     WaitForSingleObject(pi.hProcess, INFINITE); DWORD exit_code = 1; GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); Check(exit_code == 0, "mklink /J exit");
