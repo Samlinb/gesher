@@ -264,7 +264,14 @@ public final class ExternalStorageAccess {
         PUBLICATION_REVISION.incrementAndGet();
         synchronized (PUBLICATION_LOCK) {
             try {
-                Files.deleteIfExists(file.toPath());
+                Path target = file.toPath();
+                Path dir = target.getParent();
+                if (sProtectedPolicyDirectories && dir != null
+                        && Files.isRegularFile(dir, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(dir);
+                } else {
+                    Files.deleteIfExists(target);
+                }
                 AppSandbox.syncStorageAccess(packageName, null);
                 if (pm != null) FAILURES.remove(new PackageKey(pm, packageName));
             } catch (IOException e) {
@@ -294,6 +301,12 @@ public final class ExternalStorageAccess {
         Path dir = target.getParent();
         Path temp = null;
         try {
+            if (sProtectedPolicyDirectories && dir != null
+                    && Files.isRegularFile(dir, LinkOption.NOFOLLOW_LINKS)) {
+                // Pre-0.4.0 stored storage-policy/<pkg> as a regular file; replace it
+                // with the per-package policy directory after private-data migration.
+                Files.delete(dir);
+            }
             Files.createDirectories(dir);
             temp = Files.createTempFile(dir, targetFile.getName() + ".", ".tmp");
             Files.write(temp, bytes);
