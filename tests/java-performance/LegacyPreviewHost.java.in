@@ -102,6 +102,13 @@ public final class LegacyPreviewHost {
     private static final class CameraImageSource {
         static final class Choice {}
     }
+    // This fixture's physical capture never enters selected-image Looper dispatch.
+    private static final class CameraImagePreviewEvents {
+        static void post(Object owner, byte[] frame, java.util.function.BooleanSupplier current,
+                Runnable discarded) throws ReflectiveOperationException {
+            throw new AssertionError("selected-image callback in physical preview fixture");
+        }
+    }
     private static final class CameraAutoFocus {
         interface Lens {}
         CameraAutoFocus(Lens lens) { throw new AssertionError("no autofocus in this fixture"); }
