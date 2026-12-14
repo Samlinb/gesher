@@ -54,6 +54,108 @@ std::vector<BYTE> Protected(const char* magic, const std::vector<BYTE>& plain) {
   std::vector<BYTE> result(magic, magic + 4); result.insert(result.end(), encrypted.blob.pbData, encrypted.blob.pbData + encrypted.blob.cbData);
   return result;
 }
+void FifoTreeCopy(const std::wstring& base, HANDLE token, const Security& security) {
+  Phase("fifo-copy-setup");
+  const auto source_path = base + L"\\fifo-source", recovery_path = base + L"\\fifo-recovery",
+      target_path = base + L"\\fifo-target";
+  auto source = Directory(source_path, security), recovery = Directory(recovery_path, security),
+      target = Directory(target_path, security);
+  const std::vector<BYTE> payload{0, 19, 255, 61};
+  Put(source.value, L"ordinary", payload, security);
+  Put(source.value, L"ordinary:named:$DATA", payload, security);
+  {
+    Handle ordinary(Open(source.value, L"ordinary", FILE_ALL_ACCESS, FILE_OPEN, false));
+    const char name[] = "GESHER.USER.XATTR", value[] = "fifo-copy-companion";
+    std::vector<BYTE> bytes(8 + sizeof(name) + sizeof(value));
+    bytes[5] = static_cast<BYTE>(sizeof(name) - 1);
+    const USHORT size = sizeof(value);
+    std::memcpy(bytes.data() + 6, &size, 2); std::memcpy(bytes.data() + 8, name, sizeof(name));
+    std::memcpy(bytes.data() + 8 + sizeof(name), value, sizeof(value));
+    using SetEa = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+    const auto set = reinterpret_cast<SetEa>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetEaFile"));
+    IO_STATUS_BLOCK io{};
+    Check(set && set(ordinary.value, &io, bytes.data(), static_cast<ULONG>(bytes.size())) >= 0);
+    Check(!Eas(ordinary.value).empty());
+  }
+  FILE_BASIC_INFO expected{};
+  {
+    Handle fifo(Open(source.value, L"Lokalise.note", FILE_ALL_ACCESS, FILE_CREATE, false,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+    SetFifo(fifo.value);
+    Win(GetFileInformationByHandleEx(fifo.value, FileBasicInfo, &expected, sizeof(expected)));
+    // A tag-only FIFO has no settable attributes. CopyTree must still clear a
+    // newly created destination's ARCHIVE attribute instead of publishing zero.
+    expected.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    expected.CreationTime.QuadPart = 132537600000000000LL;
+    expected.LastWriteTime.QuadPart = 132537600100000000LL;
+    Win(SetFileInformationByHandle(fifo.value, FileBasicInfo, &expected, sizeof(expected)));
+    Win(GetFileInformationByHandleEx(fifo.value, FileBasicInfo, &expected, sizeof(expected)));
+    Check(expected.FileAttributes == FILE_ATTRIBUTE_REPARSE_POINT && IsFifo(fifo.value));
+  }
+  PrivateDataMigration migration;
+  migration.desktop_token = token; migration.private_token = token; migration.diagnostic_stage = &phase;
+  {
+    const auto input = Inventory(source.value);
+    Check(input.size() == 3 && input[1].relative == L"Lokalise.note" && input[1].fifo);
+    const auto verify = [&](HANDLE copied) {
+      const auto output = Inventory(copied);
+      Check(output.size() == input.size() && output[1].fifo && IsFifo(output[1].file.value));
+      Check(Size(output[1].file.value) == 0);
+      Check(InventoryDigest(input, false) == InventoryDigest(output, false));
+      Check(ReadSmall(output[2].file.value) == payload && !Eas(output[2].file.value).empty());
+      Check(output[2].streams.size() == 1 && ReadSmall(output[2].streams[0].file.value) == payload);
+      FILE_BASIC_INFO actual{};
+      Win(GetFileInformationByHandleEx(output[1].file.value, FileBasicInfo, &actual, sizeof(actual)));
+      Check(actual.FileAttributes == FILE_ATTRIBUTE_REPARSE_POINT);
+      Check(actual.CreationTime.QuadPart == expected.CreationTime.QuadPart &&
+          actual.LastWriteTime.QuadPart == expected.LastWriteTime.QuadPart);
+      security.Verify(output[1].file.value);
+      return output[1].id;
+    };
+    Phase("fifo-fresh-copy");
+    CopyTree(input, recovery.value, security, migration, false);
+    const auto identity = verify(recovery.value);
+    {
+      // Model an interrupted copy after read-only metadata publication, with
+      // no ARCHIVE bit left to conceal a zero-attribute ClearReadOnly update.
+      Handle fifo(Open(recovery.value, L"Lokalise.note", FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+          FILE_OPEN, false));
+      FILE_BASIC_INFO basic{}; basic.FileAttributes = FILE_ATTRIBUTE_READONLY;
+      Win(SetFileInformationByHandle(fifo.value, FileBasicInfo, &basic, sizeof(basic)));
+      Win(GetFileInformationByHandleEx(fifo.value, FileBasicInfo, &basic, sizeof(basic)));
+      Check(basic.FileAttributes == (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY));
+    }
+    Phase("fifo-resumed-copy");
+    CopyTree(input, recovery.value, security, migration, false);
+    Check(Same(identity, verify(recovery.value)));
+    {
+      const auto saved = Inventory(recovery.value);
+      Phase("fifo-target-copy");
+      CopyTree(saved, target.value, security, migration, true);
+    }
+    verify(target.value);
+  }
+  {
+    // The portable archive format has no FIFO entry kind. It must reject this
+    // tree explicitly, never serialize the FIFO as an ordinary empty file.
+    Phase("fifo-archive-refusal");
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), token);
+    std::array<std::byte, 137> buffer{}; DWORD status = ERROR_SUCCESS;
+    for (;;) {
+      size_t count = 0; status = encoder.Read(buffer, &count);
+      if (status != ERROR_SUCCESS || !count) break;
+    }
+    Check(status == ERROR_NOT_SUPPORTED);
+  }
+  Phase("fifo-copy-cleanup");
+  source.close(); recovery.close(); target.close();
+  for (const auto& path : {source_path, recovery_path, target_path}) {
+    Win(DeleteFileW((path + L"\\Lokalise.note").c_str()));
+    Win(DeleteFileW((path + L"\\ordinary").c_str()));
+    Win(RemoveDirectoryW(path.c_str()));
+  }
+  std::puts("PASS: FIFO CopyTree fresh/resumed/rewrap, NTFS attributes, ADS/EA, portable refusal");
+}
 void PinnedPackageTransition(const std::wstring& base, HANDLE token, const Security& security) {
   const auto root = base + L"\\package-identity";
   PrivatePackageTransition spec;
@@ -128,6 +230,7 @@ int wmain() try {
   wchar_t temporary[32768]{}; Win(GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary));
   const auto base = std::wstring(temporary) + L"gesher-portable-archive-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   auto root = Directory(base, security), source = Directory(base + L"\\source", security);
+  FifoTreeCopy(base, raw, security);
   {
     Phase("consent-context");
     // The real consent-metadata operation needs to create/replace its child,
