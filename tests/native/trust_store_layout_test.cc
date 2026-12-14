@@ -95,6 +95,7 @@ int main() {
   RemoveTree(root);
   std::wstring security = root + L"\\etc\\security";
   std::wstring cacerts = security + L"\\cacerts";
+  std::wstring state = security + L"\\.gesher-trust-state";
   CreateDirectoryW(root.c_str(), nullptr);
   CreateDirectoryW((root + L"\\etc").c_str(), nullptr);
   CreateDirectoryW(security.c_str(), nullptr);
@@ -132,7 +133,7 @@ int main() {
   gesher::net::SyncSystemCaCerts();
 
   std::string manifest;
-  CHECK(ReadFile(security + L"\\.gesher-cacerts", &manifest));
+  CHECK(ReadFile(state + L"\\.gesher-cacerts", &manifest));
   std::set<std::wstring> files = List(cacerts);
   for (const std::wstring& name : files) {
     if (!IsCertName(name)) fprintf(stderr, "not a certificate name in cacerts: %ls\n", name.c_str());
@@ -155,17 +156,17 @@ int main() {
   CHECK(lines == files.size());
   // Nothing staged next to the directory stays behind.
   for (const std::wstring& name : List(security)) {
-    CHECK(name == L"cacerts" || name == L".gesher-cacerts");
+    CHECK(name == L"cacerts" || name == L".gesher-trust-state");
   }
 
   // Unchanged: the manifest still matches, nothing is rewritten.
   FILETIME before = {}, after = {};
   WIN32_FILE_ATTRIBUTE_DATA data;
-  if (GetFileAttributesExW((security + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
+  if (GetFileAttributesExW((state + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
     before = data.ftLastWriteTime;
   }
   gesher::net::SyncSystemCaCerts();
-  if (GetFileAttributesExW((security + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
+  if (GetFileAttributesExW((state + L"\\.gesher-cacerts").c_str(), GetFileExInfoStandard, &data)) {
     after = data.ftLastWriteTime;
   }
   CHECK(CompareFileTime(&before, &after) == 0);
@@ -179,13 +180,15 @@ int main() {
   const std::wstring unrelated = security + L"\\.unrelated-config.tmp-11-22";
   CHECK(WriteFile(unrelated, "must remain"));
   CHECK(WriteFile(cacerts + L"\\.0000abcd.0.tmp-11-22", "partial"));
+  CHECK(WriteFile(state + L"\\.0000abcd.0.tmp-11-22", "partial"));
   gesher::net::SyncSystemCaCerts();
   CHECK(List(cacerts) == files);
+  CHECK(List(state) == std::set<std::wstring>{L".gesher-cacerts"});
   std::string unrelated_contents;
   CHECK(ReadFile(unrelated, &unrelated_contents) && unrelated_contents == "must remain");
   CHECK(DeleteFileW(unrelated.c_str()));
   for (const std::wstring& name : List(security)) {
-    CHECK(name == L"cacerts" || name == L".gesher-cacerts");
+    CHECK(name == L"cacerts" || name == L".gesher-trust-state");
   }
 
   // The manifest is outside the directory: a deleted directory, or a deleted
@@ -200,7 +203,7 @@ int main() {
   gesher::net::SyncSystemCaCerts();
   CHECK(List(cacerts) == files);
   std::string again;
-  CHECK(ReadFile(security + L"\\.gesher-cacerts", &again) && again == manifest);
+  CHECK(ReadFile(state + L"\\.gesher-cacerts", &again) && again == manifest);
 
   RemoveTree(root);
   if (g_failed == 0) {

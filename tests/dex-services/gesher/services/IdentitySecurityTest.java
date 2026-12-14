@@ -80,6 +80,11 @@ public final class IdentitySecurityTest {
                 .asInterface(ServiceManager.getService("usagestats"));
         require(am != null && permissions != null && usage != null,
                 "The test device services are unavailable");
+        require(am.asBinder().getClass().getName().equals("android.os.BinderProxy")
+                        && permissions.asBinder().getClass().getName().equals("android.os.BinderProxy")
+                        && usage.asBinder().getClass().getName().equals("android.os.BinderProxy"),
+                "Actual remote identity services required");
+        System.out.println("IdentitySecurityTest: remote caller uid=" + uid + " pid=" + android.os.Process.myPid());
         denied(() -> am.attachApplication(new ThreadStub(), Long.MAX_VALUE), "start sequence");
         // Granting another package's permission is a privileged mutation. It must
         // reject this unknown PID before looking up any claimed package identity.
@@ -316,6 +321,7 @@ public final class IdentitySecurityTest {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
+        args = FixtureProtectedOperator.prepare(args);
         if (args.length == 3 && args[0].equals("remote-denied")) {
             remoteDenied(args[1], args[2]);
         } else if (args.length == 2 && args[0].equals("revoke-post-without-kill")) {

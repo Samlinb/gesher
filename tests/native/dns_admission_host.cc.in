@@ -323,6 +323,12 @@ using Socket = NativeSocket;
 constexpr Socket kInvalidSocket = kInvalid;
 struct Address { Family family = Family::kInet; sockaddr_in address{}; };
 static inline uint32_t ProcessInterface() { return fixture::process_interface; }
+// This host adapter exercises the existing direct-worker budgets. Actual
+// authenticated lowbox DNS transport is covered by binder_raw_dns_test.h.
+static inline bool RawDnsUsesBroker() { return false; }
+static inline int ValidateInterface(uint32_t index) { return index == 999 ? (errno = ENONET, -1) : 0; }
+static inline int RawDnsQuery(uint32_t, const uint8_t*, size_t, uint32_t, uint32_t,
+    const std::atomic<bool>&, std::vector<uint8_t>*) { return EACCES; }
 static inline int DnsServers(uint32_t index, std::vector<Address>* servers, uint32_t* selected) {
   ++fixture::server_calls;
   if (fixture::fail_servers || index == 999) return errno = ENONET, -1;

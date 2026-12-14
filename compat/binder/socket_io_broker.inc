@@ -85,7 +85,7 @@ static_assert(sizeof(SocketIoRecordHeader) == 32, "seqpacket frame");
 constexpr uint32_t kSocketIoDatagramMagic = 0x58554747;
 constexpr uint32_t kSocketIoRecordMagic = 0x51534747;
 
-struct SocketIoEntry { uint64_t native, metadata, shared; uint32_t kind; };
+struct SocketIoEntry { uint64_t native, metadata, shared; uint32_t kind; uint64_t gate; };
 struct SocketIoRequest {
   uint64_t native = 0, section = 0, gate = 0, limit = 0;
   uint32_t flags = 0, uid = 0, gid = 0, capacity = 0;
@@ -104,7 +104,7 @@ bool ParseSocketIo(uint32_t op, In& req, SocketIoRequest* request) {
     request->entries.resize(count);
     for (auto& entry : request->entries) {
       if (!req.Get(&entry.native) || !req.Get(&entry.metadata) || !req.Get(&entry.shared) ||
-          !req.Get(&entry.kind)) return false;
+          !req.Get(&entry.kind) || !req.Get(&entry.gate)) return false;
     }
     if (!req.Get(&request->length) || request->length > kSocketIoMaximum ||
         static_cast<size_t>(req.end - req.p) != request->length) return false;
@@ -161,30 +161,22 @@ int32_t AuthenticateSocketIo(SocketIoEndpoint* endpoint) {
   return side == endpoint->side && hidden == connection->hidden && server == native_server ? 0 : -EPERM;
 }
 
-int32_t ImportSocketIoRights(HANDLE client, const SocketIoRequest& request, RightsGroup* group) {
+int32_t ImportSocketIoRights(const RightsCaller& caller, const SocketIoRequest& request, RightsGroup* group) {
   for (const auto& entry : request.entries) {
-    if (!entry.native || entry.native > UINTPTR_MAX || entry.shared > UINTPTR_MAX ||
-        (entry.kind == wire::kSocketFileDescription
-           ? (entry.shared ? !entry.metadata || entry.metadata > UINTPTR_MAX : (entry.metadata & 1) == 0)
-           : entry.kind == wire::kNativeFenceFileDescription
-           ? entry.shared != 0 || entry.metadata != wire::kCompletedNativeFenceMetadata
-           : entry.kind > 2 || entry.shared == 0 || entry.metadata != 0)) return -EINVAL;
     if (entry.kind == wire::kSocketFileDescription && entry.shared) {
+      // A canonical section socket never leaves a managed sender (its
+      // sockets travel only as canonical relay datagrams, ImportRightsEntry).
+      if (caller.managed) return -EPERM;
+      if (!entry.native || entry.native > UINTPTR_MAX || entry.shared > UINTPTR_MAX || entry.gate ||
+          !entry.metadata || entry.metadata > UINTPTR_MAX) return -EINVAL;
       ImportedSocket socket;
-      if (!ImportSocket(client, entry.native, entry.shared, entry.metadata, &socket)) return -EBADF;
+      if (!ImportSocket(caller.client, entry.native, entry.shared, entry.metadata, &socket)) return -EBADF;
       group->entries.push_back({socket.handles.native, reinterpret_cast<uintptr_t>(socket.handles.gate),
                                 socket.handles.section, entry.kind, socket.view->Id()});
       socket.handles = {};
-    } else {
-      HANDLE native = nullptr, shared = nullptr;
-      if (entry.shared && !DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.shared)),
-                                           GetCurrentProcess(), &shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -EBADF;
-      if (!DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.native)), GetCurrentProcess(),
-                           &native, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        if (shared) CloseHandle(shared);
-        return -EBADF;
-      }
-      group->entries.push_back({native, entry.metadata, shared, entry.kind});
+    } else if (const int32_t status = ImportRightsEntry(caller, entry.native, entry.metadata, entry.shared,
+                                                        entry.kind, entry.gate, group)) {
+      return status;
     }
   }
   return 0;
@@ -790,7 +782,7 @@ int32_t ShutdownSocketIo(const SocketIoEndpoint& endpoint, int32_t how) {
 }
 
 bool ProcessSocketIo(uint32_t op, In& req, WireReply* reply, HANDLE client, ULONG client_pid,
-                     uint64_t sender_id, RightsDeliverySession* deliveries) {
+                     uint64_t sender_id, RightsDeliverySession* deliveries, const RightsCaller& caller) {
   SocketIoRequest request;
   if (!ParseSocketIo(op, req, &request)) return false;
   ReapSocketLifetimes();
@@ -805,7 +797,7 @@ bool ProcessSocketIo(uint32_t op, In& req, WireReply* reply, HANDLE client, ULON
   // performing native I/O; counting it as ordinary data would move SCM_RIGHTS.
   if (!result.status && op != wire::kSocketShutdown && (request.flags & kIoMsgOob))
     result.status = -EOPNOTSUPP;
-  if (!result.status && op == wire::kSocketSend) result.status = ImportSocketIoRights(client, request, group.get());
+  if (!result.status && op == wire::kSocketSend) result.status = ImportSocketIoRights(caller, request, group.get());
   if (!result.status && !group->entries.empty() &&
       !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(group->token), sizeof(group->token),
                                       BCRYPT_USE_SYSTEM_PREFERRED_RNG))) result.status = -EIO;

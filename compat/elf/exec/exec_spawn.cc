@@ -4,13 +4,22 @@
 
 #include <gesher/fork.h>
 #include "pe_exports.h"
+#include "../../posix/src/startup_null.h"
 
+#include <gesher/binder_endpoint.h>
+#include <gesher/cohost_bootstrap.h>
 #include <gesher/reserved_names.h>
 #include <gesher/environment.h>
 #include <gesher/storage_policy.h>
 #include <gesher/environment_utf16.h>
 
+#include "../../usb_storage/protected_runtime_client.h"
+#include "../../usb_storage/protected_tool_paths.h"
+
+#include <shellapi.h>
+
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -91,11 +100,17 @@ bool IsShName(const std::string& name) {
          name == "/vendor/bin/sh";
 }
 
+bool IsSuName(const std::string& name) {
+  return name == "su" || name == "/system/bin/su" || name == "/system/xbin/su" ||
+         name == "/bin/su";
+}
+
 // The tool name of a bare name or a /system/bin path, or "".
 std::string ToolName(const std::string& name) {
-  static const char* const kTools[] = {"getprop", "setprop", "logcat", "ls",    "cat",   "id",
-                                       "ps",      "pm", "am", "kill",   "sleep", "toybox",
-                                       "which",   "mount"};
+  static const char* const kTools[] = {"getprop", "setprop", "logcat", "ls", "cat", "id",
+                                       "dd", "basename", "tr", "ps", "pm", "am", "kill",
+                                       "sleep", "toybox", "blockdev", "grep", "awk", "sync",
+                                       "umount", "which", "mount"};
   std::string base = name;
   for (const char* dir : {"/system/bin/", "/system/xbin/", "/bin/"}) {
     if (name.rfind(dir, 0) == 0) {
@@ -112,6 +127,28 @@ std::string ToolName(const std::string& name) {
     if (base == t) return base;
   }
   return "";
+}
+
+std::wstring FilesystemTool(const std::string& name) {
+  if (!gesher::usb_storage::ProtectedRuntimeEnabled()) return {};
+  std::string base = name;
+  for (const char* prefix : {"/system/bin/", "/system/xbin/", "/bin/", "/sbin/"}) {
+    if (name.starts_with(prefix)) { base = name.substr(std::strlen(prefix)); break; }
+  }
+  if (base.find_first_of("/\\") != std::string::npos) return {};
+  const wchar_t* file = nullptr;
+  if (base == "mkfs.vfat" || base == "mkfs.fat") file = L"mkfs.fat";
+  else if (base == "fsck.vfat" || base == "fsck.fat" || base == "dosfsck") file = L"fsck.fat";
+  else if (base == "mkfs.exfat") file = L"mkfs.exfat";
+  else if (base == "fsck.exfat") file = L"fsck.exfat";
+  else if (base == "mkfs.ext4" || base == "mke2fs") file = L"mke2fs";
+  else if (base == "fsck.ext4" || base == "e2fsck") file = L"e2fsck";
+  if (!file) return {};
+  std::wstring directory = LauncherPath();
+  const size_t slash = directory.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return {};
+  directory.resize(slash + 1);
+  return directory + L"filesystem-tools\\bin\\" + file;
 }
 
 // The directories of PATH: ';'-separated on Windows; a Linux-style ':' list
@@ -172,6 +209,7 @@ int LaunchFile(const std::wstring& path, const std::string& head, const std::vec
   const auto* h = reinterpret_cast<const unsigned char*>(head.data());
   std::wstring ext = Extension(path);
   if (head.size() >= 20 && h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') {
+    if (!CanLoadExecutableElf(path)) return kEACCES;
     // ELF64, little-endian, EM_X86_64 or EM_AARCH64 (run by the arm64
     // translator, docs/arm64.md): anything else is not runnable here.
     if (h[4] != 2 || h[5] != 1 || (h[18] != 62 && h[18] != 183) || h[19] != 0) return kENOEXEC;
@@ -376,7 +414,10 @@ std::wstring WindowsPath(const std::string& path, const std::string& dir) {
 }
 
 std::wstring LauncherPath() {
-  const char* env = gesher::GetWindowsEnvironment("GESHER_EXEC_LAUNCHER");
+  // The protected authority starts its own installed executable. A guest
+  // setting cannot redirect that route to a different native image.
+  const char* env = gesher::usb_storage::ProtectedRuntimeEnabled()
+                        ? nullptr : gesher::GetWindowsEnvironment("GESHER_EXEC_LAUNCHER");
   if (env != nullptr && *env != 0) return EnvironmentValue(env);
   std::wstring self(MAX_PATH, L'\0');
   for (;;) {
@@ -391,11 +432,34 @@ std::wstring LauncherPath() {
   return (slash == std::wstring::npos ? std::wstring() : self.substr(0, slash + 1)) + L"gesher-exec.exe";
 }
 
+bool CanLoadExecutableElf(const std::wstring& path) {
+  const bool protected_runtime = gesher::usb_storage::ProtectedRuntimeEnabled();
+  if (!protected_runtime) return true;
+  uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
+  const bool credentials = gesher::usb_storage::ProtectedRuntimeCredentials(&uid, &gid);
+  // In protected mode LauncherPath is derived from the actual installed
+  // executable and ignores all guest environment overrides.
+  std::wstring runtime = LauncherPath();
+  const size_t slash = runtime.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return false;
+  runtime.resize(slash);
+  return gesher::usb_storage::ProtectedElfPolicy(path, runtime, protected_runtime, credentials, uid, gid);
+}
+
 namespace {
 
 int PrepareProgram(const std::string& prog, const std::vector<std::string>& argv, const std::string& dir,
                    int depth, bool search, Launch* launch, const std::string* path_override) {
   if (argv.empty() || prog.empty()) return kENOENT;
+  if (IsSuName(prog) && gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    launch->kind = "su";
+    launch->application = LauncherPath();
+    launch->command_line.clear();
+    AppendQuoted(&launch->command_line, launch->application);
+    launch->command_line += L" --su";
+    AppendArgs(&launch->command_line, argv, 1);
+    return Finish(launch);
+  }
   if (IsShName(prog)) {
     launch->kind = "sh";
     launch->application = LauncherPath();
@@ -404,6 +468,16 @@ int PrepareProgram(const std::string& prog, const std::vector<std::string>& argv
     launch->command_line += L" --sh";
     AppendArgs(&launch->command_line, argv, 1);
     return Finish(launch);
+  }
+  if (const std::wstring file = FilesystemTool(prog); !file.empty()) {
+    std::string head;
+    const int error = Probe(file, &head);
+    if (error) return error;
+    // These are separate original upstream Android PIE programs. The fixed
+    // installed image is loaded normally, keeps its argv/options and receives
+    // the same scoped block channel as any other admitted Android command.
+    // Missing tools remain ENOENT; no format/check success is synthesized.
+    return LaunchFile(file, head, argv, dir, depth, launch);
   }
   if (prog == "/system/bin/linker64") {
     // Android's dynamic linker run as a program, `linker64 PROGRAM [ARGS...]`:
@@ -486,6 +560,10 @@ int PrepareLaunchInPath(const std::vector<std::string>& argv, const std::string&
 
 std::wstring FindInPath(const std::string& name, const std::string& path) {
   if (name.empty() || IsShName(name) || !ToolName(name).empty()) return L"";
+  if (const std::wstring file = FilesystemTool(name); !file.empty()) {
+    std::string head;
+    return Probe(file, &head) == 0 ? file : std::wstring{};
+  }
   bool has_ext = !Extension(Widen(name)).empty();
   static const wchar_t* const kExtensions[] = {L"", L".exe", L".com", L".cmd", L".bat"};
   for (const std::wstring& d : PathDirectories(Widen(path))) {
@@ -505,6 +583,36 @@ std::wstring FindInPath(const std::string& name, const std::string& path) {
 std::vector<std::string> FindAllInPath(const std::string& name, const std::string& path) {
   std::vector<std::string> found;
   if (name.empty()) return found;
+  if (gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    // These names bypass PATH in PrepareProgram. Discovery must use the same
+    // aliases and admission, and cannot substitute a PATH file when a sealed
+    // helper is missing, malformed or denied for the authenticated identity.
+    if (IsSuName(name)) {
+      uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
+      if (gesher::usb_storage::ProtectedRuntimeCredentials(&uid, &gid) &&
+          !gesher::usb_storage::ProtectedRuntimeIsSystemServer()) {
+        found.push_back(name.find('/') == std::string::npos ? "/system/bin/" + name : name);
+      }
+      // This reports the protected route's existence only. The authority
+      // validates live media consent when it actually launches a su child.
+      return found;
+    }
+    if (!FilesystemTool(name).empty()) {
+      Launch launch;
+      if (PrepareProgram(name, {name}, "", 0, false, &launch, nullptr) == 0 && launch.kind == "elf") {
+        found.push_back(name.find('/') == std::string::npos ? "/system/bin/" + name : name);
+      }
+      return found;
+    }
+  }
+  // An explicit path is tested directly, as PrepareProgram does. In
+  // particular, do not append it to PATH after a failed direct lookup.
+  if (name.find_first_of("/\\") != std::string::npos) {
+    DWORD attributes = GetFileAttributesW(WindowsPath(name).c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+      found.push_back(name);
+    return found;
+  }
   bool has_ext = !Extension(Widen(name)).empty();
   static const char* const kExtensions[] = {"", ".exe", ".com", ".cmd", ".bat"};
   for (const std::wstring& d : PathDirectories(Widen(path))) {
@@ -537,6 +645,102 @@ int PrepareLaunchProgramInPath(const std::string& program, const std::vector<std
 
 bool IsToolName(const std::string& name) { return !ToolName(name).empty(); }
 
+namespace {
+
+DWORD DescriptorError() {
+  switch (errno) {
+    case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
+    case EBADF: return ERROR_INVALID_HANDLE;
+    case EINVAL: return ERROR_INVALID_PARAMETER;
+    case EACCES: return ERROR_ACCESS_DENIED;
+    case EOPNOTSUPP: case ENOSYS: return ERROR_NOT_SUPPORTED;
+    default: return ERROR_GEN_FAILURE;
+  }
+}
+
+// These names describe the authority's sealed runtime, not mutable command
+// variables. The service independently derives and enforces them. Filtering
+// here also permits an ordinary inherited environment to use the narrow RPC.
+bool CommandEnvironment(std::wstring_view entry) {
+  const size_t equal = entry.find(L'=');
+  if (!equal || equal == std::wstring_view::npos) return false;
+  std::wstring key(entry.substr(0, equal));
+  for (wchar_t& c : key) if (c >= L'a' && c <= L'z') c -= L'a' - L'A';
+  for (const wchar_t* allowed : {L"LANG", L"LC_ALL", L"LC_CTYPE", L"TZ", L"HOME", L"PWD", L"TMPDIR", L"LD_LIBRARY_PATH",
+      L"GESHER_DISPLAY", L"GESHER_APP_WINDOW", L"GESHER_SEPARATE_WINDOWS", L"GESHER_INET",
+      L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
+    if (key == allowed) return true;
+  }
+  return false;
+}
+
+DWORD SpawnProtectedCommand(const Launch& launch, const wchar_t* environment,
+                            const std::wstring& cwd, const std::vector<ChildFd>& fds,
+                            PROCESS_INFORMATION* info, DWORD extra_flags) {
+  if (!info || extra_flags) return ERROR_INVALID_PARAMETER;
+  *info = {};
+  // No PE/batch image supplied by a guest is run by the authority. Its fixed
+  // installed launcher implements shell/tools and the ordinary Android ELF
+  // loader inside this package's restricted Windows security context.
+  if (launch.application != LauncherPath() ||
+      (launch.kind != "sh" && launch.kind != "su" && launch.kind != "tool" &&
+       launch.kind != "elf" && launch.kind != "script" && launch.kind != "spawn")) {
+    return ERROR_NOT_SUPPORTED;
+  }
+  gesher::usb_storage::ProtectedCommandSpec request;
+  int count = 0;
+  wchar_t** raw = CommandLineToArgvW(launch.command_line.c_str(), &count);
+  std::unique_ptr<wchar_t*, decltype(&LocalFree)> arguments(raw, &LocalFree);
+  if (!raw || count < 2 || launch.application != raw[0]) return ERROR_INVALID_PARAMETER;
+  for (int i = 1; i < count; ++i) {
+    const std::wstring_view value(raw[i]);
+    request.arguments.emplace_back(value.begin(), value.end());
+  }
+  request.privileged_root = request.arguments.front() == u"--su";
+  for (const wchar_t* entry = environment; entry && *entry; entry += std::wcslen(entry) + 1) {
+    const std::wstring_view value(entry);
+    if (CommandEnvironment(value)) request.environment.emplace_back(value.begin(), value.end());
+  }
+  std::wstring directory = cwd;
+  if (directory.empty()) {
+    const DWORD needed = GetCurrentDirectoryW(0, nullptr);
+    if (!needed) return GetLastError();
+    directory.resize(needed);
+    const DWORD length = GetCurrentDirectoryW(needed, directory.data());
+    if (!length || length >= needed) return ERROR_INVALID_DATA;
+    directory.resize(length);
+  }
+  request.working_directory.assign(directory.begin(), directory.end());
+
+  std::array<gesher::DescriptorSnapshotPtr, 3> snapshots;
+  std::vector<std::unique_ptr<gesher::NativeFileDescriptionExport>> exports;
+  for (const ChildFd& file : fds) {
+    if (file.fd < 0 || file.fd > 2) return ERROR_NOT_SUPPORTED;
+    if (snapshots[file.fd]) return ERROR_INVALID_PARAMETER;
+    auto snapshot = file.snapshot ? file.snapshot : gesher::CaptureFileHandle(file.handle);
+    if (!snapshot) return DescriptorError();
+    if (snapshot->kind != gesher::DescriptorKind::kFile) return ERROR_NOT_SUPPORTED;
+    if (file.snapshot && file.handle != snapshot->handle) return ERROR_INVALID_PARAMETER;
+    auto reservation = std::make_unique<gesher::NativeFileDescriptionExport>();
+    if (reservation->Prepare(snapshot) < 0) return DescriptorError();
+    request.standard_handles[file.fd] = reinterpret_cast<uintptr_t>(snapshot->handle);
+    snapshots[file.fd] = std::move(snapshot);
+    exports.push_back(std::move(reservation));
+  }
+  gesher::usb_storage::ProtectedCommandChild child;
+  const DWORD result = gesher::usb_storage::ProtectedSpawnCommand(request, &child);
+  if (result != ERROR_SUCCESS) return result;
+  if (!child.pid || !child.start_time || !child.wait_handle) return ERROR_INVALID_DATA;
+  info->hProcess = reinterpret_cast<HANDLE>(child.wait_handle);
+  info->dwProcessId = child.pid;
+  // The launch thread stays authority-owned. The returned process handle is
+  // wait/query only; signal requests are authenticated by that same authority.
+  for (auto& reservation : exports) reservation->Commit();
+  return ERROR_SUCCESS;
+}
+
+}  // namespace
+
 DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::wstring& cwd,
                    const std::vector<ChildFd>& fds, PROCESS_INFORMATION* info, DWORD extra_flags) try {
   // Default native/Java launches inherit the same live POSIX bytes as ELF
@@ -559,6 +763,9 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
     inherited_environment = EnvironmentBlock(entries, native.get());
     if (inherited_environment.empty()) return ERROR_NO_UNICODE_TRANSLATION;
     environment = inherited_environment.c_str();
+  }
+  if (gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    return SpawnProtectedCommand(launch, environment, cwd, fds, info, extra_flags);
   }
   std::wstring storage_environment = gesher::ExternalStorageChildEnvironment(environment);
   if (!storage_environment.empty()) environment = storage_environment.c_str();
@@ -594,7 +801,7 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
   // stdio placeholders and the manifest. A bookkeeping allocation must never
   // strand a newly duplicated handle outside the cleanup owner.
   const size_t selected = std::min(fds.size(), static_cast<size_t>(count));
-  owned.values.reserve(selected * (transport ? 3 : 1) + (transport ? 4 : 0));
+  owned.values.reserve(selected * (transport ? 4 : 1) + (transport ? 4 : 0));
   std::vector<gesher::DescriptorSnapshotPtr> snapshots(static_cast<size_t>(count));
   std::vector<std::unique_ptr<gesher::NativeFileDescriptionExport>> native_exports;
   for (const ChildFd& file : fds) {
@@ -610,15 +817,15 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
     }
     snapshots[static_cast<size_t>(file.fd)] = std::move(snapshot);
   }
-  auto inheritable = [&](HANDLE source) -> HANDLE {
+  auto inheritable = [&](HANDLE source,DWORD rights=0) -> HANDLE {
     HANDLE duplicate = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &duplicate,
-                         0, TRUE, DUPLICATE_SAME_ACCESS)) return nullptr;
+                         rights, TRUE, rights?0:DUPLICATE_SAME_ACCESS)) return nullptr;
     owned.values.push_back(duplicate);
     return duplicate;
   };
   std::vector<HANDLE> by_fd(static_cast<size_t>(count), nullptr);
-  std::unordered_map<HANDLE, HANDLE> descriptions;
+  std::unordered_map<HANDLE, HANDLE> descriptions,gates;
   std::vector<gesher::ofd_transfer::Entry> entries;
   for (int fd = 0; fd < count; ++fd) {
     const auto& snapshot = snapshots[static_cast<size_t>(fd)];
@@ -638,8 +845,18 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
       if (!inherited_description) return GetLastError();
       descriptions.emplace(shared, inherited_description);
     }
+    HANDLE inherited_gate=nullptr;
+    if(HANDLE gate=gesher::ShareFileDescriptionGate(snapshot)){
+      const auto found=gates.find(gate);
+      if(found!=gates.end())inherited_gate=found->second;
+      else {
+        inherited_gate=inheritable(gate,SYNCHRONIZE|MUTEX_MODIFY_STATE);
+        if(!inherited_gate)return GetLastError();
+        gates.emplace(gate,inherited_gate);
+      }
+    }
     entries.push_back({fd, static_cast<uint32_t>(snapshot->kind), reinterpret_cast<uintptr_t>(inherited_description),
-                       reinterpret_cast<uintptr_t>(file)});
+                       reinterpret_cast<uintptr_t>(file),reinterpret_cast<uintptr_t>(inherited_gate)});
     if (snapshot->kind == gesher::DescriptorKind::kFifo) {
       // The child inherits a reference to the FIFO's ring with its
       // description, so buffered bytes survive this process closing its
@@ -656,10 +873,7 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
     closed_stdio |= 1u << fd;
     // The CRT may need real standard handles during startup. The description
     // importer closes these temporary placeholders before application code.
-    SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes,
-                             OPEN_EXISTING, 0, nullptr);
+    HANDLE nul = gesher::OpenDescriptorPlaceholder(true);
     if (nul == INVALID_HANDLE_VALUE) return GetLastError();
     owned.values.push_back(nul);
     by_fd[static_cast<size_t>(fd)] = nul;
@@ -669,7 +883,12 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
   const int crt_count = std::min(count, 7000);
   const size_t crt_size = sizeof(int) + static_cast<size_t>(crt_count) * (1 + sizeof(intptr_t));
   constexpr unsigned char kFopen = 0x01, kFpipe = 0x08, kFdev = 0x40;
-  std::vector<unsigned char> block(crt_size + (transport ? sizeof(gesher::ofd_transfer::Startup) : 0), 0);
+  auto& binder = binder_endpoint::Current();
+  const bool protected_guest = binder.IsGuest();
+  if (protected_guest && (extra_flags & CREATE_BREAKAWAY_FROM_JOB) != 0) return ERROR_ACCESS_DENIED;
+  const size_t descriptor_bytes = crt_size + (transport ? sizeof(gesher::ofd_transfer::Startup) : 0);
+  std::vector<unsigned char> block(descriptor_bytes +
+      (protected_guest ? sizeof(binder_bootstrap::Startup) : 0), 0);
   std::memcpy(block.data(), &crt_count, sizeof(crt_count));
   for (int fd = 0; fd < crt_count; ++fd) {
     HANDLE file = by_fd[static_cast<size_t>(fd)];
@@ -704,6 +923,33 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
         reinterpret_cast<uintptr_t>(manifest), manifest_size};
     std::memcpy(block.data() + crt_size, &extension, sizeof(extension));
   }
+  if (protected_guest) {
+    binder_bootstrap::Startup admission;
+    admission.endpoint = binder.IsStandalone() ? binder_bootstrap::Endpoint::kStandalone
+                                               : binder_bootstrap::Endpoint::kApplication;
+    admission.uid = binder_bootstrap::GuestUid();
+    if (admission.uid == 0) return ERROR_ACCESS_DENIED;
+    HANDLE broker = nullptr;
+    if (!binder.DuplicateToGuestChild(&broker)) return ERROR_ACCESS_DENIED;
+    owned.values.push_back(broker);
+    HANDLE nul = gesher::OpenNullDevice(GENERIC_READ | GENERIC_WRITE, true);
+    if (nul == INVALID_HANDLE_VALUE) return GetLastError();
+    owned.values.push_back(nul);
+    admission.broker = binder_bootstrap::EncodeHandle(broker);
+    admission.null_device = binder_bootstrap::EncodeHandle(nul);
+    if (binder.IsStandalone()) {
+      const auto& scope = cohost_bootstrap::Current();
+      if (scope) {
+        HANDLE mapping = nullptr, host = nullptr;
+        if (!scope.DuplicateForChild(&mapping, &host)) return ERROR_ACCESS_DENIED;
+        owned.values.push_back(mapping);
+        owned.values.push_back(host);
+        admission.cohost_section = binder_bootstrap::EncodeHandle(mapping);
+        admission.cohost_host = binder_bootstrap::EncodeHandle(host);
+      }
+    }
+    std::memcpy(block.data() + descriptor_bytes, &admission, sizeof(admission));
+  }
 
   SIZE_T bytes = 0;
   if (!owned.values.empty()) {
@@ -735,6 +981,7 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
   startup.lpAttributeList = attributes;
   std::wstring command_line = launch.command_line;
   DWORD flags = CREATE_UNICODE_ENVIRONMENT | extra_flags;
+  if (protected_guest) flags |= CREATE_SUSPENDED;
   // With no inherited handles, CREATE_NO_WINDOW still supplies fresh console
   // standard handles. Default to detaching this native child, while preserving
   // any console mode the caller explicitly requested.
@@ -756,6 +1003,23 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
         flags, const_cast<wchar_t*>(environment), cwd.empty() ? nullptr : cwd.c_str(), &startup.StartupInfo, info);
     error = started ? ERROR_SUCCESS : GetLastError();
     gesher::ReleaseSpawnLock();
+  }
+  if (started && protected_guest) {
+    struct PendingChild {
+      PROCESS_INFORMATION* info;
+      ~PendingChild() {
+        if (info == nullptr) return;
+        TerminateProcess(info->hProcess, ERROR_ACCESS_DENIED);
+        CloseHandle(info->hThread);
+        CloseHandle(info->hProcess);
+        *info = {};
+      }
+    } pending{info};
+    if (!binder_endpoint::EnrollChild(info->hProcess)) return ERROR_ACCESS_DENIED;
+    if ((extra_flags & CREATE_SUSPENDED) == 0 && ResumeThread(info->hThread) != 1) {
+      return ERROR_ACCESS_DENIED;
+    }
+    pending.info = nullptr;
   }
   if (started) for (auto& reservation : native_exports) reservation->Commit();
   return error;

@@ -119,10 +119,197 @@ public final class AppShell {
         System.out.flush();
     }
 
+    /** Parses only existing APK resources/manifests, using the normal APK-set inspector. */
+    public static void publicIdentify(File apk, java.nio.file.Path output) throws Exception {
+        String packageName;
+        try (IconApks inputs = IconApks.open(apk)) {
+            packageName = ApkPackage.declaredPackageName(new File(inputs.base));
+        }
+        if (packageName == null || packageName.length() > 255 || ApkPackage.PLATFORM_PACKAGE.equals(packageName)
+                || !packageName.matches("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"))
+            throw new IllegalArgumentException("Invalid package identity");
+        java.nio.file.Files.writeString(output, packageName, java.nio.charset.StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** Complete only installed-version fields from the authenticated private service's public receipt. */
+    public static void completeInstalledApkInfo(java.nio.file.Path report, java.nio.file.Path receipt) throws Exception {
+        byte[] factsBytes, metadataBytes;
+        try (var input = java.nio.file.Files.newInputStream(report, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            factsBytes = input.readNBytes(65537);
+        }
+        try (var input = java.nio.file.Files.newInputStream(receipt, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            metadataBytes = input.readNBytes(4 * 1024 * 1024 + 1);
+        }
+        if (factsBytes.length > 65536 || metadataBytes.length > 4 * 1024 * 1024)
+            throw new IllegalArgumentException("Excessive public package report");
+        Properties metadata = new Properties();
+        metadata.load(new java.io.StringReader(new String(metadataBytes, java.nio.charset.StandardCharsets.UTF_8)));
+        StringBuilder result = new StringBuilder(); String pkg = null;
+        for (String line : new String(factsBytes, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            if (line.startsWith("package=")) {
+                if (pkg != null) throw new IllegalArgumentException("Duplicate inspected package");
+                pkg = line.substring(8);
+            }
+            if (!line.startsWith("installed_version_code=") && !line.startsWith("installed_version_name="))
+                result.append(line).append('\n');
+        }
+        if (pkg == null || !pkg.equals(metadata.getProperty("package")) ||
+                !"Gesher public shell v1".equals(metadata.getProperty("format")))
+            throw new IllegalArgumentException("Installed metadata does not match the inspected package");
+        if (!"false".equals(metadata.getProperty("installed"))) {
+            String code = metadata.getProperty("version_code");
+            long version = Long.parseLong(code);
+            if (version < 0 || !Long.toString(version).equals(code)) throw new IllegalArgumentException("Invalid installed version");
+            result.append("installed_version_code=").append(code).append('\n');
+            result.append("installed_version_name=").append(metadata.getProperty("version_name", "").replace('\r', ' ').replace('\n', ' ')).append('\n');
+        }
+        java.nio.file.Files.write(report, result.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** Public package resources only; no data path, host path or private state is exported. */
+    public static String publicMetadata(ApkPackage pkg, String installationOwner) throws java.io.IOException {
+        ActivityInfo launcher = launcherActivity(pkg);
+        AppIcon icon = AppIcon.load(pkg.apkPath, pkg.applicationInfo(0), launcher);
+        byte[] bytes = icon.hasImages() ? icon.ico() : new byte[0];
+        if (bytes.length > 2 * 1024 * 1024) throw new java.io.IOException("Public package icon is too large");
+        Properties metadata = new Properties();
+        metadata.setProperty("format", "Gesher public shell v1");
+        metadata.setProperty("package", pkg.packageName);
+        metadata.setProperty("owner", java.util.UUID.fromString(installationOwner).toString());
+        metadata.setProperty("label", icon.label);
+        metadata.setProperty("version_code", Long.toString(pkg.versionCode()));
+        metadata.setProperty("version_name", pkg.parsed.getVersionName() == null ? "" : pkg.parsed.getVersionName());
+        metadata.setProperty("launcher", Boolean.toString(launcher != null));
+        metadata.setProperty("schemes", String.join(",", customSchemes(pkg)));
+        metadata.setProperty("icon", java.util.Base64.getEncoder().encodeToString(bytes));
+        java.io.StringWriter output = new java.io.StringWriter();
+        metadata.store(output, "Public installed package resources");
+        String result = output.toString();
+        if (result.length() > 4 * 1024 * 1024) throw new java.io.IOException("Public package metadata is too large");
+        return result;
+    }
+
+    /** Applies a service-authenticated public receipt in the desktop user's profile. */
+    static void registerPublic(Properties metadata, boolean desktop) throws Exception {
+        if (publicShellCache == null || !"Gesher public shell v1".equals(metadata.getProperty("format")))
+            throw new IllegalArgumentException("Invalid public package metadata");
+        String pkg = metadata.getProperty("package", "");
+        if (pkg.length() > 255 || !pkg.matches("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"))
+            throw new IllegalArgumentException("Invalid package name");
+        String owner = java.util.UUID.fromString(metadata.getProperty("owner", "")).toString();
+        String label = metadata.getProperty("label", pkg), launcher = metadata.getProperty("launcher", "");
+        if (label.length() > 4096 || !(launcher.equals("true") || launcher.equals("false")))
+            throw new IllegalArgumentException("Invalid package presentation");
+        Set<String> schemes = new LinkedHashSet<>();
+        for (String scheme : metadata.getProperty("schemes", "").split(",")) {
+            if (scheme.isEmpty()) continue;
+            if (scheme.length() > 255 || !scheme.matches("[a-z][a-z0-9+.-]+") || SYSTEM_SCHEMES.contains(scheme))
+                throw new IllegalArgumentException("Invalid public package protocol");
+            schemes.add(scheme);
+        }
+        byte[] icon = java.util.Base64.getDecoder().decode(metadata.getProperty("icon", ""));
+        if (icon.length > 2 * 1024 * 1024 || (icon.length != 0 && (icon.length < 6 || icon[0] != 0 || icon[1] != 0 || icon[2] != 1 || icon[3] != 0)))
+            throw new IllegalArgumentException("Invalid package icon");
+        boolean desktopIntegration = !portableMode() && !"0".equals(System.getenv(ENV_SHORTCUTS));
+        File dir = shellDir(pkg); java.nio.file.Files.createDirectories(dir.toPath());
+        File ico = new File(dir, ICON);
+        if (icon.length != 0) {
+            java.nio.file.Path temporary = java.nio.file.Files.createTempFile(dir.toPath(), "icon-", ".tmp");
+            try { java.nio.file.Files.write(temporary, icon); java.nio.file.Files.move(temporary, ico.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+            finally { java.nio.file.Files.deleteIfExists(temporary); }
+        } else java.nio.file.Files.deleteIfExists(ico.toPath());
+        Properties presentation = new Properties();
+        for (String field : List.of("format", "package", "owner", "label", "launcher", "version_code", "version_name"))
+            presentation.setProperty(field, metadata.getProperty(field, ""));
+        java.nio.file.Path state = java.nio.file.Files.createTempFile(dir.toPath(), "public-", ".tmp");
+        try {
+            try (java.io.FileOutputStream output = new java.io.FileOutputStream(state.toFile())) {
+                presentation.store(output, "Public installed package presentation"); output.getFD().sync();
+            }
+            java.nio.file.Files.move(state, new File(dir, "metadata.properties").toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally { java.nio.file.Files.deleteIfExists(state); }
+        writeLauncherRecord(pkg, launcher.equals("true"));
+        if (!desktopIntegration) {
+            if (portableMode()) {
+                // Keep portable presentation in the desktop cache without
+                // adopting a copied profile's authority over host shortcuts.
+                Properties record = new Properties();
+                record.setProperty("package", pkg); record.setProperty("label", label);
+                record.setProperty("icon", icon.length != 0 ? Zygote.windowsPath(ico.getPath()) : "");
+                record.setProperty("code", owner); record.setProperty("target", "portable");
+                record.setProperty("app_user_model_id", appUserModelId(pkg));
+                record.setProperty("ui_language", UiText.language());
+                record.setProperty("version_code", metadata.getProperty("version_code", ""));
+                record.setProperty("version_name", metadata.getProperty("version_name", ""));
+                Device.write(new File(dir, RECORD), record);
+                Properties protocols = new Properties(); protocols.setProperty("package", pkg);
+                protocols.setProperty("code", owner); protocols.setProperty("target", "portable");
+                protocols.setProperty("schemes", ""); Device.write(new File(dir, PROTOCOLS), protocols);
+            }
+            if (desktop && launcher.equals("true")) createDesktopLink(pkg); // Explains the user's disabled host integration.
+            return;
+        }
+        Properties old = shortcutOf(pkg), oldProtocols = urlProtocolsOf(pkg);
+        String gesher = installDir(), executable = gesher + "\\gesher-launch.exe";
+        if (!Shell.exists(executable)) throw new IllegalStateException("Installed desktop launcher is unavailable");
+        String iconPath = icon.length != 0 ? Zygote.windowsPath(ico.getPath()) : gesher + "\\gesher.ico";
+        if (launcher.equals("true")) {
+            String folder = Shell.programsFolder();
+            if (folder == null || !Shell.makeDirectories(folder + "\\" + FOLDER)) throw new java.io.IOException("Start menu is unavailable");
+            String link = linkPath(folder + "\\" + FOLDER, label, pkg, old == null ? null : old.getProperty("link"));
+            int status = Shell.createShortcut(link, executable, "launch " + pkg, gesher, iconPath,
+                    text("run_app", label + " (" + pkg + ")"), appUserModelId(pkg));
+            if (status != 0) throw new java.io.IOException("Cannot create Start menu shortcut: " + status);
+            if (old != null && !link.equalsIgnoreCase(old.getProperty("link", ""))) removeShortcut(old);
+            Properties record = new Properties(); record.setProperty("package", pkg); record.setProperty("link", link);
+            record.setProperty("label", label); record.setProperty("icon", iconPath); record.setProperty("code", owner);
+            record.setProperty("app_user_model_id", appUserModelId(pkg)); record.setProperty("target", "launcher");
+            record.setProperty("ui_language", UiText.language());
+            record.setProperty("version_code", metadata.getProperty("version_code", ""));
+            record.setProperty("version_name", metadata.getProperty("version_name", ""));
+            for (String field : List.of("desktop_link", "desktop_link_receipt")) if (old != null && old.containsKey(field)) record.setProperty(field, old.getProperty(field));
+            Device.write(new File(dir, RECORD), record);
+        } else {
+            removeShortcut(old); removeDesktopLink(old); java.nio.file.Files.deleteIfExists(new File(dir, RECORD).toPath());
+        }
+        writeLauncherRecord(pkg, launcher.equals("true"));
+        Set<String> registered = new LinkedHashSet<>();
+        for (String scheme : schemes) {
+            String command = "\"" + executable + "\" view " + pkg + " \"%1\"";
+            int status = Shell.registerUrlProtocol(scheme, pkg, text("url_protocol", scheme, pkg),
+                    command, iconPath);
+            if (status == 0) {
+                registered.add(scheme);
+                log("URL protocol " + scheme + ": " + command);
+            }
+            else if (status != Shell.ALREADY_EXISTS) throw new java.io.IOException("Cannot register protocol " + scheme + ": " + status);
+        }
+        if (oldProtocols != null) for (String scheme : oldProtocols.getProperty("schemes", "").split(","))
+            if (!scheme.isEmpty() && !registered.contains(scheme) && Shell.unregisterUrlProtocol(scheme, pkg) != 0 && !schemes.contains(scheme))
+                throw new java.io.IOException("Cannot retire URL protocol " + scheme);
+        Properties protocols = new Properties(); protocols.setProperty("package", pkg); protocols.setProperty("code", owner);
+        protocols.setProperty("target", "launcher"); protocols.setProperty("schemes", String.join(",", registered));
+        protocols.setProperty("ui_language", UiText.language()); Device.write(new File(dir, PROTOCOLS), protocols);
+        if (desktop && launcher.equals("true") && !createDesktopLink(pkg)) throw new java.io.IOException("Cannot create the requested desktop shortcut");
+    }
+
     // --- shortcuts ------------------------------------------------------------------------
 
+    private static File publicShellCache;
+    static void usePublicShellCache(File root) throws java.io.IOException {
+        if (com.gesher.server.ProtectedRuntime.enabled())
+            throw new SecurityException("Desktop shell integration requires the interactive user's process");
+        publicShellCache = root.getCanonicalFile();
+        java.nio.file.Files.createDirectories(publicShellCache.toPath());
+    }
     private static File shellDir(String packageName) {
-        return new File(Device.dataDir(), "data/" + packageName + "/gesher-shell");
+        return publicShellCache == null ? new File(Device.dataDir(), "data/" + packageName + "/gesher-shell")
+                : new File(publicShellCache, packageName);
     }
 
     /** The shortcut recorded for the package, or null. */
@@ -271,6 +458,8 @@ public final class AppShell {
         // never made again here: the user may have deleted it.
         String desktopLink = old != null ? old.getProperty("desktop_link") : null;
         if (desktopLink != null) record.setProperty("desktop_link", desktopLink);
+        String desktopReceipt = old != null ? old.getProperty("desktop_link_receipt") : null;
+        if (desktopReceipt != null) record.setProperty("desktop_link_receipt", desktopReceipt);
         dir.mkdirs();
         Device.write(new File(dir, RECORD), record);
         log("Start menu shortcut " + link + ": " + icon.label + ", AppUserModelID " + id
@@ -398,7 +587,9 @@ public final class AppShell {
         }
         String label = record.getProperty("label", packageName);
         String old = record.getProperty("desktop_link");
-        String mine = isDesktopLink(old) ? old : null;
+        String oldReceipt = record.getProperty("desktop_link_receipt");
+        String mine = isDesktopLink(old) && Shell.checkDesktopShortcut(old, oldReceipt, false)
+                ? old : null;
         String link = linkPath(desktop, label, packageName, mine);
         if (!isDesktopLink(link)) {
             // Never make a link that uninstall would not remove.
@@ -406,11 +597,7 @@ public final class AppShell {
                     + " is not a shortcut in the Desktop folder");
             return false;
         }
-        if (Shell.exists(link) && !link.equalsIgnoreCase(mine)) {
-            log("desktop shortcut for " + packageName + " failed: " + link
-                    + " exists and is not this app's");
-            return false;
-        }
+        if (link.equalsIgnoreCase(mine)) return Shell.checkDesktopShortcut(link, oldReceipt, false);
         String gesher = installDir();
         String systemRoot = System.getenv("SystemRoot");
         if (systemRoot == null || systemRoot.isEmpty()) systemRoot = "C:\\Windows";
@@ -424,19 +611,22 @@ public final class AppShell {
                 : "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + psScript
                         + "\" launch " + packageName;
         String id = record.getProperty("app_user_model_id", appUserModelId(packageName));
-        int hr = Shell.createShortcut(link, target, arguments, gesher,
+        String receipt = Shell.createDesktopShortcut(link, target, arguments, gesher,
                 record.getProperty("icon", ""), text("run_app", label + " (" + packageName + ")"),
                 id);
-        if (hr != 0) {
-            log(String.format("desktop shortcut %s for %s failed: HRESULT 0x%08x", link,
-                    packageName, hr));
+        if (receipt == null) {
+            log("could not create desktop shortcut " + link + " for " + packageName);
             return false;
         }
-        if (mine != null && !mine.equalsIgnoreCase(link) && Shell.exists(mine)) {
-            Shell.removeFile(mine);  // its earlier name (another label)
-        }
         record.setProperty("desktop_link", link);
-        Device.write(new File(shellDir(packageName), RECORD), record);
+        record.setProperty("desktop_link_receipt", receipt);
+        try {
+            Device.write(new File(shellDir(packageName), RECORD), record);
+        } catch (Exception failure) {
+            Shell.checkDesktopShortcut(link, receipt, true);
+            throw failure;
+        }
+        if (mine != null) Shell.checkDesktopShortcut(mine, oldReceipt, true);
         log("desktop shortcut " + link + ": " + label + ", AppUserModelID " + id);
         return true;
     }
@@ -462,7 +652,8 @@ public final class AppShell {
         try {
             Properties record = shortcutOf(packageName);
             String link = record != null ? record.getProperty("desktop_link") : null;
-            return link != null && !portableMode() && isDesktopLink(link) && Shell.exists(link);
+            return link != null && !portableMode() && isDesktopLink(link)
+                    && Shell.checkDesktopShortcut(link, record.getProperty("desktop_link_receipt"), false);
         } catch (Throwable t) {
             return false;
         }
@@ -477,9 +668,8 @@ public final class AppShell {
             log("the recorded desktop shortcut " + link + " is not in the Desktop folder: left");
             return;
         }
-        if (Shell.exists(link)) {
-            log(Shell.removeFile(link) ? "removed the desktop shortcut " + link
-                    : "cannot remove the desktop shortcut " + link);
+        if (Shell.checkDesktopShortcut(link, shortcut.getProperty("desktop_link_receipt"), true)) {
+            log("removed the desktop shortcut " + link);
         }
     }
 
@@ -1040,9 +1230,7 @@ public final class AppShell {
         // The launcher reads this private report only after this command exits successfully.
         java.nio.file.Files.write(target.toPath(),
                 text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        log("apk-info: " + facts.packageName + " " + values.get("version_code")
-                + (installed != null ? ", installed " + values.get("installed_version_code")
-                        : ", not installed"));
+        log("apk-info: " + facts.packageName + " " + values.get("version_code"));
     }
 
     /**

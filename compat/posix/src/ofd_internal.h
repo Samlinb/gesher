@@ -3,30 +3,21 @@
 
 #include <fcntl.h>
 #include <gesher/file_description.h>
+#include <gesher/ofd_shared.h>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <windows.h>
 
 namespace gesher {
 
 struct RevocableFileGroup;
+namespace usb_block { struct Description; }
 struct FifoEndpoint;
 struct OpenFileDescription {
-  struct Shared {
-    uint64_t magic;
-    uint32_t version;
-    volatile LONG flags;
-    // Only runtime-created endpoints have an admission capability. This is
-    // immutable after publication and does not retain either pipe peer.
-    char pipe_gate[33];
-    volatile LONG pipe_native;
-    volatile LONG pipe_transition;
-    // Immutable after a fresh descriptor is attached, before publication.
-    // Empty for ordinary descriptors; otherwise a shared revocation group ID.
-    char revocation[33];
-  };
+  using Shared = OfdShared;
   std::atomic<DescriptorKind> kind{DescriptorKind::kFile};
   std::atomic<int> local_flags{0};
   // Native handles discovered through the CRT are initialized only after the
@@ -50,6 +41,10 @@ struct OpenFileDescription {
   std::atomic<uint64_t> edge_short_writes{0};
   std::mutex mutex;
   std::shared_ptr<RevocableFileGroup> revocation;
+  std::shared_ptr<usb_block::Description> usb_block;
+  // Immutable after publication. A USB virtual directory is a local capability,
+  // marked kUnshareable so its readonly metadata file cannot escape as a directory.
+  std::wstring virtual_directory;
   // A FIFO description's process-local view of its ring (fifo.cc), created
   // on first use and destroyed after the shared section above is released.
   std::shared_ptr<FifoEndpoint> fifo;
@@ -60,11 +55,13 @@ struct OpenFileDescription {
   // attribute, read once): -1 not read yet, 0 no, 1 yes. A file's kind is
   // immutable, so fstat of a memfd reads no attribute after the first.
   std::atomic<signed char> procfs_file{-1};
+  // Immutable once the new descriptor is published. Aliases share it via this OFD.
+  std::wstring drop_path;
   ~OpenFileDescription();
   int Flags() const;
   void SetFlags(int flags);
   HANDLE Share();  // caller holds mutex; borrowed handle, nullptr on error
-  bool Adopt(HANDLE inherited);  // takes ownership only on success
+  bool Adopt(HANDLE inherited,HANDLE gate=nullptr);  // takes ownership only on success
   bool OwnedPipe() const;
   bool KnownPipeStatus() const;
   void ExposePipe(bool exposed);

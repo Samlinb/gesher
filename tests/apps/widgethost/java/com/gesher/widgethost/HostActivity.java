@@ -8,6 +8,7 @@ import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProviderInfo;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
@@ -79,7 +80,31 @@ public final class HostActivity extends Activity {
             fail("no AppWidgetManager");
             return;
         }
-        mHandler.post(this::providers);
+        mHandler.post(this::publicApkResources);
+    }
+
+    private void publicApkResources() {
+        try {
+            // Consume the supplied object, not the String overload that makes
+            // another getApplicationInfo query. Public APK reads must work
+            // before widget discovery or binding establishes any relationship.
+            ApplicationInfo supplied = getPackageManager().getPackageInfo(PROVIDER_PACKAGE, 0).applicationInfo;
+            if (supplied == null || supplied.uid == android.os.Process.myUid() || supplied.labelRes == 0
+                    || !PROVIDER_PACKAGE.equals(supplied.packageName)) {
+                fail("foreign public APK ApplicationInfo");
+                return;
+            }
+            String label = getPackageManager().getResourcesForApplication(supplied).getString(supplied.labelRes);
+            if (!"Widget fixture".equals(label)) {
+                fail("foreign public APK label " + label);
+                return;
+            }
+            report("public APK supplied ApplicationInfo label " + label + " before provider discovery");
+        } catch (Exception failure) {
+            fail("public APK supplied ApplicationInfo resources: " + failure);
+            return;
+        }
+        providers();
     }
 
     /** Waits on the main thread, without blocking it, until {@code done} holds. */

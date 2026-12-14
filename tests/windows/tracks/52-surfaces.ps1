@@ -9,6 +9,7 @@
 # both with GESHER_CAMERA_TEST's camera for the preview phases.
 . "$PSScriptRoot/../graphics/WindowChecks.ps1"
 . "$PSScriptRoot/../helpers/FixturePermissions.ps1"
+. "$PSScriptRoot/../helpers/SharedLogBytes.ps1"
 if (-not ('GesherSurfWin32' -as [type])) {
   Add-Type @'
 using System;
@@ -150,10 +151,16 @@ function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [
       continue
     }
     if ($hwnd -eq [IntPtr]::Zero) {
-      $m = [regex]::Match($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
-      if ($m.Success) {
-        $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[2].Value, 16)
+      # A previous launch can append after the initial log offset was taken,
+      # before the service truncates the shared app log for this launch. Never
+      # lock onto its dead HWND; prefer the latest still-live reported window.
+      $markers = [regex]::Matches($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
+      for ($index = $markers.Count - 1; $index -ge 0; $index--) {
+        $candidate = [IntPtr][Convert]::ToInt64($markers[$index].Groups[2].Value, 16)
+        if (-not [GesherWin32]::IsWindow($candidate)) { continue }
+        $hwnd = $candidate
         & $observe 'hwnd-marker' $phase $hwnd $text.Length
+        break
       }
     }
     if (-not $tracePhases.ContainsKey($phase) -and $text.Contains("${Prefix}: phase $phase ready")) {
@@ -470,7 +477,7 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
       (NoDrive "$Dir/surfaceapp.apk"), '--activity', 'com.gesher.surfaceapp.BitmapSharedActivity', '--headless', '--keep-task')) 180
     $sharedBitmapCode = $LASTEXITCODE
     if (Test-Path -LiteralPath $sharedBitmapLog) {
-      $sharedBitmapBytes = [IO.File]::ReadAllBytes($sharedBitmapLog)
+      $sharedBitmapBytes = Read-SharedLogBytes $sharedBitmapLog
       if ($sharedBitmapBytes.Length -ge $sharedBitmapOffset) {
         $sharedBitmapOut += "`n" + [Text.Encoding]::UTF8.GetString($sharedBitmapBytes, [int]$sharedBitmapOffset,
           [int]($sharedBitmapBytes.Length - $sharedBitmapOffset))

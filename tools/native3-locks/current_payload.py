@@ -170,7 +170,8 @@ def main():
             compile_commands[relative] = argv
         for name in TARGETS:
             imports = re.findall(r'^\s*Name:\s*(\S+)', (args.host / (name + '.imports.txt')).read_text(), re.MULTILINE)
-            assert imports and not ({value.casefold() for value in imports} - ALLOWED_IMPORTS), (name, imports)
+            allowed = ALLOWED_IMPORTS | ({'fwpuclnt.dll'} if name == 'binderd' else set())
+            assert imports and not ({value.casefold() for value in imports} - allowed), (name, imports)
         for name in TARGETS[:2]:
             assert not (ROOT / 'out' / (name + '.exe')).exists()
             assert not (ROOT / 'dist' / (name + '.exe')).exists(), 'Native fixture leaked into production'

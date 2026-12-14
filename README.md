@@ -13,16 +13,19 @@ window, at native speed, with no hidden VM and no Android image to boot.
 > **Release: v0.1.0** — Native execution of Android applications on Windows with ART JIT, HWUI/Direct3D acceleration, WASAPI audio, Camera/Location subsystems, microG GMS stubs, ARM64-to-x64 binary translation, and seamless desktop integration.
 > See the [architecture overview](docs/architecture.md).
 
-## Security: apps are not isolated from Windows
+## Security: installed app isolation
 
-Gesher runs each Android app as an ordinary Windows program, with the
-permissions of your Windows account. Android's permission prompts control what
-an app can do through Android's APIs, but they do not isolate it from Windows:
-its code, especially its native code, can read and change your files, use the
-network and start programs, as any program you install can. **Treat an `.apk`
-like a downloaded `.exe`: install only apps you trust, from sources you
-trust.** Per-app isolation with Windows AppContainers is under development and
-off by default; see [docs/sandbox.md](docs/sandbox.md).
+Ordinary installed apps run in per-package Windows AppContainers under a
+separate service identity, with restrictive private-data ACLs and authenticated
+Android service calls. Setup requires administrator consent for the protected
+machine runtime. Android permissions remain in force; LAN and PC-local service
+access require separate per-app approval.
+
+An explicitly unisolated app has your Windows account's access. Standalone
+execution does not provide the installed device's separate-identity protection
+against same-user malware. The keystore is software backed; administrator and
+kernel compromise remain outside this protection. Install only apps you trust.
+See [scope and validation limits](docs/sandbox.md).
 
 ## How it works
 
@@ -171,13 +174,21 @@ Third-party components remain under their respective licenses.
 
 גרסה **v0.1.0** כוללת מנוע ART עם JIT, האצת חומרה HWUI/Direct3D, סאונד WASAPI, תמיכת מצלמה ומיקום, שירותי microG GMS, תרגום ספריות ARM64, ושילוב מלא בשולחן העבודה של Windows.
 
-### אבטחה: האפליקציות אינן מבודדות מ-Windows
+### אבטחה: בידוד יישומים מותקנים
 
-‏גשר מריץ כל אפליקציית אנדרואיד כתוכנה רגילה של Windows, עם ההרשאות של חשבון
-ה-Windows שלך. בקשות ההרשאה של אנדרואיד קובעות מה אפליקציה יכולה לעשות דרך
-הממשקים של אנדרואיד, אבל אינן מבודדות אותה מ-Windows: הקוד שלה, ובמיוחד קוד
-native, יכול לקרוא ולשנות את הקבצים שלך, להשתמש ברשת ולהפעיל תוכנות, כמו כל
-תוכנה שמותקנת במחשב. **יש להתייחס לקובץ ‎`.apk` כמו לקובץ ‎`.exe` שהורד
-מהאינטרנט: להתקין רק אפליקציות מהימנות, ממקורות מהימנים.** בידוד לכל אפליקציה
-באמצעות Windows AppContainer נמצא בפיתוח וכבוי כברירת מחדל; ראו
+יישומי Android מותקנים פועלים בדרך הרגילה בתוך Windows AppContainer נפרד
+לכל חבילה. סביבת הריצה המוגנת משתמשת בזהות שירות נפרדת ובהרשאות מוגבלות
+לנתונים הפרטיים של היישומים. התקנת רכיב השירות וייבוא נתונים קיימים
+מחייבים הסכמת מנהל מערכת של Windows.
+
+הרשאות Android ממשיכות לקבוע את הגישה למצלמה, למיקרופון, למסמכים ולשירותים
+אחרים. גישה לרשת המקומית ולשירותים במחשב מחייבת אישור נפרד לכל יישום.
+יש להתקין רק יישומים מהימנים ולבדוק את ההרשאות שלהם.
+
+הפעלת יישום ללא בידוד מעניקה לו את הגישה של חשבון Windows שלך וחושפת את
+נתוניו לתוכנות אחרות הפועלות בחשבון. הפעלה עצמאית בזהות המשתמש אינה מגינה
+על נתוניה מתוכנה זדונית באותו חשבון. מאגר המפתחות הוא תוכנתי ואינו מבוסס
+חומרה; ההגנה אינה מכסה השתלטות על מנהל המערכת או על ליבת Windows.
+
+סביבת הריצה עדיין ניסיונית. מגבלות האימות והתאימות מפורטות כאן:
 [docs/sandbox.md](docs/sandbox.md).

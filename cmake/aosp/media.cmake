@@ -40,6 +40,7 @@ target_link_libraries(gesher-exec PRIVATE gesher_media_drm)
 
 set(GESHER_MEDIA_AUDIO_SOURCES
   ${_media}/audio/engine.cc
+  ${_media}/audio/brokered_audio.cc
   ${_media}/audio/shared_state.cc
   ${_media}/audio/sink_file.cc
   ${_media}/audio/sink_wasapi.cc
@@ -54,6 +55,37 @@ add_library(gesher_media_audio OBJECT ${GESHER_MEDIA_AUDIO_SOURCES}
   ${_media}/audio/record_op.cc)
 target_link_libraries(gesher_media_audio PUBLIC log ole32 uuid)
 target_compile_options(gesher_media_audio PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+target_link_libraries(binderd PRIVATE gesher_media_audio)
+target_include_directories(binderd PRIVATE ${_media}/audio)
+target_compile_definitions(binderd PRIVATE GESHER_AUDIO_RENDER_BROKER=1)
+
+# Run desktop capture/playback under the actual WTS user. The private broker
+# keeps Android authorization and gives this host only media/policy pipes and
+# a read-only volume mapping, never handles to private application processes.
+add_executable(gesher-media-host
+  ${CMAKE_SOURCE_DIR}/compat/binder/desktop_media_host.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_camera.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc)
+target_include_directories(gesher-media-host PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/devices ${_media}/audio)
+target_compile_definitions(gesher-media-host PRIVATE GESHER_CAMERA_BROKER_HOST=1)
+target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode)
+target_link_options(gesher-media-host PRIVATE -municode)
+target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid)
+
+add_executable(desktop_media_host_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/desktop_media_host_test.cc)
+target_compile_options(desktop_media_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(desktop_media_host_test PRIVATE -municode)
+target_link_libraries(desktop_media_host_test PRIVATE bcrypt advapi32)
+add_dependencies(desktop_media_host_test gesher-media-host)
+
+add_executable(desktop_filesystem_host_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc)
+target_compile_options(desktop_filesystem_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(desktop_filesystem_host_test PRIVATE -municode)
+target_link_libraries(desktop_filesystem_host_test PRIVATE bcrypt advapi32)
+add_dependencies(desktop_filesystem_host_test gesher-filesystem-host)
 
 add_library(gesher_media OBJECT
   ${_media}/jni/jni_util.cc

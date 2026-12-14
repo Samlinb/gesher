@@ -981,8 +981,20 @@ public final class ShortcutQuotaContractTest {
             writeFailure(parcel, directory.resolve("failed.bin"));
             earlyClockPersistence(parcel, directory.resolve("early-clock.bin"));
         } finally {
-            try (var paths = Files.walk(directory)) {
-                for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
+            // A quota store may still be finishing an asynchronous replace
+            // (name.new -> name) while this walk runs. A listed file can then
+            // vanish, or a new one appear before the directory is removed.
+            for (int attempt = 0; ; ++attempt) {
+                try (var paths = Files.walk(directory)) {
+                    for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(path);
+                    }
+                    break;
+                } catch (java.nio.file.DirectoryNotEmptyException | java.nio.file.NoSuchFileException
+                        | java.io.UncheckedIOException e) {
+                    if (attempt == 20) throw e;
+                    Thread.sleep(50);
+                }
             }
         }
         System.out.println("ShortcutQuotaContractTest passed: " + checks + "; real_parcel=" + parcel);

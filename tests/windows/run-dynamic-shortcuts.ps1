@@ -62,10 +62,11 @@ function Launcher([string]$label,[string[]]$arguments,[int]$timeout=30000){
     $start.EnvironmentVariables['GESHER_LOCALES']='en-US'
     $start.EnvironmentVariables['GESHER_SHORTCUTS']='0';$start.EnvironmentVariables['GESHER_IP_GEOLOCATION']='0'
     $start.EnvironmentVariables['GESHER_APP_WINDOW']='headless';$start.EnvironmentVariables['GESHER_IDLE_TIMEOUT']='3600'
+    # This isolated fixture always exercises native owner-shell admission.
+    $start.EnvironmentVariables['GESHER_SANDBOX']='appcontainer-trusted'
     foreach($name in 'GESHER_BINDER','GESHER_BINDER_UID','GESHER_UID','GESHER_REQUIRE_BOOT_IMAGE'){$start.EnvironmentVariables.Remove($name)}
     if($script:device){$start.EnvironmentVariables['GESHER_BINDER']=$script:device}
     if($RequireBootImages){$start.EnvironmentVariables['GESHER_REQUIRE_BOOT_IMAGE']='1'}
-    if($label -eq 'publish'){$start.EnvironmentVariables['GESHER_BINDER_UID']='2000';$start.EnvironmentVariables['GESHER_UID']='2000'}
     $process=New-Object Diagnostics.Process;$process.StartInfo=$start
     try{
         $null=$process.Start()

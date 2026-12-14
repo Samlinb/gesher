@@ -173,6 +173,7 @@ int PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTransferPin>*
   return 0;
 }
 bool UnixRightsAvailable() { return true; }
+bool ManagedUnixAvailable() { return true; }
 int NetlinkBind(NetlinkState&, const void*, uint32_t) { return errno = EOPNOTSUPP, -1; }
 @PIPE@
 @CALL@
@@ -203,8 +204,12 @@ int EndControl(const SocketFd&, int result) { return result; }
 namespace gesher::ws {
 int Bind(Socket, const Address&, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 int Listen(Socket, int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
-int Shutdown(Socket, bool, bool) { std::abort(); }
+int Shutdown(Socket, bool, bool, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 int UnixSeqpacketShutdown(Socket, SocketDescription&, bool, bool) { std::abort(); }
+// These managed sockets never carry a loopback datagram relay.
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>&) { return false; }
+int DatagramBind(const Address&, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int RetainedListen(int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 }
 @OUTER_CLEANUP@
 @BIND@

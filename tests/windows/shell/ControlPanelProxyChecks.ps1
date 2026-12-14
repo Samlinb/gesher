@@ -16,7 +16,8 @@ $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
 $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach ($name in 'ConvertTo-ProxyValue', 'Read-ProxyProperties', 'ConvertFrom-PropertiesEscapes',
+foreach ($name in 'Sync-PrivateDesktopState', 'Get-PrivateDeviceStatus', 'Get-PublicAppStamp',
+        'ConvertTo-ProxyValue', 'Read-ProxyProperties', 'ConvertFrom-PropertiesEscapes',
         'ConvertTo-PropertiesValue', 'Get-ProxySettings', 'Set-ProxySetting', 'Get-ProxyDisplayText',
         'Initialize-ProxyEditor', 'Read-ProxyEditor', 'Get-FileStamp', 'Get-StateStamp', 'Get-AppFilesStamp',
         'Update-AppsView', 'Update-AppsFilter', 'Test-PanelMetadataVisible', 'Request-PanelMetadataRefresh', 'Update-PanelMetadataWatch',
@@ -70,6 +71,9 @@ foreach ($case in @(
 }
 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-proxy-' + [Guid]::NewGuid().ToString('N'))
+$here = Join-Path $scratch 'absent-native-client'
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $scratch 'public-shell'
 $script:ProxyFile = Join-Path $scratch 'data/system/proxy.properties'
 try {
     Assert-Proxy ((Get-ProxySettings).Count -eq 0) 'No file must mean no settings'

@@ -1,17 +1,28 @@
 Gesher: ART (Android's runtime) on Windows - a trial build
 ==========================================================
 
-Requirements: Windows 10 or 11, x64. Nothing else needs installing.
+Requirements: Windows 10 or 11, x64; all-users WebView2 Runtime.
+Setup installs the protected machine component through Windows elevation.
 
 Security
 --------
-Android apps are not isolated from Windows. Gesher runs each app as an
-ordinary Windows program, with the permissions of your Windows account.
-Android's permission prompts control what an app can do through Android's
-APIs; they do not stop its code, especially its native code, from reading and
-changing your files, using the network or starting programs. Treat an .apk
-like a downloaded .exe: install only apps you trust, from sources you trust.
-Per-app isolation (Windows AppContainer) is under development and disabled.
+Ordinary installed Android apps run in per-package Windows AppContainers.
+The protected machine runtime uses a separate service identity and restrictive
+permissions for private app data. Setup requires Windows administrator consent
+to install that component and to import existing desktop app data.
+
+Android permissions still govern access to camera, microphone, documents and
+other services. LAN and PC-local services require separate per-app approval.
+Install only apps you trust and review their permissions.
+
+Running an app without isolation gives it your Windows account's access and
+exposes its data to other programs running as you. Standalone desktop-identity
+execution does not protect its data from same-user Windows malware. The
+software keystore is not hardware backed; administrator or kernel compromise
+is outside this protection.
+
+This remains an experimental runtime. Validation and compatibility limits:
+https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md
 
 Updating Gesher
 ---------------

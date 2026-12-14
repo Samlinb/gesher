@@ -91,37 +91,52 @@ public final class AccountSecretStore {
     }
 
     void write(Properties values) throws IOException {
-        values.setProperty("version", "2");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        values.store(bytes, "Gesher protected accounts");
-        byte[] plain = bytes.toByteArray();
-        byte[] sealed;
+        String phase = "serialize";
         try {
-            sealed = protect(plain);
-        } finally {
-            Arrays.fill(plain, (byte) 0);
-        }
-        File directory = mFile.getParentFile();
-        if (!directory.isDirectory() && !directory.mkdirs()) {
-            throw new IOException("Cannot create account store directory");
-        }
-        File temporary = new File(mFile.getPath() + ".tmp");
-        boolean committed = false;
-        try {
-            try (FileOutputStream stream = new FileOutputStream(temporary)) {
-                stream.write(MAGIC);
-                stream.write(sealed);
-                stream.getFD().sync();
-            }
+            values.setProperty("version", "2");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            values.store(bytes, "Gesher protected accounts");
+            byte[] plain = bytes.toByteArray();
+            byte[] sealed;
+            phase = "protect";
             try {
-                Files.move(temporary.toPath(), mFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temporary.toPath(), mFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                sealed = protect(plain);
+            } finally {
+                Arrays.fill(plain, (byte) 0);
             }
-            committed = true;
-        } finally {
-            if (!committed) Files.deleteIfExists(temporary.toPath());
+            phase = "directory";
+            File directory = mFile.getParentFile();
+            if (!directory.isDirectory() && !directory.mkdirs()) {
+                throw new IOException("Cannot create account store directory");
+            }
+            File temporary = new File(mFile.getPath() + ".tmp");
+            boolean committed = false;
+            try {
+                phase = "temporary-open";
+                try (FileOutputStream stream = new FileOutputStream(temporary)) {
+                    phase = "temporary-write";
+                    stream.write(MAGIC);
+                    stream.write(sealed);
+                    phase = "temporary-sync";
+                    stream.getFD().sync();
+                }
+                try {
+                    phase = "atomic-move";
+                    Files.move(temporary.toPath(), mFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException e) {
+                    phase = "replace-move";
+                    Files.move(temporary.toPath(), mFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                committed = true;
+            } finally {
+                if (!committed) Files.deleteIfExists(temporary.toPath());
+            }
+        } catch (IOException | RuntimeException failure) {
+            // No account values, paths or exception messages cross this diagnostic.
+            System.err.println("account-store: write phase=" + phase
+                    + " exception=" + failure.getClass().getName());
+            throw failure;
         }
     }
 }

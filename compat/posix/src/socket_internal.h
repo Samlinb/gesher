@@ -17,12 +17,14 @@
 
 #include <string>
 #include <vector>
+#include <utility>
 #include "socket_shared_atomic.h"
 
 namespace gesher {
 struct NetlinkState;
 struct SocketTransferPin;
 }  // namespace gesher
+namespace gesher::loopback_relay { class Client; class DatagramClient; }
 
 namespace gesher::socket_shared {
 class View;
@@ -130,6 +132,16 @@ class SharedSocketWord {
 };
 
 struct SocketDescription {
+  // Only the PC-local TCP relay uses this backend; the ordinary native socket
+  // retains its original AppContainer identity for all other operations.
+  std::shared_ptr<gesher::loopback_relay::Client> relay;  // error_mutex
+  std::shared_ptr<gesher::loopback_relay::DatagramClient> datagram_relay;  // error_mutex
+  std::atomic<bool> broker_stream{false};
+  // Confirmed retained-socket mutations survive AF_UNSPEC and native reconnect.
+  std::vector<std::pair<Option, int>> relay_option_values;  // native_call_mutex
+  bool relay_error_recorded = false;  // error_mutex; SO_ERROR is consumed once
+  int relay_connect_timeout = 0;  // captured SO_SNDTIMEO, milliseconds
+  bool relay_eligible = true;  // immutable: imported descriptors retain their original native authority
   std::shared_ptr<socket_shared::View> shared;
   // This explicit section handle belongs to the native SOCKET ownership.
   // Physical close commits its release even while inspection snapshots retain
@@ -220,6 +232,7 @@ struct SocketDescription {
 struct RightsToken {
   uint64_t value[2] = {};
   uint32_t count = 0;
+  uintptr_t carrier = 0;  // actual receiver-owned socket, never token authority alone
 };
 
 // A process's credentials as SCM_CREDENTIALS and SO_PEERCRED carry them.
@@ -242,6 +255,30 @@ Provider ClassifyProvider(Socket s);  // exact provider identity, never SO_ERROR
 int ConfigureOwnedDatagram(Socket s);  // -1 failure, 0 other socket, 1 permanent native NB UDP
 
 Socket Open(Family family, Type type, int protocol, bool process_binding = true);
+int StartLoopbackRelay(Socket socket, const Address& target,
+                        const std::shared_ptr<SocketDescription>& description);
+bool IsLoopbackRelayTarget(const Address& target);
+int AwaitLoopbackRelay(const std::shared_ptr<SocketDescription>& description, bool nonblocking);
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description);
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description);
+int StartDatagramRelay(Socket socket, Family family, const std::shared_ptr<SocketDescription>& description,
+                       bool stream = false, bool attaching = false);
+int AttachDatagramRelay(Socket socket, const std::shared_ptr<SocketDescription>& description);
+int AttachLocalRelay(Socket socket, const std::shared_ptr<SocketDescription>& description, bool attaching);
+int DatagramConnect(const Address& address, const std::shared_ptr<SocketDescription>& description);
+int DatagramBind(const Address& address, const std::shared_ptr<SocketDescription>& description);
+int DatagramInterface(bool set, uint32_t* index, const std::shared_ptr<SocketDescription>& description);
+int RetainedListen(int backlog, const std::shared_ptr<SocketDescription>& description);
+Socket RetainedAccept(Socket socket, Address* peer, const std::shared_ptr<SocketDescription>& description);
+int RetainedLinger(bool set, bool* on, int* seconds, const std::shared_ptr<SocketDescription>& description);
+int RetainedNonblocking(bool set, bool* on, const std::shared_ptr<SocketDescription>& description);
+int RetainedPassCredentials(bool set, bool* on, const std::shared_ptr<SocketDescription>& description);
+int LoopbackRelayOption(const std::shared_ptr<SocketDescription>& description,
+                        Option option, bool set, int* value);
+int PollLoopbackRelay(const std::shared_ptr<SocketDescription>& description, int events);
+int DisconnectLoopbackRelay(Socket socket, const std::shared_ptr<SocketDescription>& description);
+bool NativeListenerMatches(Socket socket, const Address& target,
+                            const std::shared_ptr<SocketDescription>& description);
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description = {}, bool retain_failure = false);
 bool NativeSocketKind(Socket s, uint32_t* family, uint32_t* type);
 bool InitializeSharedSocket(Socket s, SocketDescription& description, bool force = false);
@@ -286,16 +323,19 @@ bool ReadConnectOwnerCensus(OwnerCensus* result);  // read-only HOST lifetime ev
 void RefreshConnect(const std::shared_ptr<SocketDescription>& description);
 int Listen(Socket s, int backlog, const std::shared_ptr<SocketDescription>& description = {});
 Socket Accept(Socket s, Address* peer);
-int GetSockName(Socket s, Address* address);
-int GetPeerName(Socket s, Address* address);
-int Shutdown(Socket s, bool read, bool write);
-int Available(Socket s, int* bytes);  // FIONREAD
+int GetSockName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description = {});
+int GetPeerName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description = {});
+int Shutdown(Socket s, bool read, bool write, const std::shared_ptr<SocketDescription>& description = {});
+int Available(Socket s, int* bytes, const std::shared_ptr<SocketDescription>& description = {});  // FIONREAD
 int BindInterface(Socket s, uint32_t ifindex);
 int BoundInterface(Socket s, uint32_t* ifindex);
 int SetProcessInterface(uint32_t ifindex);
 uint32_t ProcessInterface();
 int ValidateInterface(uint32_t ifindex);
 int DnsServers(uint32_t ifindex, std::vector<Address>* servers, uint32_t* selected = nullptr);
+bool RawDnsUsesBroker();
+int RawDnsQuery(uint32_t index, const uint8_t* packet, size_t size, uint32_t flags,
+                uint32_t budget_ms, const std::atomic<bool>& cancelled, std::vector<uint8_t>* answer);
 
 // Gather/scatter I/O; `to`/`from` may be null.
 ptrdiff_t Send(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to);
@@ -378,7 +418,7 @@ int SetLinger(Socket s, bool on, int seconds);
 // Joins or leaves a multicast group (any-source when `source` is null).
 // IPv4 addresses are 4 bytes, IPv6 16, in network order.
 int Membership(Socket s, bool join, Family family, const uint8_t* group, uint32_t ifindex,
-               const uint8_t* source);
+               const uint8_t* source, const std::shared_ptr<SocketDescription>& description);
 
 // Returns how many entries have revents set, 0 on timeout (timeout_ms < 0
 // waits forever). A `wake` socket (NewWakeSocket) is waited on too; it does
@@ -420,6 +460,7 @@ struct AddrInfo {
   std::string canonname;
 };
 
+bool BrokeredNameResolutionAvailable();
 GaiError Resolve(const char* node, const char* service, const AddrInfo* hints,
                  std::vector<AddrInfo>* results, uint32_t ifindex = UINT32_MAX);
 
@@ -501,6 +542,7 @@ struct SocketFd {
   bool initial_nonblocking = false;  // registration hint; live flags are shared
   // Open-description lifetime: dup/dup2 retain the same connect lifecycle.
   std::shared_ptr<ws::SocketDescription> description;
+  bool initial_relay_eligible = true;
 };
 
 // Immutable operation dependencies for real CI barriers. The POSIX entries
@@ -516,6 +558,9 @@ int PollWithObserver(void* records, size_t count, int timeout_ms, PollObserver o
 // SCM_RIGHTS through binderd's descriptor broker (unix_rights.cc). Each
 // returns false with errno set; EOPNOTSUPP when there is no broker.
 bool UnixRightsAvailable();
+// Broker-managed AF_UNIX endpoints (bind/listen/connect/pair registration).
+// The protected endpoint keeps its relay sockets and has no such broker.
+bool ManagedUnixAvailable();
 // Compatibility probe for the process regression fixture only. Rights v11
 // refuses this retired split deposit with EOPNOTSUPP and zero token words.
 // Production sendmsg uses PrepareSocketSend/SendPreparedSocket so descriptors
@@ -608,6 +653,7 @@ int RegisterSocket(const SocketFd& state);
 int RegisterNetlinkSocket(bool nonblocking, int sock_type);
 // False if fd is not a socket.
 bool LookupSocket(int fd, SocketFd* state);
+bool HasNativeListener(const ws::Address& target, const std::shared_ptr<ws::SocketDescription>& exclude);
 // Another fd than `except` on the same socket description, or -1: an epoll
 // registration outlives the closed number while the socket stays open.
 int FindSocketAlias(const void* description, int except);

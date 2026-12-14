@@ -153,7 +153,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     private final List<Host> mHosts = new ArrayList<>();
     private final List<Widget> mWidgets = new ArrayList<>();
     /** Packages the user allowed to bind widgets without asking (AOSP's allowlist). */
-    private final Set<String> mBindGrants = new LinkedHashSet<>();
+    private final Map<String, GrantState> mBindGrants = new LinkedHashMap<>();
     private final Map<Integer, Long> mConfigurePending = new HashMap<>();
     private final Set<ComponentName> mExtendsProvider = new HashSet<>();
     private final ArrayDeque<ReportedEvent> mEvents = new ArrayDeque<>();
@@ -200,16 +200,18 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         final int uid;
         final String packageName;
         final int hostId;
+        final String owner;
         IAppWidgetHost callbacks;
         /** The death recipient linked to {@link #callbacks}' binder; one at a time. */
         IBinder.DeathRecipient death;
         final List<Widget> widgets = new ArrayList<>();
         long lastSequence;
 
-        Host(int uid, String packageName, int hostId) {
+        Host(int uid, String packageName, int hostId, String owner) {
             this.uid = uid;
             this.packageName = packageName;
             this.hostId = hostId;
+            this.owner = owner;
         }
 
         boolean is(int uid, String packageName, int hostId) {
@@ -272,7 +274,14 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     void packageChanged(String packageName) {
         synchronized (mLock) {
             if (!mLoaded) return;
-            if (refreshProvidersLocked(packageName)) {
+            boolean changed = false;
+            for (Host host : new ArrayList<>(mHosts)) {
+                if (host.packageName.equals(packageName) && !currentHost(host)) {
+                    deleteHostLocked(host);
+                    changed = true;
+                }
+            }
+            if (refreshProvidersLocked(packageName) || changed) {
                 notifyProvidersChangedLocked();
                 saveLocked();
             }
@@ -296,7 +305,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                     changed = true;
                 }
             }
-            changed |= mBindGrants.remove(packageName);
+            changed |= mBindGrants.remove(packageName) != null;
             if (changed) {
                 notifyProvidersChangedLocked();
                 saveLocked();
@@ -374,7 +383,28 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     private boolean bindsWidgetsLocked(ApkPackage caller, String packageName) {
         return caller == null || trustedHostLocked(caller)
                 || mEnv.callerHolds(Manifest.permission.BIND_APPWIDGET)
-                || mBindGrants.contains(packageName);
+                || hasBindGrantLocked(packageName);
+    }
+
+    private boolean hasBindGrantLocked(String packageName) {
+        GrantState grant = mBindGrants.get(packageName);
+        ApkPackage installed = mPm.get(packageName);
+        return grant != null && installed != null && installed.uid() == grant.uid
+                && grant.owner.equals(installed.enabledStateOwner()) && !mPm.isRemovalPending(packageName);
+    }
+
+    private boolean currentHost(Host host) {
+        ApkPackage installed = mPm.get(host.packageName);
+        return installed != null && (installed.uid() == host.uid || host.uid == Process.SYSTEM_UID)
+                && host.owner.equals(installed.enabledStateOwner())
+                && !mPm.isRemovalPending(host.packageName);
+    }
+
+    private boolean currentProvider(Provider provider) {
+        ApkPackage installed = mPm.get(provider.packageName());
+        return installed != null && provider.owner != null && provider.uid == installed.uid()
+                && java.util.Objects.equals(provider.owner.enabledStateOwner(), installed.enabledStateOwner())
+                && !mPm.isRemovalPending(provider.packageName());
     }
 
     private boolean holdsBindPermissionLocked(ApkPackage caller) {
@@ -394,6 +424,8 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
 
     /** SecurityPolicy.canAccessAppWidget: the host, the provider, or a binder of widgets. */
     private boolean canAccessLocked(Widget widget, ApkPackage caller, String packageName) {
+        if (caller != null && (widget.host != null && !currentHost(widget.host)
+                || widget.provider != null && !currentProvider(widget.provider))) return false;
         int uid = uidOf(caller);
         // A bound widget belongs to its host and its provider only, even for a binder of
         // widgets (AOSP's first rule); the system server itself is not limited.
@@ -423,11 +455,14 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     }
 
     private Host hostLocked(int uid, String packageName, int hostId) {
-        for (Host host : mHosts) if (host.is(uid, packageName, hostId)) return host;
+        for (Host host : mHosts) if (host.is(uid, packageName, hostId) && currentHost(host)) return host;
         return null;
     }
 
     private Host lookupOrAddHostLocked(int uid, String packageName, int hostId) {
+        for (Host stale : new ArrayList<>(mHosts)) {
+            if (stale.packageName.equals(packageName) && !currentHost(stale)) deleteHostLocked(stale);
+        }
         Host host = hostLocked(uid, packageName, hostId);
         if (host != null) return host;
         int count = 0;
@@ -440,7 +475,9 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         }
         // AOSP ensureHostCountBeforeAddLocked: the oldest host of a package goes first.
         if (count >= MAX_HOSTS_PER_PACKAGE && oldest != null) deleteHostLocked(oldest);
-        host = new Host(uid, packageName, hostId);
+        ApkPackage installed = mPm.get(packageName);
+        if (installed == null) throw new IllegalArgumentException("Unknown widget host package");
+        host = new Host(uid, packageName, hostId, installed.enabledStateOwner());
         mHosts.add(host);
         return host;
     }
@@ -679,25 +716,33 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                 SystemServer.log("appwidget: widget " + appWidgetId + " is not " + consentFor + "'s");
                 return false;
             }
-            widget.provider = provider;
-            widget.options = stored;
-            if (!widget.options.containsKey(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY)) {
-                widget.options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
-                        AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
+            if (widget.host == null) return false;
+            // Keep installation publication outside this validation/commit boundary.
+            // A provider replaced before its asynchronous callback cannot be rebound
+            // using the stale Provider record, even when its UID is reused.
+            synchronized (mPm) {
+                if (!mPm.validateWidgetBinding(widget.host.packageName, widget.host.owner,
+                        provider.owner, provider.component.getClassName())) return false;
+                widget.provider = provider;
+                widget.options = stored;
+                if (!widget.options.containsKey(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY)) {
+                    widget.options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
+                            AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
+                }
+                widget.configPending = provider.info.configure != null
+                        && (provider.info.widgetFeatures
+                                & AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) == 0;
+                provider.widgets.add(widget);
+                if (provider.widgets.size() == 1) {
+                    sendLocked(intent(AppWidgetManager.ACTION_APPWIDGET_ENABLED, provider));
+                }
+                sendLocked(updateIntent(provider, new int[] {appWidgetId}));
+                schedulePeriodicLocked(provider);
+                saveLocked();
+                SystemServer.log("appwidget: bound " + appWidgetId + " to "
+                        + provider.component.flattenToShortString() + " for " + callingPackage);
+                return true;
             }
-            widget.configPending = provider.info.configure != null
-                    && (provider.info.widgetFeatures
-                            & AppWidgetProviderInfo.WIDGET_FEATURE_CONFIGURATION_OPTIONAL) == 0;
-            provider.widgets.add(widget);
-            if (provider.widgets.size() == 1) {
-                sendLocked(intent(AppWidgetManager.ACTION_APPWIDGET_ENABLED, provider));
-            }
-            sendLocked(updateIntent(provider, new int[] {appWidgetId}));
-            schedulePeriodicLocked(provider);
-            saveLocked();
-            SystemServer.log("appwidget: bound " + appWidgetId + " to "
-                    + provider.component.flattenToShortString() + " for " + callingPackage);
-            return true;
         }
     }
 
@@ -717,7 +762,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         requireModifyBindPermissions(caller());
         synchronized (mLock) {
             ensureLoadedLocked();
-            return userId == 0 && mPm.get(packageName) != null && mBindGrants.contains(packageName);
+            return userId == 0 && hasBindGrantLocked(packageName);
         }
     }
 
@@ -726,8 +771,11 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         requireModifyBindPermissions(caller());
         synchronized (mLock) {
             ensureLoadedLocked();
-            if (userId != 0 || mPm.get(packageName) == null) return;
-            boolean changed = permission ? mBindGrants.add(packageName) : mBindGrants.remove(packageName);
+            ApkPackage installed = mPm.get(packageName);
+            if (userId != 0 || installed == null) return;
+            GrantState grant = new GrantState(packageName, installed.uid(), installed.enabledStateOwner());
+            boolean changed = permission ? !grant.equals(mBindGrants.put(packageName, grant))
+                    : mBindGrants.remove(packageName) != null;
             if (changed) saveLocked();
         }
     }
@@ -1409,7 +1457,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     /** The provider is gone: its widgets are removed from their hosts, no broadcast to it. */
     private void deleteProviderLocked(Provider provider) {
         for (Widget widget : new ArrayList<>(provider.widgets)) {
-            // AOSP deleteWidgetsLocked: the host first gets empty views, so it stops
+                // AOSP deleteWidgetsLocked: the host first gets empty views, so it stops
             // showing the provider's RemoteViews and their PendingIntents at once.
             updateInstanceLocked(widget, null, false, null);
             provider.widgets.remove(widget);
@@ -1488,6 +1536,12 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             }
             if (receiver.metaData == null
                     || receiver.metaData.getInt(AppWidgetManager.META_DATA_APPWIDGET_PROVIDER) == 0) {
+                continue;
+            }
+            if (!java.util.Objects.equals(existing.owner.enabledStateOwner(), owner.enabledStateOwner())) {
+                deleteProviderLocked(existing);
+                if (addProviderLocked(resolve) != null) keep.add(component);
+                changed = true;
                 continue;
             }
             String key = existing.infoTag != null && receiver.metaData.getInt(existing.infoTag) != 0
@@ -1710,20 +1764,24 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         });
     }
 
-    private record HostState(String packageName, int uid, int hostId) { }
+    private record GrantState(String packageName, int uid, String owner) { }
 
-    private record WidgetState(int id, int host, String provider, int providerUid,
+    private record HostState(String packageName, int uid, int hostId, String owner) { }
+
+    private record WidgetState(int id, int host, String provider, int providerUid, String providerOwner,
             boolean configPending, Bundle options) { }
 
-    private record Snapshot(int nextId, List<String> grants, List<HostState> hosts,
-            List<WidgetState> widgets, Map<String, String> infoTags) { }
+    private record ProviderState(String tag, String owner) { }
+
+    private record Snapshot(int nextId, List<GrantState> grants, List<HostState> hosts,
+            List<WidgetState> widgets, Map<String, ProviderState> infoTags) { }
 
     private Snapshot snapshotLocked() {
         List<HostState> hosts = new ArrayList<>();
         Map<Host, Integer> index = new HashMap<>();
         for (Host host : mHosts) {
             index.put(host, hosts.size());
-            hosts.add(new HostState(host.packageName, host.uid, host.hostId));
+            hosts.add(new HostState(host.packageName, host.uid, host.hostId, host.owner));
         }
         List<WidgetState> widgets = new ArrayList<>();
         for (Widget widget : mWidgets) {
@@ -1731,14 +1789,16 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             if (host == null) continue;
             widgets.add(new WidgetState(widget.id, host,
                     widget.provider == null ? null : widget.provider.component.flattenToString(),
-                    widget.provider == null ? -1 : widget.provider.uid, widget.configPending,
+                    widget.provider == null ? -1 : widget.provider.uid,
+                    widget.provider == null ? null : widget.provider.owner.enabledStateOwner(), widget.configPending,
                     new Bundle(widget.options)));
         }
-        Map<String, String> tags = new TreeMap<>();
+        Map<String, ProviderState> tags = new TreeMap<>();
         for (Provider provider : mProviders.values()) {
-            if (provider.infoTag != null) tags.put(provider.component.flattenToString(), provider.infoTag);
+            if (provider.infoTag != null) tags.put(provider.component.flattenToString(),
+                    new ProviderState(provider.infoTag, provider.owner.enabledStateOwner()));
         }
-        return new Snapshot(mNextId, new ArrayList<>(mBindGrants), hosts, widgets, tags);
+        return new Snapshot(mNextId, new ArrayList<>(mBindGrants.values()), hosts, widgets, tags);
     }
 
     private void write(Snapshot state) throws IOException {
@@ -1749,14 +1809,13 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             TypedXmlSerializer xml = Xml.resolveSerializer(stream);
             xml.startDocument(null, true);
             xml.startTag(null, "gs");
-            xml.attributeInt(null, "version", 1);
+            xml.attributeInt(null, "version", 2);
             xml.attributeInt(null, "nextId", state.nextId);
-            for (String grant : state.grants) {
-                ApkPackage pkg = mPm.get(grant);
-                if (pkg == null) continue;
+            for (GrantState grant : state.grants) {
                 xml.startTag(null, "grant");
-                xml.attribute(null, "pkg", grant);
-                xml.attributeInt(null, "uid", pkg.uid());
+                xml.attribute(null, "pkg", grant.packageName);
+                xml.attributeInt(null, "uid", grant.uid);
+                xml.attribute(null, "owner", grant.owner);
                 xml.endTag(null, "grant");
             }
             for (HostState host : state.hosts) {
@@ -1764,12 +1823,14 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                 xml.attribute(null, "pkg", host.packageName);
                 xml.attributeInt(null, "uid", host.uid);
                 xml.attributeInt(null, "id", host.hostId);
+                xml.attribute(null, "owner", host.owner);
                 xml.endTag(null, "host");
             }
-            for (Map.Entry<String, String> tag : state.infoTags.entrySet()) {
+            for (Map.Entry<String, ProviderState> tag : state.infoTags.entrySet()) {
                 xml.startTag(null, "provider");
                 xml.attribute(null, "component", tag.getKey());
-                xml.attribute(null, "infoTag", tag.getValue());
+                xml.attribute(null, "infoTag", tag.getValue().tag);
+                xml.attribute(null, "owner", tag.getValue().owner);
                 xml.endTag(null, "provider");
             }
             for (WidgetState widget : state.widgets) {
@@ -1779,6 +1840,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                 if (widget.provider != null) {
                     xml.attribute(null, "provider", widget.provider);
                     xml.attributeInt(null, "providerUid", widget.providerUid);
+                    xml.attribute(null, "providerOwner", widget.providerOwner);
                 }
                 xml.attributeBoolean(null, "configPending", widget.configPending);
                 writeOptions(xml, widget.options);
@@ -1849,11 +1911,14 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             while ((event = xml.next()) != XmlPullParser.START_TAG) {
                 if (event == XmlPullParser.END_DOCUMENT) return;
             }
-            if (!"gs".equals(xml.getName()) || xml.getAttributeInt(null, "version", -1) != 1) {
-                SystemServer.log("appwidget: unknown state file, ignored");
+            if (!"gs".equals(xml.getName())) return;
+            // The counter is not authorization. Preserve it even when older
+            // consent lacks owner provenance, so discarded IDs are not reused.
+            mNextId = Math.max(mNextId, xml.getAttributeInt(null, "nextId", 0));
+            if (xml.getAttributeInt(null, "version", -1) != 2) {
+                SystemServer.log("appwidget: state lacks proven installation owners; bind widgets again through real consent");
                 return;
             }
-            mNextId = Math.max(mNextId, xml.getAttributeInt(null, "nextId", 0));
             int root = xml.getDepth();
             Widget widget = null;
             ArrayList<SizeF> sizes = null;
@@ -1873,24 +1938,30 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                     case "grant" -> {
                         String pkg = xml.getAttributeValue(null, "pkg");
                         ApkPackage installed = mPm.get(pkg);
-                        if (installed != null && installed.uid() == xml.getAttributeInt(null, "uid", -1)) {
-                            mBindGrants.add(pkg);
+                        String owner = xml.getAttributeValue(null, "owner");
+                        if (installed != null && installed.uid() == xml.getAttributeInt(null, "uid", -1)
+                                && java.util.Objects.equals(owner, installed.enabledStateOwner())) {
+                            mBindGrants.put(pkg, new GrantState(pkg, installed.uid(), owner));
                         }
                     }
                     case "host" -> {
                         String pkg = xml.getAttributeValue(null, "pkg");
                         int uid = xml.getAttributeInt(null, "uid", -1);
+                        String owner = xml.getAttributeValue(null, "owner");
                         ApkPackage installed = mPm.get(pkg);
-                        // A host whose package is gone or was replaced by another uid is not restored.
+                        // UID tombstones can survive reinstall. Only the original
+                        // installation's known consent and bindings may be restored.
                         hosts.add(installed != null && installed.uid() == uid
-                                ? new Host(uid, pkg, xml.getAttributeInt(null, "id", 0)) : null);
+                                && java.util.Objects.equals(owner, installed.enabledStateOwner())
+                                ? new Host(uid, pkg, xml.getAttributeInt(null, "id", 0), owner) : null);
                     }
                     case "provider" -> {
                         ComponentName component = ComponentName.unflattenFromString(
                                 xml.getAttributeValue(null, "component"));
                         Provider provider = component == null ? null : mProviders.get(component);
                         String tag = xml.getAttributeValue(null, "infoTag");
-                        if (provider != null && tag != null) {
+                        if (provider != null && tag != null && java.util.Objects.equals(
+                                xml.getAttributeValue(null, "owner"), provider.owner.enabledStateOwner())) {
                             AppWidgetProviderInfo info = parse(provider.receiver, tag);
                             if (info != null) {
                                 provider.info = info;
@@ -1911,7 +1982,9 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                             // The provider's app is gone or another app took its name: the
                             // widget is not restored, and the host hears it was removed.
                             if (provider == null
-                                    || provider.uid != xml.getAttributeInt(null, "providerUid", -1)) {
+                                    || provider.uid != xml.getAttributeInt(null, "providerUid", -1)
+                                    || !java.util.Objects.equals(xml.getAttributeValue(null, "providerOwner"),
+                                            provider.owner.enabledStateOwner())) {
                                 break;
                             }
                             restored.provider = provider;

@@ -59,6 +59,17 @@ add_dependencies(dalvikvm gesher_webview_bridge)
 # Private helper regression only; no additional runtime hooks or default targets.
 option(GESHER_WEBVIEW_BRIDGE_TESTS "Build native WebView bridge boundary tests" OFF)
 if(GESHER_WEBVIEW_BRIDGE_TESTS)
+  add_executable(webview_auth_context_test EXCLUDE_FROM_ALL
+    ${CMAKE_SOURCE_DIR}/tests/native/webview_auth_context_test.cc ${_wv}/webview2_loader.cc)
+  target_include_directories(webview_auth_context_test PRIVATE ${_wv})
+  target_include_directories(webview_auth_context_test SYSTEM PRIVATE ${WEBVIEW2_INCLUDE_DIRS})
+  target_compile_options(webview_auth_context_test PRIVATE -Wall -Werror -Wno-unused-parameter)
+  target_link_libraries(webview_auth_context_test PRIVATE ${_wv_libs})
+  if(GESHER_WEBVIEW2_LOADER STREQUAL "static")
+    target_sources(webview_auth_context_test PRIVATE ${_wv}/msvc_shims.cc)
+    target_compile_definitions(webview_auth_context_test PRIVATE GESHER_WEBVIEW2_STATIC)
+  endif()
+
   add_executable(webview_bridge_test EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/tests/native/webview_bridge_test.cc ${_wv}/webview2_loader.cc)
   target_include_directories(webview_bridge_test PRIVATE ${_wv})

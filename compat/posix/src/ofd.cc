@@ -2,12 +2,14 @@
 // owns one table for all modules; explicitly inherited descriptions share a
 // kernel section rather than copying their status into the child process.
 #include "ofd_internal.h"
+#include <gesher/binder_bootstrap.h>
 #include "internal.h"
 #include "record_lock_descriptors.h"
 #include "record_lock_liveness.h"
 #include "pipe_io.h"
 
 #include <gesher/file_description.h>
+#include <gesher/pipe_gate.h>
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
 #if __has_include(<gesher/fork.h>)
 #include <gesher/fork.h>
@@ -19,6 +21,7 @@
 #include <bcrypt.h>
 
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstring>
@@ -90,7 +93,7 @@ HANDLE OpenFileDescription::Share() {
   return mapping;
 }
 
-bool OpenFileDescription::Adopt(HANDLE inherited) {
+bool OpenFileDescription::Adopt(HANDLE inherited,HANDLE gate) {
   auto* view = static_cast<Shared*>(MapViewOfFile(inherited, FILE_MAP_READ | FILE_MAP_WRITE,
                                                  0, 0, sizeof(Shared)));
   if (!view) { FailWithLastError(); return false; }
@@ -99,35 +102,14 @@ bool OpenFileDescription::Adopt(HANDLE inherited) {
     errno = EINVAL;
     return false;
   }
-  HANDLE gate = nullptr;
-  if (view->pipe_gate[0]) {
-    bool valid = view->pipe_gate[32] == 0;
-    std::wstring name = L"Local\\gesher-pipe-";
-    for (unsigned i = 0; i != 32; ++i) {
-      char digit = view->pipe_gate[i];
-      valid = valid && ((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'));
-      name += static_cast<wchar_t>(digit);
-    }
-    if (!valid) { UnmapViewOfFile(view); errno = EINVAL; return false; }
-    // The sender can retire its last local description after transferring
-    // the file and shared state, before this process starts importing them.
-    // The named gate then has no handles and Windows destroys it. Every
-    // active operation pins its description (and therefore its gate), so a
-    // missing gate has no active owner. Open or recreate that same gate,
-    // without resetting the shared flags or an existing mutex's ownership.
-    gate = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
-    if (!gate) {
-      DWORD error = GetLastError();
-      UnmapViewOfFile(view);
-      errno = ErrnoFromWin32(error);
-      return false;
-    }
+  if (!pipe_gate::Valid(gate,view->pipe_gate) ||
+      (gate && !SetHandleInformation(gate,HANDLE_FLAG_INHERIT,0))) {
+    UnmapViewOfFile(view); errno=EINVAL; return false;
   }
   // A descendant receives another explicit duplicate. Never allow the private
   // bookkeeping handle to escape through an unrelated native process launch.
   if (!SetHandleInformation(inherited, HANDLE_FLAG_INHERIT, 0)) {
     DWORD error = GetLastError();
-    if (gate) CloseHandle(gate);
     UnmapViewOfFile(view);
     errno = ErrnoFromWin32(error);
     return false;
@@ -139,7 +121,77 @@ bool OpenFileDescription::Adopt(HANDLE inherited) {
   return true;
 }
 
+namespace {
+#ifdef GESHER_FORK_LOCK
+SRWLOCK capture_lock = SRWLOCK_INIT;
+DescriptorSnapshot* first_capture = nullptr;
+DWORD forking_thread = 0;
+
+struct CaptureLock {
+  CaptureLock() { AcquireSRWLockExclusive(&capture_lock); }
+  ~CaptureLock() { ReleaseSRWLockExclusive(&capture_lock); }
+};
+
+void LinkCapture(DescriptorSnapshot& snapshot) {
+  snapshot.capture_thread = GetCurrentThreadId();
+  snapshot.next_capture = first_capture;
+  if (first_capture) first_capture->previous_capture = &snapshot;
+  first_capture = &snapshot;
+}
+
+void UnlinkCapture(DescriptorSnapshot& snapshot) {
+  if (snapshot.previous_capture) {
+    snapshot.previous_capture->next_capture = snapshot.next_capture;
+  } else {
+    first_capture = snapshot.next_capture;
+  }
+  if (snapshot.next_capture) snapshot.next_capture->previous_capture = snapshot.previous_capture;
+  snapshot.previous_capture = nullptr;
+  snapshot.next_capture = nullptr;
+  snapshot.capture_thread = 0;
+}
+
+bool TryCaptureForkLock(void* lock) {
+  if (!TryAcquireSRWLockExclusive(static_cast<SRWLOCK*>(lock))) return false;
+  forking_thread = GetCurrentThreadId();
+  return true;
+}
+
+void CaptureForkChild(void* lock) {
+  const DWORD child_thread = GetCurrentThreadId();
+  for (auto* snapshot = first_capture; snapshot != nullptr;) {
+    auto* next = snapshot->next_capture;
+    if (snapshot->capture_thread == forking_thread) {
+      snapshot->capture_thread = child_thread;
+    } else {
+      // The operation owning this duplicate will never resume here. Other
+      // owners of the file (including the real descriptor) keep their handles.
+      if (InheritedAtFork(snapshot->handle)) CloseHandle(snapshot->handle);
+      snapshot->handle = nullptr;
+      UnlinkCapture(*snapshot);
+    }
+    snapshot = next;
+  }
+  InitializeSRWLock(static_cast<SRWLOCK*>(lock));
+}
+
+const ForkLockOps capture_fork_ops{
+    TryCaptureForkLock, ForkLockTraits<SRWLOCK>::Unlock, CaptureForkChild};
+const ForkLockRegistration capture_fork_lock(
+    kForkOrderLeaf, "descriptor captures", []() -> void* { return &capture_lock; },
+    &capture_fork_ops);
+#endif
+}  // namespace
+
 DescriptorSnapshot::~DescriptorSnapshot() {
+#ifdef GESHER_FORK_LOCK
+  if (capture_thread) {
+    CaptureLock lock;
+    UnlinkCapture(*this);
+    CloseHandle(handle);
+    return;
+  }
+#endif
   if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
 }
 
@@ -221,15 +273,20 @@ int InitializeSnapshotFlags(const DescriptorSnapshotPtr& snapshot) {
 int ImportStartup(Table* state) try {
   STARTUPINFOW startup{};
   GetStartupInfoW(&startup);
-  if (!startup.lpReserved2 || startup.cbReserved2 < sizeof(int) + sizeof(ofd_transfer::Startup)) return 0;
+  size_t descriptor_bytes = startup.cbReserved2;
+  binder_bootstrap::Startup admission;
+  if (binder_bootstrap::ReadStartupRecord(&admission)) {
+    descriptor_bytes -= sizeof(admission);
+  }
+  if (!startup.lpReserved2 || descriptor_bytes < sizeof(int) + sizeof(ofd_transfer::Startup)) return 0;
   ofd_transfer::Startup extension{};
-  std::memcpy(&extension, startup.lpReserved2 + startup.cbReserved2 - sizeof(extension), sizeof(extension));
+  std::memcpy(&extension, startup.lpReserved2 + descriptor_bytes - sizeof(extension), sizeof(extension));
   if (extension.magic != ofd_transfer::kMagic) return 0;
   int descriptor_count = 0;
   std::memcpy(&descriptor_count, startup.lpReserved2, sizeof(descriptor_count));
   if (descriptor_count < 0 || static_cast<unsigned>(descriptor_count) > ofd_transfer::kDescriptorLimit) return EINVAL;
   const size_t crt_size = sizeof(int) + static_cast<size_t>(descriptor_count) * (1 + sizeof(intptr_t));
-  if (crt_size > startup.cbReserved2 || startup.cbReserved2 - crt_size != sizeof(ofd_transfer::Startup)) return EINVAL;
+  if (crt_size > descriptor_bytes || descriptor_bytes - crt_size != sizeof(ofd_transfer::Startup)) return EINVAL;
   const size_t maximum = sizeof(ofd_transfer::Header) +
                          ofd_transfer::kDescriptorLimit * sizeof(ofd_transfer::Entry);
   if (extension.manifest_size < sizeof(ofd_transfer::Header) || extension.manifest_size > maximum ||
@@ -246,10 +303,37 @@ int ImportStartup(Table* state) try {
   ofd_transfer::Header header{};
   std::memcpy(&header, bytes, sizeof(header));
   int error = 0;
-  if (header.magic != ofd_transfer::kMagic || header.version != ofd_transfer::kVersion ||
-      header.count > ofd_transfer::kDescriptorLimit || header.reserved != 0 || (header.closed_stdio & ~7u) != 0 ||
-      extension.manifest_size != sizeof(header) + static_cast<size_t>(header.count) * sizeof(ofd_transfer::Entry)) {
+  const bool known_layout=header.magic==ofd_transfer::kMagic&&header.version==ofd_transfer::kVersion&&
+      header.count<=ofd_transfer::kDescriptorLimit&&
+      extension.manifest_size==sizeof(header)+static_cast<size_t>(header.count)*sizeof(ofd_transfer::Entry);
+  if (!known_layout||header.reserved != 0 || (header.closed_stdio & ~7u) != 0) {
     error = EINVAL;
+  }
+  // The manifest can repeat one inherited gate for aliased descriptors. Keep
+  // every as-yet-unadopted capability owned on all validation/OOM exits.
+  struct StartupGates {
+    std::array<HANDLE,ofd_transfer::kDescriptorLimit> handles{};
+    std::array<bool,ofd_transfer::kDescriptorLimit> adopted{};
+    size_t count=0;
+    ~StartupGates(){for(size_t i=0;i<count;++i)if(!adopted[i])CloseHandle(handles[i]);}
+    bool Available(HANDLE handle)const{if(!handle)return true;
+      const auto at=std::lower_bound(handles.begin(),handles.begin()+count,handle,
+          [](HANDLE left,HANDLE right){return reinterpret_cast<uintptr_t>(left)<reinterpret_cast<uintptr_t>(right);});
+      return at!=handles.begin()+count&&*at==handle&&!adopted[static_cast<size_t>(at-handles.begin())];}
+    void Take(HANDLE handle){if(!handle)return;
+      const auto at=std::lower_bound(handles.begin(),handles.begin()+count,handle,
+          [](HANDLE left,HANDLE right){return reinterpret_cast<uintptr_t>(left)<reinterpret_cast<uintptr_t>(right);});
+      if(at!=handles.begin()+count&&*at==handle)adopted[static_cast<size_t>(at-handles.begin())]=true;}
+  } pending_gates;
+  if(known_layout){
+    for(uint32_t i=0;i<header.count;++i){ofd_transfer::Entry entry{};
+      std::memcpy(&entry,bytes+sizeof(header)+static_cast<size_t>(i)*sizeof(entry),sizeof(entry));
+      if(entry.pipe_gate&&entry.pipe_gate<=INTPTR_MAX)pending_gates.handles[pending_gates.count++]=
+          reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.pipe_gate));}
+    const auto less=[](HANDLE left,HANDLE right){return reinterpret_cast<uintptr_t>(left)<reinterpret_cast<uintptr_t>(right);};
+    std::sort(pending_gates.handles.begin(),pending_gates.handles.begin()+pending_gates.count,less);
+    const auto end=std::unique(pending_gates.handles.begin(),pending_gates.handles.begin()+pending_gates.count);
+    pending_gates.count=static_cast<size_t>(end-pending_gates.handles.begin());
   }
   std::unordered_map<HANDLE, std::shared_ptr<OpenFileDescription>> adopted;
   for (uint32_t index = 0; !error && index < header.count; ++index) {
@@ -259,22 +343,30 @@ int ImportStartup(Table* state) try {
         (entry.kind > static_cast<uint32_t>(DescriptorKind::kRandom) &&
          entry.kind != static_cast<uint32_t>(DescriptorKind::kFifo)) ||
         entry.shared_handle == 0 || entry.shared_handle > UINTPTR_MAX ||
-        entry.file_handle == 0 || entry.file_handle > UINTPTR_MAX || state->entries[entry.descriptor]) {
+        entry.file_handle == 0 || entry.file_handle > UINTPTR_MAX || entry.pipe_gate>INTPTR_MAX || state->entries[entry.descriptor]) {
       error = EINVAL;
       break;
     }
     HANDLE mapping = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.shared_handle));
+    HANDLE gate=reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.pipe_gate));
+    HANDLE native_file=reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.file_handle));
+    if(gate&&(entry.kind!=0||GetFileType(native_file)!=FILE_TYPE_PIPE)){error=EINVAL;break;}
     auto found = adopted.find(mapping);
     std::shared_ptr<OpenFileDescription> description;
     const bool already_adopted = found != adopted.end();
     if (already_adopted) {
       description = found->second;
     } else {
+      // One numeric inherited capability has one owner. Aliased descriptors
+      // reuse the same mapping/description; a forged second mapping must not
+      // give another description ownership of that same gate handle.
+      if(!pending_gates.Available(gate)){error=EINVAL;break;}
       description = std::make_shared<OpenFileDescription>();
-      if (!description->Adopt(mapping)) { error = errno; break; }
+      if (!description->Adopt(mapping,gate)) { error = errno; break; }
+      pending_gates.Take(gate);
       adopted.emplace(mapping, description);
     }
-    if (already_adopted && description->kind.load() != static_cast<DescriptorKind>(entry.kind)) {
+    if (already_adopted && (description->kind.load() != static_cast<DescriptorKind>(entry.kind)||description->pipe_mutex!=gate)) {
       error = EINVAL;
       break;
     }
@@ -405,9 +497,15 @@ DescriptorSnapshotPtr Snapshot(HANDLE file, const std::shared_ptr<OpenFileDescri
   // allocation failure cannot leak a hidden handle or prolong peer lifetime.
   auto snapshot = std::make_shared<DescriptorSnapshot>();
   HANDLE duplicate = nullptr;
+#ifdef GESHER_FORK_LOCK
+  CaptureLock lock;
+#endif
   if (!DuplicateHandle(GetCurrentProcess(), file, GetCurrentProcess(), &duplicate,
                        0, FALSE, DUPLICATE_SAME_ACCESS)) { FailWithLastError(); return {}; }
   snapshot->handle = duplicate;
+#ifdef GESHER_FORK_LOCK
+  LinkCapture(*snapshot);
+#endif
   snapshot->descriptor_flags = (native_flags & HANDLE_FLAG_INHERIT) != 0 ? 0 : FD_CLOEXEC;
   snapshot->description = description;
   snapshot->kind = description->kind.load();
@@ -635,12 +733,18 @@ DescriptorSnapshotPtr CaptureFileHandle(HANDLE file) {
   const auto* owner = Owner();
   return owner ? owner->capture_handle(file) : DescriptorSnapshotPtr{};
 }
+std::wstring DropDescriptorPath(const DescriptorSnapshotPtr& descriptor) {
+  if (!descriptor || !descriptor->description) return {};
+  std::lock_guard<std::mutex> guard(descriptor->description->mutex);
+  return descriptor->description->drop_path;
+}
 int AttachFileDescription(const DescriptorSnapshotPtr& snapshot, bool close_on_exec) {
   const auto* owner = Owner();
   return owner ? owner->attach(snapshot, close_on_exec) : -1;
 }
 int FileDescriptionFlags(const DescriptorSnapshotPtr& snapshot) {
   if (InitializeSnapshotFlags(snapshot) < 0) return -1;
+  if (snapshot->kind == DescriptorKind::kUnshareable) return snapshot->description->Flags();
   // A FIFO's status is wholly its shared description's (fifo.cc); its
   // placeholder pipe has no native mode to agree with.
   if (snapshot->kind == DescriptorKind::kFifo) return snapshot->description->Flags();
@@ -703,7 +807,8 @@ int SetFileDescriptionFlags(const DescriptorSnapshotPtr& snapshot, int arg) {
   for (;;) {
     const int old_flags = description.Flags();
     if ((old_flags & O_PATH) != 0) return errno = EBADF, -1;
-    const DWORD type = GetFileType(file);
+    const DWORD type = snapshot->kind == DescriptorKind::kUnshareable
+        ? FILE_TYPE_CHAR : GetFileType(file);
     if (type == FILE_TYPE_PIPE && !description.KnownPipeStatus()) return errno = EOPNOTSUPP, -1;
     // A raw native handle can already be unbuffered. Preserve that real mode;
     // this backend cannot change buffering on an existing FILE_OBJECT.
@@ -830,19 +935,21 @@ bool FileDescriptionIsRevocable(const DescriptorSnapshotPtr& snapshot) {
   auto* view = snapshot->description->shared.load(std::memory_order_acquire);
   return view && view->revocation[0] != '\0';
 }
-int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec) try {
+int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec,HANDLE gate) try {
   struct Owned {
-    HANDLE file, shared;
+    HANDLE file, shared,gate;
     ~Owned() {
       if (file && file != INVALID_HANDLE_VALUE) CloseHandle(file);
       if (shared && shared != INVALID_HANDLE_VALUE) CloseHandle(shared);
+      if (gate && gate != INVALID_HANDLE_VALUE) CloseHandle(gate);
     }
-  } cleanup{file, shared};
+  } cleanup{file, shared,gate};
   if (!file || file == INVALID_HANDLE_VALUE || !shared || shared == INVALID_HANDLE_VALUE ||
       kind > DescriptorKind::kRandom) return errno = EINVAL, -1;
   auto description = std::make_shared<OpenFileDescription>();
-  if (!description->Adopt(shared)) return -1;
-  cleanup.shared = nullptr;
+  if(gate&&(kind!=DescriptorKind::kFile||GetFileType(file)!=FILE_TYPE_PIPE))return errno=EINVAL,-1;
+  if (!description->Adopt(shared,gate)) return -1;
+  cleanup.shared = cleanup.gate = nullptr;
   description->kind = kind;
   auto snapshot = std::make_shared<DescriptorSnapshot>();
   snapshot->handle = file;
@@ -868,6 +975,11 @@ DescriptorKind GetDescriptorKind(int fd) {
 HANDLE ShareFileDescription(const DescriptorSnapshotPtr& snapshot) {
   const auto* owner = Owner();
   return owner ? owner->share(snapshot) : nullptr;
+}
+HANDLE ShareFileDescriptionGate(const DescriptorSnapshotPtr& snapshot) {
+  if(!snapshot||!snapshot->description)return nullptr;
+  std::lock_guard lock(snapshot->description->mutex);
+  return snapshot->description->OwnedPipe()?snapshot->description->pipe_mutex:nullptr;
 }
 bool IsAppendMode(int fd) {
   const int flags = GetFileStatusFlags(fd);

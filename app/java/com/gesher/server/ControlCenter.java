@@ -80,6 +80,14 @@ final class ControlCenter {
 
     private static synchronized boolean openOnHost(String packageName, String token,
             java.util.function.Consumer<String> replaced) {
+        if (SystemServer.isProtectedDevice()) {
+            File published;
+            try { published = publishRequest(new File(Device.dataDir(), REQUESTS), packageName, token); }
+            catch (IOException failure) { SystemServer.log("Control Center request: " + failure); return false; }
+            boolean opened = false;
+            try { opened = Zygote.nativeOpenControlPanel(); return opened; }
+            finally { if (!opened) published.delete(); }
+        }
         File request = new File(Device.dataDir(), REQUEST);
         String exe = Zygote.exePath();
         if (exe == null || exe.lastIndexOf('\\') < 0) return false;

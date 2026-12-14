@@ -262,6 +262,10 @@ void RunOneTask() {
   if (tasks.empty()) return;
   auto task = std::move(tasks.front()); tasks.erase(tasks.begin()); task();
 }
+// Controller/profile startup is a declared boundary of this ownership fixture.
+// Its actual queue is covered by the Windows native STA contract test.
+void ControllerSetupFinished(Impl*) {}
+
 @DO@
 @STOP_COMMAND@
 

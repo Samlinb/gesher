@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.gesher.portablefixture">
+  <uses-sdk android:minSdkVersion="36" android:targetSdkVersion="36" />
+  <application android:label="Gesher portable transfer fixture">
+    <activity android:name=".TransferActivity" android:exported="true">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <service android:name=".FixtureAuthenticator" android:exported="true" android:permission="android.permission.BIND_ACCOUNT_AUTHENTICATOR">
+      <intent-filter><action android:name="android.accounts.AccountAuthenticator"/></intent-filter>
+      <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator"/>
+    </service>
+  </application>
+</manifest>

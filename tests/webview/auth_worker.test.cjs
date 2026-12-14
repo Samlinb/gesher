@@ -10,18 +10,23 @@ const source = fs.readFileSync(path.join(root, 'assets/webview-auth-extension/wo
 
 // Only the browser event/target lookup and native binding are adapters. Every
 // dispatch, pending callback, epoch and metadata decision executes the real worker.
-function fixture() {
-  const handlers = {}, registrations = {}, emitted = [], queued = [];
+function fixture(options = {}) {
+  const handlers = {}, registrations = {}, emitted = [], queued = [], counts = {};
+  let failListener = options.failListener;
   let defer = false;
   const targets = [{id:'target-A',tabId:10,url:'https://same.invalid/file'},
     {id:'target-B',tabId:20,url:'https://same.invalid/file'}];
   const hook = name => ({addListener(callback, filter, extra) {
+    if (failListener === name) { failListener = null; throw Error('fixture listener not initialized'); }
+    counts[name] = (counts[name] || 0) + 1;
     handlers[name] = callback; registrations[name] = {filter,extra};
   }});
   const chrome = {runtime:{},debugger:{getTargets(callback) {
     if(defer) queued.push(callback); else callback(targets);
   }},webRequest:{onBeforeRequest:hook('before'),onAuthRequired:hook('auth'),onCompleted:hook('completed'),onErrorOccurred:hook('error')}};
   const context = vm.createContext({chrome,gesherAuth_fixture:message=>emitted.push(JSON.parse(message))});
+  const beforeEvent = chrome.webRequest.onBeforeRequest;
+  if (options.delayedBindings) delete chrome.webRequest.onBeforeRequest;
   vm.runInContext(source,context,{filename:'production-worker.js'});
   const dispatch = command => context.gesherAuthDispatch({channel:'fixture-channel',
     ...(command.op==='cancelTarget'?{generation:'1'}:{}),
@@ -40,11 +45,40 @@ function fixture() {
     assert.equal(dispatch({op:'hello',epoch}),true);
     for(const targetId of ['target-A','target-B']) assert.equal(dispatch({op:'register',epoch,targetId}),true);
   };
-  return {handlers,registrations,emitted,queued,targets,dispatch,auth,before,start,
+  return {handlers,registrations,emitted,queued,targets,dispatch,auth,before,start,counts,
+    initializeBindings(){chrome.webRequest.onBeforeRequest = beforeEvent;},
     binding(name){context[name]=message=>emitted.push(JSON.parse(message));},
     defer(value=true){defer=value;},flush(){assert.ok(queued.length);queued.shift()(targets);}};
 }
 const response=(epoch,targetId,ticket,more={})=>({op:'respond',epoch,targetId,ticket,...more});
+
+test('incomplete extension bindings cannot publish readiness and recover on a later hello',()=>{
+ const f=fixture({delayedBindings:true});
+ assert.deepEqual(JSON.parse(JSON.stringify(f.dispatch({op:'hello',epoch:'epoch-1'}))),
+  {ready:false,reason:'listener-onBeforeRequest-unavailable'});
+ assert.deepEqual(f.emitted,[]);
+ assert.deepEqual(Object.keys(f.handlers),[],'Partially available APIs must not start listener registration');
+ f.initializeBindings();f.start();
+ assert.equal(f.emitted.filter(e=>e.event==='ready').length,1);
+ const calls=f.auth(10,'after-initialization');
+ const challenge=f.emitted.find(e=>e.event==='auth');
+ assert.ok(challenge);
+ f.dispatch(response('epoch-1','target-A',challenge.ticket,{proceed:true,user:'owner',password:'secret'}));
+ assert.deepEqual(calls,[{authCredentials:{username:'owner',password:'secret'}}]);
+});
+
+test('interrupted listener registration resumes without duplicate callbacks',()=>{
+ const f=fixture({failListener:'completed'});
+ assert.deepEqual(Object.keys(f.handlers).sort(),['auth','before']);
+ assert.deepEqual(f.emitted,[]);
+ f.start();f.dispatch({op:'hello',epoch:'epoch-1'});
+ assert.deepEqual(f.counts,{before:1,auth:1,completed:1,error:1});
+ const calls=f.auth(10,'one-challenge');
+ assert.equal(f.emitted.filter(e=>e.event==='auth').length,1);
+ const event=f.emitted.find(e=>e.event==='auth');
+ f.dispatch(response('epoch-1','target-A',event.ticket,{proceed:false}));
+ assert.deepEqual(calls,[{cancel:true}]);
+});
 
 test('packaged worker identity is stable and authentication observes no body API',()=>{
  const manifest=JSON.parse(fs.readFileSync(path.join(root,'assets/webview-auth-extension/manifest.json'),'utf8'));

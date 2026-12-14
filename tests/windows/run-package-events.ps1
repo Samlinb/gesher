@@ -66,9 +66,11 @@ function Vm([string]$label,[string[]]$arguments,[int]$ExpectedExit=0){
     $start.EnvironmentVariables['GESHER_MICROG_SPOOF']='1'
     $start.EnvironmentVariables['GESHER_APP_WINDOW']='headless'
     $start.EnvironmentVariables['GESHER_IDLE_TIMEOUT']='3600'
+    # This disposable fixture uses the real owner-authenticated device. Its
+    # control DEX enrolls through the native operator admission, never a UID override.
+    $start.EnvironmentVariables['GESHER_SANDBOX']='appcontainer-trusted'
     foreach($name in 'GESHER_BINDER','GESHER_BINDER_UID','GESHER_UID','GESHER_REQUIRE_BOOT_IMAGE'){$start.EnvironmentVariables.Remove($name)}
     if($RequireBootImages){$start.EnvironmentVariables['GESHER_REQUIRE_BOOT_IMAGE']='1'}
-    if($arguments -contains 'gesher.fixture.PackageEventsControl'){$start.EnvironmentVariables['GESHER_UID']='2000';$start.EnvironmentVariables['GESHER_BINDER_UID']='2000'}
     if($script:device){$start.EnvironmentVariables['GESHER_BINDER']=$script:device}
     $process=New-Object Diagnostics.Process;$process.StartInfo=$start
     try{

@@ -1038,7 +1038,7 @@ char PriorityLetter(int prio) {
 // VLC forwards its stderr pipe to liblog; writing liblog back into that pipe
 // creates feedback and can block both its reader and the app's UI thread.
 // This duplicate lives until process exit, independently of later dup2/close.
-const HANDLE logOutput = [] {
+HANDLE logOutput = [] {
   HANDLE original = GetStdHandle(STD_ERROR_HANDLE);
   HANDLE saved = INVALID_HANDLE_VALUE;
   if (original && original != INVALID_HANDLE_VALUE) {
@@ -1077,6 +1077,22 @@ int LogWrite(int prio, const char* tag, const char* text, int buffer = 0, bool f
 // --- the System V entry points (va_list forms) ------------------------------
 
 extern "C" {
+
+// A protected process receives its real standard handles after CRT globals
+// have run. Bind the same dedicated diagnostic sink once that admission has
+// installed stderr, before any guest can redirect fd 2 (notably VLC's pipe).
+__declspec(dllexport) DWORD gesher_initialize_protected_log_output() {
+  HANDLE original = GetStdHandle(STD_ERROR_HANDLE);
+  HANDLE saved = INVALID_HANDLE_VALUE;
+  if (original && original != INVALID_HANDLE_VALUE &&
+      !DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &saved,
+                       0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+  // Protected startup precedes guest execution; LogWrite cannot race this
+  // replacement. The saved duplicate then stays unchanged until process exit.
+  if (logOutput && logOutput != INVALID_HANDLE_VALUE) CloseHandle(logOutput);
+  logOutput = saved;
+  return ERROR_SUCCESS;
+}
 
 int BIONIC_SYSV gesher_bionic_vsnprintf(char* buf, size_t n, const char* fmt, SysvVaList* ap) {
   bool valid;

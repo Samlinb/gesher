@@ -9,9 +9,9 @@
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/stat.h>
-constexpr DWORD ERROR_SUCCESS = 0, ERROR_INVALID_HANDLE = 6, ERROR_INVALID_DATA = 13;
+// ERROR_SUCCESS and GetCurrentProcess come from binder_output_io_boundary.h.
+constexpr DWORD ERROR_INVALID_HANDLE = 6, ERROR_INVALID_DATA = 13;
 constexpr DWORD ERROR_NOT_ENOUGH_MEMORY = 8, ERROR_NOT_SUPPORTED = 50;
-inline HANDLE GetCurrentProcess() { return HostProcess(); }
 #endif
 
 namespace gesher::socket_shared {

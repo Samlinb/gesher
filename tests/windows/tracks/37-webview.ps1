@@ -116,6 +116,22 @@ public static class GesherWebViewWin32 {
 
 $webviewFailedBefore = $failed
 
+# The reusable workflow's standalone probe job is intentionally skipped by the
+# full suite. Run the real packaged-worker gate here too, from its isolated
+# webview supplier directory; missing compiler output or assets is a failure.
+Check 'webview2: authenticated worker context recovery on the real runtime' {
+  $fixture = Join-Path $Dir 'auth-context-fixture'
+  foreach ($required in 'webview_auth_context_test.exe', 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js') {
+    if (-not (Test-Path -LiteralPath (Join-Path $fixture $required) -PathType Leaf)) {
+      "Required authentication context fixture input is missing: $required"
+      $global:LASTEXITCODE = 1
+      return
+    }
+  }
+  RunTimed (Join-Path $fixture 'webview_auth_context_test.exe') @() 60
+} @('install-status=00000000 exact-extension=1',
+    'PASS WebView auth context: real enabled-worker fault, idempotent negative control and scoped Runtime reset')
+
 # Real COM marshal/unmarshal and retained-body lifetime; document script
 # ordering, cancellation and failures on the real STA. Neither creates a browser.
 foreach ($comTest in 'webview_owned_stream_test', 'webview_document_script_test') {
@@ -183,6 +199,7 @@ function WebAppCheck([string] $Name, [string[]] $Arguments, [string[]] $Expect, 
   $psi.Environment['GESHER_TRACE_FAULTS'] = '1'
   $psi.Environment['GESHER_WINDOW_DEBUG'] = '1'
   $psi.Environment['GESHER_WEBVIEW_DEBUG'] = '1'
+  $psi.Environment['GESHER_TRACE_WEBVIEW_NAVIGATION'] = '1'
   $psi.UseShellExecute = $false
   $p = [Diagnostics.Process]::Start($psi)
   $problems = @()

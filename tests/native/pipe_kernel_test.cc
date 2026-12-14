@@ -496,6 +496,7 @@ static void ExternalInterruption() {
     if (!pending) break;
   }
   GetProcessHandleCount(GetCurrentProcess(), &handles_after);
+  std::printf("PIPE_EXTERNAL_NATIVE_HANDLES before=%lu after=%lu\n", handles_before, handles_after);
   Check("external interruption retains no per-read native handles", handles_after == handles_before);
   ResetEvent(interrupted);
   CloseHandle(writer);

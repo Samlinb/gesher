@@ -53,8 +53,11 @@ def fetch(cache: Path, name: str) -> Path:
     cache.mkdir(parents=True, exist_ok=True)
     urls = [url]
     if name == 'sqlite-jdbc-3.46.1.3.jar':
-        # Google's Central mirror is independent of Central's rate limiting.
+        # Keep exact immutable coordinates and content pins across independent
+        # Central frontends: one CDN may rate-limit or temporarily return 404.
         urls.append('https://maven-central.storage-download.googleapis.com/maven2/'
+                    'org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
+        urls.append('https://repo1.maven.org/maven2/'
                     'org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
     for index, candidate in enumerate(urls):
         try:
@@ -62,8 +65,9 @@ def fetch(cache: Path, name: str) -> Path:
                 data = response.read()
             break
         except urllib.error.HTTPError as error:
+            print(f'{name}: HTTP {error.code} from {candidate}', flush=True)
             error.close()
-            if index + 1 == len(urls) or (error.code != 429 and not 500 <= error.code < 600):
+            if index + 1 == len(urls) or (error.code not in (404, 429) and not 500 <= error.code < 600):
                 raise
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
             if index + 1 == len(urls):

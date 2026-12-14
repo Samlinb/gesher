@@ -14,6 +14,8 @@
 #include <stdio.h>
 
 #include <string>
+#include "desktop_resources_snapshot.h"
+#include "../usb_storage/protected_runtime_client.h"
 
 #include <gesher/builtin_library.h>
 #include <jni.h>
@@ -39,6 +41,21 @@ std::wstring Wide(JNIEnv* env, jstring s) {
 
 // "auto\t1\npac\t<url>\nproxy\t<server>\nbypass\t<list>\n" (empty fields when unset).
 jstring WindowsProxy_nativeConfig(JNIEnv* env, jclass) {
+  std::map<std::wstring, std::string> desktop;
+  const auto snapshot = gesher::net::desktop_resources::Snapshot({L"proxy.properties"}, &desktop);
+  if (snapshot != gesher::net::desktop_resources::Result::kAbsent) {
+    std::map<std::string, std::wstring> properties;
+    if (snapshot != gesher::net::desktop_resources::Result::kReady ||
+        !gesher::net::desktop_resources::Properties(desktop[L"proxy.properties"], &properties) ||
+        properties.size() != 4 || !properties.contains("autoDetect") || !properties.contains("autoConfigUrl") ||
+        !properties.contains("proxy") || !properties.contains("bypass") ||
+        (properties["autoDetect"] != L"true" && properties["autoDetect"] != L"false"))
+      return env->NewStringUTF("error\t13\n");
+    const std::wstring result = std::wstring(L"auto\t") + (properties["autoDetect"] == L"true" ? L"1" : L"0") +
+        L"\npac\t" + properties["autoConfigUrl"] + L"\nproxy\t" + properties["proxy"] +
+        L"\nbypass\t" + properties["bypass"] + L"\n";
+    return env->NewString(reinterpret_cast<const jchar*>(result.data()), static_cast<jsize>(result.size()));
+  }
   WINHTTP_CURRENT_USER_IE_PROXY_CONFIG c = {};
   std::string out;
   if (WinHttpGetIEProxyConfigForCurrentUser(&c)) {
@@ -62,6 +79,14 @@ jstring WindowsProxy_nativeConfig(JNIEnv* env, jclass) {
 // What a PAC script (or WPAD when pac is empty) says for url, as a PAC result:
 // "DIRECT" or "PROXY host:port; PROXY ..."; null when it cannot be had.
 jstring WindowsProxy_nativeProxyForUrl(JNIEnv* env, jclass, jstring url, jstring pac) {
+  if (gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    const auto target = Wide(env, url);
+    std::u16string resolved;
+    const uint32_t status = gesher::usb_storage::ProtectedResolveDesktopProxy(
+        std::u16string(target.begin(), target.end()), &resolved);
+    if (status != ERROR_SUCCESS) return nullptr;
+    return env->NewString(reinterpret_cast<const jchar*>(resolved.data()), static_cast<jsize>(resolved.size()));
+  }
   std::wstring u = Wide(env, url), p = Wide(env, pac);
   HINTERNET session = WinHttpOpen(L"Gesher", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
@@ -109,6 +134,20 @@ jstring WindowsProxy_nativeProxyForUrl(JNIEnv* env, jclass, jstring url, jstring
 
 // Waits up to timeout_ms for a change of the user's Internet Settings key.
 jboolean WindowsProxy_nativeWaitForChange(JNIEnv*, jclass, jint timeout_ms) {
+  if (const auto* directory = _wgetenv(L"GESHER_DESKTOP_RESOURCES"); directory && *directory) {
+    const std::wstring state = std::wstring(directory) + L"\\state.properties";
+    std::string before;
+    gesher::net::desktop_resources::Read(state, 1024, &before);
+    const ULONGLONG deadline = timeout_ms < 0 ? ~ULONGLONG{0} : GetTickCount64() + static_cast<DWORD>(timeout_ms);
+    do {
+      const auto now = GetTickCount64();
+      if (now >= deadline) return JNI_FALSE;
+      Sleep(static_cast<DWORD>((std::min)(deadline - now, ULONGLONG{250})));
+      std::string after;
+      if (gesher::net::desktop_resources::Read(state, 1024, &after) &&
+          gesher::net::desktop_resources::Generation(after) && before != after) return JNI_TRUE;
+    } while (true);
+  }
   HKEY key = nullptr;
   if (RegOpenKeyExW(HKEY_CURRENT_USER,
                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,

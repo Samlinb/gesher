@@ -86,7 +86,7 @@ int gesher_getaddrinfo_interface(const char* node, const char* service, const st
   if (res == nullptr) return EAI_FAIL;
   *res = nullptr;
   if (node == nullptr && service == nullptr) return EAI_NONAME;
-  if (node != nullptr && gesher::InForkedChild()) {
+  if (node != nullptr && gesher::InForkedChild() && !ws::BrokeredNameResolutionAvailable()) {
     // A forked child (gesher/fork.h, ADR 0092) cannot resolve names: Windows'
     // resolver (dnsapi) faults loading in a clone, and the shared resolver
     // runs on a thread pool the child has not. Numeric addresses still parse.
@@ -210,9 +210,12 @@ const char* gai_strerror(int errcode) {
 int getnameinfo(const struct sockaddr* addr, socklen_t addrlen, char* host, socklen_t hostlen,
                 char* serv, socklen_t servlen, int flags) {
   // A forked child cannot look names up (see getaddrinfo).
-  if (gesher::InForkedChild() && host != nullptr && hostlen != 0 && (flags & NI_NUMERICHOST) == 0) {
+  if (gesher::InForkedChild() && !ws::BrokeredNameResolutionAvailable() && host != nullptr && hostlen != 0 && (flags & NI_NUMERICHOST) == 0) {
     errno = ENOSYS;
     return EAI_SYSTEM;
+  }
+  if (host != nullptr && hostlen && !(flags & NI_NUMERICHOST) && !gesher_inet_allowed()) {
+    errno = EACCES; return EAI_SYSTEM;
   }
   ws::Address address;
   if (!ToAddress(addr, addrlen, &address)) return EAI_FAMILY;

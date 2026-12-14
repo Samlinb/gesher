@@ -15,6 +15,13 @@ public static class GesherAppTaskMenu {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetMenuStringW(
       IntPtr menu, uint position, StringBuilder text, int length, uint flags);
   [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint position, uint flags);
+  [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr hwnd, int index);
+  public static string Describe(IntPtr hwnd) {
+    IntPtr menu = GetSystemMenu(hwnd, false);
+    return "hwnd=" + hwnd.ToInt64().ToString("x") + " style=" + GetWindowLongW(hwnd, -16).ToString("x")
+        + " exstyle=" + GetWindowLongW(hwnd, -20).ToString("x") + " menu=" + menu.ToInt64().ToString("x")
+        + " count=" + GetMenuItemCount(menu);
+  }
   public static Item[] Read(IntPtr hwnd) {
     IntPtr menu = GetSystemMenu(hwnd, false); // Borrowed; never destroy another window's menu.
     var result = new List<Item>();
@@ -64,6 +71,7 @@ public static class GesherAppTaskMenu {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.Environment['GESHER_TASK_MENU_TRACE'] = '1'
     foreach ($word in (@($dvmW3) + @('com.gesher.app.Launcher') + $Words)) {
       [void]$start.ArgumentList.Add($word)
     }
@@ -152,7 +160,7 @@ public static class GesherAppTaskMenu {
       if ($complete) { break }
       Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    AWRequire $complete "Native system menu did not contain exactly the owned package tasks: $($labels -join '|')"
+    AWRequire $complete "Native system menu did not contain exactly the owned package tasks: $($labels -join '|'); $([GesherAppTaskMenu]::Describe($Entry.Window))"
     $selectedItems = @($items | Where-Object { $_.Checked })
     AWRequire ($selectedItems.Count -eq 1 -and $selectedItems[0].Label -eq "Gesher app tasks $Selected") 'Native menu current-task check is wrong'
     return $items

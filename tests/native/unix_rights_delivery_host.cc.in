@@ -149,8 +149,16 @@ bool CopyToUser(void* destination, const void* source, size_t size) {
 @CAPABILITY_OWNER@
 int AdoptSocket(uintptr_t, uint64_t, uintptr_t);
 int AdoptNativeFence(HANDLE, uint64_t);
-int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool);
+int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool, HANDLE = nullptr);
 void DiscardTransferredSocket(uintptr_t, uint64_t, uintptr_t);
+// This client is never the protected endpoint; its private
+// ApplicationSharedMemory kind is rejected before adoption.
+const void* ProtectedBinderEndpoint() { return nullptr; }
+int AdoptApplicationSharedMemory(HANDLE file, bool) {
+  fixture::Check(false, "an unprotected client never adopts ApplicationSharedMemory");
+  CloseHandle(file);
+  return -1;
+}
 std::mutex g_mutex;
 HANDLE g_pipe = reinterpret_cast<HANDLE>(fixture::kPipe);
 HANDLE Connect() { ++fixture::peer.connects; return reinterpret_cast<HANDLE>(fixture::kPipe); }
@@ -191,8 +199,10 @@ int AdoptSocket(uintptr_t native, uint64_t gate, uintptr_t section) {
                        : std::vector<uintptr_t>{native});
 }
 int AdoptNativeFence(HANDLE native, uint64_t) { return Adopt({reinterpret_cast<uintptr_t>(native)}); }
-int AdoptFileDescription(HANDLE native, HANDLE section, DescriptorKind, bool) {
-  return Adopt({reinterpret_cast<uintptr_t>(native), reinterpret_cast<uintptr_t>(section)});
+int AdoptFileDescription(HANDLE native, HANDLE section, DescriptorKind, bool, HANDLE gate) {
+  std::vector<uintptr_t> handles{reinterpret_cast<uintptr_t>(native), reinterpret_cast<uintptr_t>(section)};
+  if (gate) handles.push_back(reinterpret_cast<uintptr_t>(gate));
+  return Adopt(std::move(handles));
 }
 void DiscardTransferredSocket(uintptr_t native, uint64_t gate, uintptr_t section) {
   OutsideTransport();
@@ -213,10 +223,12 @@ void Reset() {
   Put<uint64_t>(peer.body, kGate);
   Put<uint64_t>(peer.body, kSection);
   Put<uint32_t>(peer.body, gesher::wire::kSocketFileDescription);
+  Put<uint64_t>(peer.body, 0);  // a socket has no pipe gate
   Put<uint64_t>(peer.body, kFile);
   Put<uint64_t>(peer.body, 0);
   Put<uint64_t>(peer.body, kFileSection);
   Put<uint32_t>(peer.body, 0);
+  Put<uint64_t>(peer.body, 0);  // an ordinary file without a pipe gate
 }
 void CloseDescriptors() {
   for (const auto& [fd, handles] : peer.descriptors) {
@@ -257,7 +269,7 @@ void DeliveryCases() {
   NoOwners();
 }
 void InvalidFrames() {
-  for (unsigned failure = 0; failure != 7; ++failure) {
+  for (unsigned failure = 0; failure != 8; ++failure) {
     Reset();
     if (failure == 0) peer.body.pop_back();
     if (failure == 1) peer.body.push_back(0);
@@ -272,6 +284,10 @@ void InvalidFrames() {
       std::memcpy(peer.body.data(), &denied, sizeof(denied)); // error with live delivery
     }
     if (failure == 6) peer.fail_read = gesher::wire::kRightsTake;
+    if (failure == 7) {
+      const uint64_t gate = kSection;  // a socket never carries a pipe gate
+      std::memcpy(peer.body.data() + 44, &gate, sizeof(gate));
+    }
     std::vector<int> fds;
     Check(!gesher::TakeQueue(gesher::wire::kRightsTake, 12, 20, 30, &fds, false),
           "malformed or incomplete frame fails");
@@ -371,7 +387,7 @@ void InvalidIoFrames() {
     if (failure == 6) change32(12, 1);
     if (failure == 7) change32(36, UINT32_MAX);
     if (failure == 8) peer.body.pop_back();
-    if (failure == 9) change32(96, 6);
+    if (failure == 9) change32(112, 6);
     if (failure == 10) change32(0, static_cast<uint32_t>(-EAGAIN));
     if (failure == 11) change64(40, UINT64_MAX);
     if (failure == 12) change64(28, 0);

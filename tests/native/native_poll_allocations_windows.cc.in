@@ -110,6 +110,16 @@ namespace gesher::ws {
 // Completion transport is unchanged and is tested by the full TCP contracts.
 struct ConnectOperation {};
 void RefreshConnect(const std::shared_ptr<SocketDescription>&) {}
+// The allocation fixture admits only native sockets. A relay-backed entry
+// would require a real broker session and is outside this fixture's contract.
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) {
+  if (description) {
+    std::lock_guard<std::mutex> lock(description->error_mutex);
+    if (description->relay) std::abort();
+  }
+  return false;
+}
+int PollLoopbackRelay(const std::shared_ptr<SocketDescription>&, int) { std::abort(); }
 // These sockets have no canonical section or broker-managed lifecycle.
 bool HasSharedConnection(const SocketDescription&) { return false; }
 bool SharedPollSource(const SocketDescription&, int, bool*) { return false; }

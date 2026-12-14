@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -22,6 +23,36 @@
 namespace gesher::webview {
 
 namespace {
+
+void ScheduleControllerAdvance(bool completed);
+void DrainControllerAdvance();
+bool g_controller_advance_pending = false;
+bool g_controller_completed_pending = false;
+unsigned g_controller_callback_depth = 0;
+bool g_controller_advance_deferred = false;
+bool g_controller_completion_deferred = false;
+struct ControllerCallbackScope {
+  ControllerCallbackScope() { ++g_controller_callback_depth; }
+  ~ControllerCallbackScope() {
+    if (--g_controller_callback_depth == 0 && g_controller_advance_deferred) {
+      const bool completed = g_controller_completion_deferred;
+      g_controller_advance_deferred = g_controller_completion_deferred = false;
+      ScheduleControllerAdvance(completed);
+    }
+  }
+};
+
+// A CDP/script/resource completion can pump STA messages just like a
+// controller callback. Apply the lease to every SDK handler in this host.
+template <typename I, typename F>
+Com<I> HostCallback(REFIID iid, F&& fn) {
+  return Callback<I>(iid, [fn = std::forward<F>(fn)](auto... args) mutable -> HRESULT {
+    ControllerCallbackScope callback;
+    return fn(args...);
+  });
+}
+#undef GESHER_CALLBACK
+#define GESHER_CALLBACK(I, ...) ::gesher::webview::HostCallback<I>(IID_##I, __VA_ARGS__)
 
 constexpr UINT kRunTask = WM_APP + 1;
 constexpr UINT kShutdownTask = WM_APP + 2;
@@ -187,6 +218,12 @@ bool DestroyThreadWindows() {
 }
 
 DWORD WINAPI ThreadMain(void* ready) {
+  // Window's class initialization establishes this same process DPI policy.
+  // A WebView can precede the Activity's first window: establish it before
+  // our parking window and WebView2 snapshot the old default. Changing the
+  // process default afterwards makes the next controller fail INVALID_STATE.
+  // If a manifest/earlier caller already set it, Windows keeps that policy.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   HWND tasks = nullptr;
   if (SUCCEEDED(apartment)) {
@@ -226,6 +263,9 @@ DWORD WINAPI ThreadMain(void* ready) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
+      // COM can pump posted tasks after our callback returns but before the
+      // SDK's dispatch frame unwinds. Only this outer loop starts controllers.
+      DrainControllerAdvance();
     }
   }
   bool ok = DestroyThreadWindows() && g_owner_cleanup_ok;
@@ -446,8 +486,16 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   }
   // Chromium stops drawing windows it thinks are covered or off the desktop
   // (tests show windows off it); an app's WebView draws whenever it is shown.
+  // Android's accessibility bridge consumes Chromium's native UIA provider.
+  // Its MSAA proxy omits heading/ARIA metadata on the AppContainer route.
+  // Explicitly request the real provider on runtimes where it is opt-in:
+  // https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/uiautomation.md
   std::wstring all = L"--disable-features=CalculateNativeWinOcclusion "
-                     L"--disable-backgrounding-occluded-windows";
+                     L"--disable-backgrounding-occluded-windows "
+                     L"--enable-features=UiaProvider";
+  // UIA activates the accessibility tree when a real client requests it.
+  // Forcing complete mode globally also expands large editable values on old
+  // runtimes and can stall a real form submission before it reaches the server.
   if (!args.empty()) all += L" " + args;
   Com<ICoreWebView2EnvironmentOptions> options(new EnvironmentOptions(all), false);
   auto finish = [](HRESULT hr, ICoreWebView2Environment* env) {
@@ -671,6 +719,7 @@ bool FinishDestroy(const std::shared_ptr<Impl>& impl);
 void ReadyController(const std::shared_ptr<Impl>& impl);
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl);
 void StartAuthBroker(const std::shared_ptr<Impl>& impl);
+void ControllerSetupFinished(Impl* impl);
 std::shared_ptr<Impl> g_service;  // a hidden host for cookies and data, when no WebView exists
 
 // This path is reserved on every origin, including absent/stale capabilities.
@@ -718,8 +767,11 @@ void CancelBridgeRequests(Impl* impl) {
   }
 }
 
+void ExpireAuthInstall(ULONGLONG now);
+
 void CALLBACK BridgeTimeouts(HWND, UINT, UINT_PTR, DWORD) {
   ULONGLONG now = GetTickCount64();
+  ExpireAuthInstall(now);
   for (Impl* impl : g_live) {
     if (impl->auth_setup_pending && now >= impl->auth_setup_deadline) {
       impl->auth_setup_pending = false;
@@ -996,6 +1048,7 @@ void Fail(Impl* impl, HRESULT hr, const std::wstring& what) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(nullptr);
+  ControllerSetupFinished(impl);
 }
 
 // Runs fn on the WebView thread once the host is ready (dropped if it fails
@@ -1205,6 +1258,7 @@ class Bridge final : public IDispatch {
   }
   HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+    ControllerCallbackScope callback;
     UINT argc = params != nullptr ? params->cArgs : 0;
     if (getenv("GESHER_WEBVIEW_DEBUG") != nullptr) {
       fprintf(stderr, "gesher-webview: bridge Invoke(dispid %ld, flags %u, %u args)%s\n",
@@ -2118,6 +2172,7 @@ void ReadyController(const std::shared_ptr<Impl>& impl) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(impl->webview.get());
+  ControllerSetupFinished(impl.get());
 }
 
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl) {
@@ -2174,7 +2229,11 @@ constexpr wchar_t kAuthExtensionId[] = L"njmgmkjdhpmipobhjndpkbpegchdmpge";
 enum class AuthInstall { kNone, kPending, kReady, kFailed };
 AuthInstall g_auth_install = AuthInstall::kNone;
 HRESULT g_auth_install_error = S_OK;
+ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
+void NextController();
+void ScheduleControllerAdvance(bool completed);
+
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2187,14 +2246,26 @@ std::wstring AuthExtensionDirectory() {
 }
 
 void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
+  ControllerCallbackScope callback;
+  TraceNavigation(0, "event=auth-installed hr=%ld state=%d callback-depth=%u",
+                  static_cast<long>(hr), static_cast<int>(g_auth_install), g_controller_callback_depth);
+  if (g_auth_install != AuthInstall::kPending) return;
   BOOL enabled = FALSE;
   CoString id;
   if (SUCCEEDED(hr) && (!extension || FAILED(extension->get_Id(id.Put()))
       || id.str() != kAuthExtensionId || FAILED(extension->get_IsEnabled(&enabled)) || !enabled)) {
     hr = E_ACCESSDENIED;
   }
+  if (FAILED(hr) && NavigationTracing()) {
+    const auto manifest = AuthExtensionDirectory() + L"\\manifest.json";
+    const DWORD attributes = GetFileAttributesW(manifest.c_str());
+    const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    TraceNavigation(0, "event=auth-extension-install hr=%ld manifest-attributes=%lu manifest-error=%lu",
+                    static_cast<long>(hr), static_cast<unsigned long>(attributes), static_cast<unsigned long>(error));
+  }
   g_auth_install = SUCCEEDED(hr) ? AuthInstall::kReady : AuthInstall::kFailed;
   g_auth_install_error = hr;
+  g_auth_install_deadline = 0;
   auto waiting = std::move(g_auth_install_waiters);
   g_auth_install_waiters.clear();
   for (auto& weak : waiting) {
@@ -2203,6 +2274,14 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
       impl->Report(kAuthExtension, 0, hr, SUCCEEDED(hr) ? kAuthExtensionId : L"");
     }
   }
+  // Leave the profile mutation's completion callback before starting another
+  // controller. Closing admission still drains the already accepted queue.
+  ScheduleControllerAdvance(false);
+}
+
+void ExpireAuthInstall(ULONGLONG now) {
+  if (g_auth_install == AuthInstall::kPending && now >= g_auth_install_deadline)
+    AuthInstalled(HRESULT_FROM_WIN32(ERROR_TIMEOUT), nullptr);
 }
 
 void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
@@ -2229,6 +2308,7 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
   g_auth_install_waiters.emplace_back(impl);
   if (g_auth_install == AuthInstall::kPending) return;
   g_auth_install = AuthInstall::kPending;
+  g_auth_install_deadline = impl->auth_setup_deadline;
   Com<ICoreWebView2_13> modern;
   Com<ICoreWebView2Profile> profile;
   Com<ICoreWebView2Profile7> extensions;
@@ -2254,11 +2334,44 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
 
 void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
                   ICoreWebView2Controller* controller) {
+  TraceNavigation(impl->trace_id, "event=controller-callback hr=%ld controller=%d destroyed=%d thread=%lu",
+                  static_cast<long>(hr), controller != nullptr, impl->destroyed,
+                  static_cast<unsigned long>(GetCurrentThreadId()));
   if (impl->destroyed) {
     if (controller != nullptr) controller->Close();
     return;
   }
   if (FAILED(hr) || controller == nullptr) {
+    if (NavigationTracing()) {
+      DWORD window_process = 0;
+      const DWORD window_thread = GetWindowThreadProcessId(impl->container, &window_process);
+      TraceNavigation(impl->trace_id,
+          "event=controller-failure container-valid=%d window-thread=%lu window-own-process=%d auth-install=%d",
+          IsWindow(impl->container), static_cast<unsigned long>(window_thread),
+          window_process == GetCurrentProcessId(), static_cast<int>(g_auth_install));
+      // The same factory environment is already logged at creation. Observe
+      // the real existing browser, rather than infer a profile-option mismatch
+      // or browser death from ERROR_INVALID_STATE alone. No paths or URLs.
+      unsigned observed = 0;
+      for (auto* live : g_live) {
+        if (!live->webview) continue;
+        if (observed++ == 8) break;
+        UINT32 browser = 0;
+        const HRESULT queried = live->webview->get_BrowserProcessId(&browser);
+        DWORD exit = 0, status = ERROR_SUCCESS;
+        HANDLE process = browser ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, browser) : nullptr;
+        if (!process) status = browser ? GetLastError() : ERROR_NOT_FOUND;
+        else {
+          if (!GetExitCodeProcess(process, &exit)) status = GetLastError();
+          CloseHandle(process);
+        }
+        TraceNavigation(impl->trace_id,
+            "event=controller-browser-state existing-host=%llu browser-pid=%lu query-hr=%ld process-status=%lu exit=%lu ready=%d",
+            static_cast<unsigned long long>(live->trace_id), static_cast<unsigned long>(browser),
+            static_cast<long>(queried), static_cast<unsigned long>(status),
+            static_cast<unsigned long>(exit), live->ready);
+      }
+    }
     Fail(impl.get(), FAILED(hr) ? hr : E_FAIL, L"CreateCoreWebView2Controller");
     return;
   }
@@ -2291,20 +2404,124 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
 }
 
 // Controller creations waiting for the one in progress (the WebView thread).
-std::deque<std::function<void()>> g_controller_queue;
+std::deque<std::shared_ptr<Impl>> g_controller_queue;
 bool g_controller_busy = false;
+std::weak_ptr<Impl> g_controller_initializing;
+void ControllerSetupFinished(Impl* impl) {
+  auto active = g_controller_initializing.lock();
+  if (active && active.get() == impl) {
+    g_controller_initializing.reset();
+    ScheduleControllerAdvance(false);
+  }
+}
+void ControllerDone();
 
-void NextController() {
-  if (g_controller_busy || g_controller_queue.empty()) return;
-  std::function<void()> next = std::move(g_controller_queue.front());
+void AdvanceController() {
+  // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
+  // the first controller's asynchronous extension install mutated this profile.
+  // This is the existing setup deadline, with no controller retry or fallback.
+  if (g_controller_queue.empty()) return;
+  if (g_controller_callback_depth) { ScheduleControllerAdvance(false); return; }
+  if (g_controller_busy || g_auth_install == AuthInstall::kPending) return;
+  // Extension registration can finish before its worker and DevTools setup.
+  // Serialize the complete admitted startup, through Ready/failure/cancel,
+  // rather than opening another controller during profile initialization.
+  if (!g_controller_initializing.expired()) return;
+  auto impl = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
+  g_controller_initializing = impl;
   g_controller_busy = true;
-  next();
+  if (impl->destroyed || !impl->env) {
+    ControllerSetupFinished(impl.get());
+    ControllerDone();
+    return;
+  }
+  if (NavigationTracing()) {
+    const DWORD saved_error = GetLastError();
+    HANDLE thread_token = nullptr;
+    const DWORD token_status = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token)
+        ? ERROR_SUCCESS : GetLastError();
+    if (thread_token) CloseHandle(thread_token);
+    TraceNavigation(impl->trace_id,
+        "event=controller-create queued=%llu thread=%lu callback-depth=%u same-environment=%d thread-token-status=%lu",
+        static_cast<unsigned long long>(g_controller_queue.size()),
+        static_cast<unsigned long>(GetCurrentThreadId()), g_controller_callback_depth,
+        impl->env.get() == g_env.get(), static_cast<unsigned long>(token_status));
+    SetLastError(saved_error);
+  }
+  ControllerCallbackScope creation;
+  HRESULT created = impl->env->CreateCoreWebView2Controller(
+      impl->container,
+      GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+                      [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        ControllerCallbackScope callback;
+                        OnController(impl, result, controller);
+                        ControllerDone();
+                        return S_OK;
+                      })
+          .get());
+  TraceNavigation(impl->trace_id, "event=controller-return hr=%ld", static_cast<long>(created));
+  if (FAILED(created)) {
+    Fail(impl.get(), created, L"CreateCoreWebView2Controller");
+    ControllerDone();
+  }
+}
+
+void ScheduleControllerAdvance(bool completed) {
+  // Posting alone is insufficient: an outgoing COM call in OnController can
+  // pump the STA and dispatch that message before the SDK callback unwinds.
+  if (g_controller_callback_depth) {
+    g_controller_advance_deferred = true;
+    g_controller_completion_deferred |= completed;
+    return;
+  }
+  // A synchronous COM call during setup can deliver the extension completion
+  // before the controller completion has returned. Keep its busy lease until
+  // this continuation runs, rather than creating another controller in that
+  // callback. Do not recursively enter the next creation from the completing
+  // call: CI observed ERROR_INVALID_STATE in that second creation.
+  auto task = std::make_unique<std::function<void()>>([completed] {
+    // A nested COM pump may dispatch this message even after callback depth
+    // returned to zero. Mark work only; ThreadMain drains after outer dispatch.
+    g_controller_advance_pending = true;
+    g_controller_completed_pending |= completed;
+  });
+  DWORD error = ERROR_NOT_READY;
+  {
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    // This is completion of admitted work on the owner STA, not new public
+    // admission. Closing must still drain its accepted controller requests.
+    if (g_thread_ready && !g_cleanup_started) {
+      if (QueueTaskLocked(task.get())) {
+        task.release();
+        return;
+      }
+      error = GetLastError();
+    }
+  }
+  // Never fall back to creation inside the SDK callback if dispatch fails.
+  if (completed) g_controller_busy = false;
+  auto waiting = std::move(g_controller_queue);
+  g_controller_queue.clear();
+  for (auto& impl : waiting)
+    Fail(impl.get(), HRESULT_FROM_WIN32(error ? error : ERROR_NOT_READY),
+         L"Queue WebView controller continuation");
+  WakeShutdown();
 }
 
 void ControllerDone() {
-  g_controller_busy = false;
-  NextController();
+  ScheduleControllerAdvance(true);
+}
+
+void NextController() { ScheduleControllerAdvance(false); }
+
+void DrainControllerAdvance() {
+  if (!g_controller_advance_pending) return;
+  const bool completed = g_controller_completed_pending;
+  g_controller_advance_pending = g_controller_completed_pending = false;
+  if (completed) g_controller_busy = false;
+  AdvanceController();
+  WakeShutdown();
 }
 
 // The WebView thread.
@@ -2331,25 +2548,7 @@ void Start(const std::shared_ptr<Impl>& impl) {
     // One controller at a time: a second CreateCoreWebView2Controller while
     // one is pending fails with ERROR_INVALID_STATE (0x8007139f; ci run
     // 40129082164, an Activity with two WebViews).
-    g_controller_queue.push_back([impl] {
-      if (impl->destroyed || !impl->env) {
-        ControllerDone();
-        return;
-      }
-      HRESULT created = impl->env->CreateCoreWebView2Controller(
-          impl->container,
-          GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
-                          [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                            OnController(impl, result, controller);
-                            ControllerDone();
-                            return S_OK;
-                          })
-              .get());
-      if (FAILED(created)) {
-        Fail(impl.get(), created, L"CreateCoreWebView2Controller");
-        ControllerDone();
-      }
-    });
+    g_controller_queue.push_back(impl);
     NextController();
   });
 }
@@ -2406,16 +2605,22 @@ void Host::Configure(const std::wstring& user_data_folder, const std::wstring& b
   std::lock_guard<std::mutex> lock(g_config_mutex);
   if (g_configured) return;
   g_configured = true;
-  // Java's paths are drive-less (ADR 0010: /a/b is \a\b on the current
-  // drive); WebView2 wants a full Windows path.
+  // Java's same-drive paths are drive-less (ADR 0010); ADR 0045 spells
+  // another drive /mnt/<drive>/.... WebView2 needs the actual Windows path.
   std::wstring path = user_data_folder;
+  if (path.size() >= 6 && path.compare(0, 5, L"/mnt/") == 0 &&
+      ((path[5] >= L'a' && path[5] <= L'z') || (path[5] >= L'A' && path[5] <= L'Z')) &&
+      (path.size() == 6 || path[6] == L'/')) {
+    const wchar_t drive = path[5];
+    path = std::wstring(1, drive) + L":\\" + (path.size() > 7 ? path.substr(7) : L"");
+  }
   for (wchar_t& ch : path) {
     if (ch == L'/') ch = L'\\';
   }
   if (!path.empty()) {
-    wchar_t full[MAX_PATH * 2];
-    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 2, full, nullptr);
-    if (n > 0 && n < MAX_PATH * 2) path.assign(full, n);
+    wchar_t full[32768];
+    DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+    if (n > 0 && n < std::size(full)) path.assign(full, n);
   }
   g_user_data = path;
   g_browser_args = browser_args;
@@ -2618,6 +2823,7 @@ void Host::Destroy() {
     impl->document_script_waiters.clear();
     impl->document_script_in_flight = false;
     if (impl->bridge_acknowledgments.empty()) FinishDestroy(impl);
+    ControllerSetupFinished(impl.get());
     // No timer forces a controller closed with outstanding acknowledgments.
     // A vanished renderer may retain this inert controller until process exit;
     // even abrupt failure can expose only an opaque ticket, never call arguments.
@@ -2975,7 +3181,8 @@ void Host::AuthCommand(const std::wstring& session, const std::wstring& method,
         || method == L"Target.detachFromTarget" || method == L"Target.setDiscoverTargets"
         || method == L"ServiceWorker.enable" || method == L"ServiceWorker.startWorker");
     bool worker = !session.empty() && shared->auth_sessions.count(session) != 0
-        && (method == L"Runtime.enable" || method == L"Runtime.addBinding"
+        && (method == L"Runtime.runIfWaitingForDebugger" || method == L"Runtime.disable"
+            || method == L"Runtime.enable" || method == L"Runtime.addBinding"
             || method == L"Runtime.removeBinding" || method == L"Runtime.evaluate");
     if (!root && !worker) {
       shared->Report(kAuthBridge, token, E_ACCESSDENIED, method, L"", session);

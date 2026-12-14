@@ -125,10 +125,12 @@ final class WebViewAuthBridge {
     private static final class Command {
         final Endpoint endpoint;
         final Completion completion;
+        final String method;
         final long round;
         final boolean fenced;
-        Command(Endpoint endpoint, Completion completion, long round, boolean fenced) {
+        Command(Endpoint endpoint, Completion completion, String method, long round, boolean fenced) {
             this.endpoint = endpoint; this.completion = completion;
+            this.method = method;
             this.round = round; this.fenced = fenced;
         }
     }
@@ -138,8 +140,7 @@ final class WebViewAuthBridge {
         final Map<String, Endpoint> targets = new HashMap<>();
         final Map<Long, Command> commands = new HashMap<>();
         Endpoint owner;
-        final String channel = UUID.randomUUID().toString();
-        final String binding = "gesherAuth_" + channel.replace("-", "");
+        String channel = "", binding = "";
         String epoch = "", session = "", workerTarget = "";
         long token, round;
         int context, wakeAttempts, retries;
@@ -148,6 +149,8 @@ final class WebViewAuthBridge {
         String stage = "";
         long startedAt;
         int polls, wakes, wakeAnswers, wakeStatus, lastTargets, lastWorkers, lastOwnTargets, workerContexts, otherContexts, workerEvents;
+        int protocolErrors, lastProtocolError;
+        String lastProtocolErrorMethod = "none";
         boolean workerSeen;
         Broker(Scheduler scheduler) { this.scheduler = scheduler; }
         void add(Endpoint endpoint) {
@@ -165,7 +168,7 @@ final class WebViewAuthBridge {
             if (endpoint == null || endpoint.closed.get()) return;
             if (commands.size() >= 256) { unavailable("too many DevTools commands in flight"); return; }
             long id = ++token;
-            commands.put(id, new Command(endpoint, callback, round, !method.equals("Target.getTargetInfo")));
+            commands.put(id, new Command(endpoint, callback, method, round, !method.equals("Target.getTargetInfo")));
             endpoint.transport.command(sessionId, method, params.toString(), id);
         }
         void start() {
@@ -174,9 +177,17 @@ final class WebViewAuthBridge {
             if (owner == null) return;
             starting = true; ready = false;
             wakeAttempts = 0; serviceWorkerEnabled = false;
+            // A timed-out session's fire-and-forget removeBinding can finish
+            // after the next session attaches to the same live worker. Give
+            // each admission its own binding and channel so old cleanup cannot
+            // remove or unregister the new session's authenticated endpoint.
+            channel = UUID.randomUUID().toString();
+            binding = "gesherAuth_" + channel.replace("-", "");
             epoch = UUID.randomUUID().toString(); session = ""; workerTarget = ""; context = 0;
             stage = "discovery"; startedAt = System.nanoTime();
             polls = wakes = wakeAnswers = wakeStatus = lastTargets = lastWorkers = lastOwnTargets = workerContexts = otherContexts = workerEvents = 0;
+            protocolErrors = lastProtocolError = 0;
+            lastProtocolErrorMethod = "none";
             workerSeen = false;
             long attempt = ++round;
             scheduler.later(() -> {
@@ -210,9 +221,34 @@ final class WebViewAuthBridge {
                 command(owner, "", "Target.attachToTarget", object("targetId", id, "flatten", true), attached -> {
                     session = attached.getString("sessionId");
                     owner.transport.session(session, workerTarget);
-                    stage = "worker context";
-                    command(owner, session, "Runtime.enable", object(), enabled -> bind(attempt));
+                    // A discovered service-worker target can still be waiting for
+                    // its debugger before its Runtime agent processes enable.
+                    // Resume the exact admitted worker without waiting for enable
+                    // (which would deadlock that startup). This grants no auth
+                    // consent: context, binding and worker hello remain required.
+                    command(owner, session, "Runtime.runIfWaitingForDebugger", object(), resumed -> {});
+                    enableWorker(attempt, true);
                 });
+            });
+        }
+        void enableWorker(long attempt, boolean recoverMissingContext) {
+            stage = "worker Runtime enable";
+            command(owner, session, "Runtime.enable", object(), enabled -> {
+                stage = "worker context";
+                if (context != 0 || !recoverMissingContext) { bind(attempt); return; }
+                // Fresh sessions receive their context from Runtime.enable.
+                // Runtime 131 can stall a disable issued before that first
+                // enable. Reset only when an enabled session did not repeat
+                // its context event, allowing the usual event delivery turn.
+                scheduler.later(() -> {
+                    if (attempt != round || !starting || owner == null || owner.closed.get()) return;
+                    if (context != 0) { bind(attempt); return; }
+                    stage = "worker Runtime reset";
+                    command(owner, session, "Runtime.disable", object(), disabled -> {
+                        context = 0;
+                        enableWorker(attempt, false);
+                    });
+                }, 100);
             });
         }
         void wake() {
@@ -242,6 +278,20 @@ final class WebViewAuthBridge {
                     "contextId", context), result -> {
                 if (result.has("exceptionDetails")) {
                     if (starting) scheduler.later(this::hello, 100); else unavailable("worker dispatch raised an exception");
+                } else if (starting && message.optString("op").equals("hello")
+                        && (result.optJSONObject("result") == null
+                            || !result.optJSONObject("result").optBoolean("value", false))) {
+                    stage = "worker listener initialization";
+                    JSONObject remote = result.optJSONObject("result");
+                    JSONObject state = remote == null ? null : remote.optJSONObject("value");
+                    String reason = state == null ? "" : state.optString("reason");
+                    // Only fixed diagnostic states, never extension exceptions,
+                    // credentials, request URLs or other arbitrary worker data.
+                    if (reason.equals("binding-unavailable") || reason.equals("web-request-unavailable")
+                            || reason.matches("listener-on(BeforeRequest|AuthRequired|Completed|ErrorOccurred)-(unavailable|registration-failed)")) {
+                        stage = "worker " + reason;
+                    }
+                    scheduler.later(this::hello, 100);
                 }
             });
         }
@@ -262,7 +312,14 @@ final class WebViewAuthBridge {
                     boolean wakeCommand = method.equals("ServiceWorker.enable") || method.equals("ServiceWorker.startWorker");
                     if (status < 0 && !wakeCommand) { unavailable("DevTools " + method + " failed (" + status + ")", true); return; }
                     if (status < 0) wakeStatus = status;
-                    pending.completion.done(status < 0 ? object() : new JSONObject(json));
+                    JSONObject result = status < 0 ? object() : new JSONObject(json);
+                    if (result.has("error")) {
+                        protocolErrors++;
+                        JSONObject error = result.optJSONObject("error");
+                        lastProtocolError = error == null ? 0 : error.optInt("code");
+                        lastProtocolErrorMethod = pending.method;
+                    }
+                    pending.completion.done(result);
                     return;
                 }
                 if (endpoint != owner || (!ready && !starting)) return;
@@ -348,7 +405,9 @@ final class WebViewAuthBridge {
                     + " service workers, " + lastOwnTargets + " of the extension), " + wakes + " wake requests, " + wakeAnswers + " answered"
                     + (wakeStatus < 0 ? " (last failed 0x" + Integer.toHexString(wakeStatus) + ")" : "")
                     + ", worker target " + (workerSeen ? "seen" : "not seen") + ", " + workerContexts
-                    + " worker contexts, " + otherContexts + " other contexts, " + workerEvents + " worker target events";
+                    + " worker contexts, " + otherContexts + " other contexts, " + workerEvents + " worker target events, "
+                    + protocolErrors + " protocol errors (last method " + lastProtocolErrorMethod
+                    + ", code " + lastProtocolError + ")";
         }
         void cancel(Endpoint endpoint, boolean remove) {
             if (!endpoint.target.isEmpty()) dispatch(object("op", remove ? "unregister" : "cancelTarget",

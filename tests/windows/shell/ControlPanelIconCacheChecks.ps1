@@ -53,6 +53,8 @@ function Get-IconColor($image) {
 $scratchRoot = [IO.Path]::GetFullPath((Join-Path $repo 'out')) + [IO.Path]::DirectorySeparatorChar
 $scratch = Join-Path $scratchRoot ('gesher-panel-icons-' + [Guid]::NewGuid().ToString('N'))
 $root = $scratch
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 # The per-app windows setting (production reader; no file: no app has separate windows).
 $script:AppWindowsFile = Join-Path $root 'system/app-windows.properties'
 # Gesher's proxy (production reader; no file: no app has a proxy of its own).

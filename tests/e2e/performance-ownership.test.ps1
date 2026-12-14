@@ -10,7 +10,7 @@ $analyzer = [regex]::Match($source, "(?s)Add-Type -TypeDefinition @'\r?\n(using 
 if (-not $analyzer.Success) { throw 'Missing maintained pixel analyzer' }
 Add-Type -TypeDefinition $analyzer.Groups[1].Value
 foreach ($name in @('Analyze', 'PixelDiff', 'AssertMeasuredWindow', 'RegisterMeasuredParticipants',
-                    'CaptureSettled', 'AppPid', 'KillTree', 'CloseAndWait', 'RunWindow')) {
+                    'ObservePrivateAppLaunch', 'CaptureSettled', 'AppPid', 'KillTree', 'CloseAndWait', 'RunWindow')) {
   $functions = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object Name -eq $name)
   if ($functions.Count -ne 1) { throw "Missing maintained $name" }

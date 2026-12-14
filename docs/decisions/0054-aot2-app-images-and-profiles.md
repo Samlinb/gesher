@@ -27,6 +27,23 @@ and compiles `speed-profile` with an app image. The boot image is compiled
 frameworks/base/boot.
 
 ## Decision
+
+Protected compiler admission pins physical boot-image inputs. ART's logical
+`framework/boot.art` location resolves to `framework/x86_64/boot.art`, as
+[`GetSystemImageFilename`](https://android.googlesource.com/platform/art/+/refs/tags/android-16.0.0_r4/libartbase/base/file_utils.cc)
+specifies and the boot-image supplier installs. The command line retains the
+logical location; the authority opens and pins the physical file without
+creating aliases or relaxing its input identity checks.
+
+After waiting on the exact private compiler process, the system server also
+asks the authority to drain its compiler job and retire its output pins and
+profile grants synchronously. Only then may Dexopt publish `oat.new` as `oat`.
+Process exit alone is insufficient: the authority's no-delete directory pins
+otherwise remain until its background reaper runs and can block the rename.
+Retirement failure prevents a successful compilation result; live workers keep
+their pins. This uses the existing authenticated PID/creation-time kill request
+and its bounded job drain, without weakening admission or adding retries.
+
 - **The same model on the Gesher device**, in `com.gesher.server.Dexopt`:
   - At install (`Installer.install`) the system server runs dex2oat.exe
     (next to dalvikvm.exe, a process of its own) on `base.apk` into

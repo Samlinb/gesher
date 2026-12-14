@@ -1,5 +1,6 @@
 """Run CI-only adversarial checks against the actual artifact extractor."""
 import hashlib
+import http.client
 import importlib.util
 import contextlib
 import io
@@ -303,6 +304,63 @@ class DownloadControls(unittest.TestCase):
         self.assertEqual(len(result.storage), 3)
         self.assertEqual([call.args for call in result.sleeps], [(1,), (3,)])
         self.assertFalse(result.destination.exists())
+
+    def connection_failures(self):
+        return ((ConnectionResetError(self.secret), 'connection-lost'),
+                (ConnectionAbortedError(self.secret), 'connection-lost'),
+                (BrokenPipeError(self.secret), 'connection-lost'),
+                (ConnectionRefusedError(self.secret), 'connection-lost'),
+                (http.client.RemoteDisconnected(self.secret), 'connection-lost'),
+                (http.client.IncompleteRead(self.secret.encode(), 100), 'response-incomplete'),
+                (ssl.SSLEOFError(self.secret), 'tls-truncated'))
+
+    def test_api_connection_loss_retries_with_original_bound(self):
+        for error, reason in self.connection_failures():
+            with self.subTest(error=type(error).__name__):
+                result = self.simulate(api=(urllib.error.URLError(error), 302))
+                self.assertIsNone(result.error)
+                self.assertEqual(len(result.api), 2)
+                self.assertEqual(len(result.storage), 1)
+                self.assertEqual([call.args for call in result.sleeps], [(1,)])
+                self.assertIn('reason=api-' + reason, result.logs)
+        result = self.simulate(api=tuple(ConnectionResetError(self.secret) for _ in range(3)))
+        self.assertIn('reason=api-connection-lost attempts=3', str(result.error))
+        self.assertEqual(len(result.api), 3)
+        self.assertEqual(result.storage, [])
+        self.assertEqual([call.args for call in result.sleeps], [(1,), (3,)])
+        self.assertFalse(result.destination.exists())
+
+    def test_partial_connection_loss_restarts_archive_digest_and_signed_url(self):
+        for error, reason in self.connection_failures():
+            with self.subTest(error=type(error).__name__):
+                result = self.simulate(storage=([b'partial corrupt transfer', error], self.archive()))
+                self.assertIsNone(result.error)
+                self.assertEqual((result.destination / 'nested/value.txt').read_text(), 'actual')
+                self.assertEqual(len(result.api), 2)
+                self.assertEqual(len(result.storage), 2)
+                self.assertNotEqual(result.storage[0], result.storage[1])
+                self.assertIn('storage-1', result.closed)
+                self.assertIn('reason=storage-' + reason, result.logs)
+                self.assertEqual(len(result.archives), 2)
+                self.assertEqual(len(set(result.archives)), 2)
+        result = self.simulate(storage=tuple([b'partial', ConnectionResetError(self.secret)] for _ in range(3)))
+        self.assertIn('reason=storage-connection-lost attempts=3', str(result.error))
+        self.assertEqual(len(result.api), 3)
+        self.assertEqual(len(result.storage), 3)
+        self.assertEqual([call.args for call in result.sleeps], [(1,), (3,)])
+        self.assertFalse(result.destination.exists())
+
+    def test_tls_and_unclassified_os_errors_remain_fail_closed_and_redacted(self):
+        for error, reason in ((ssl.SSLCertVerificationError(self.secret), 'tls-verification-failed'),
+                              (ssl.SSLError(self.secret), 'tls-protocol-failed'),
+                              (OSError(5, self.secret), 'os-error-5')):
+            for stage in ('api', 'storage'):
+                with self.subTest(error=type(error).__name__, stage=stage):
+                    result = self.simulate(**{stage: (error,)})
+                    self.assertIn('reason=' + stage + '-' + reason + ' attempts=1', str(result.error))
+                    self.assertEqual(len(result.api), 1)
+                    self.assertEqual(result.sleeps, [])
+                    self.assertFalse(result.destination.exists())
 
     def test_api_timeout_retries_but_certificate_and_other_transport_errors_do_not(self):
         result = self.simulate(api=(urllib.error.URLError(TimeoutError(self.secret)), 302))

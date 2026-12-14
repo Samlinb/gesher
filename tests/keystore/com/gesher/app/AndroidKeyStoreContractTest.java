@@ -658,33 +658,37 @@ public final class AndroidKeyStoreContractTest {
         out.write(bytes);
     }
 
-    /** A store written by Gesher before authorizations existed (format GKS1). */
+    /** An explicitly authorized historical-policy fixture; unknown GKS1 is tested separately. */
     private static byte[] legacyStore(byte[] aes, byte[] hmac, PrivateKey rsa, Certificate cert, Date created)
             throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(0x474b5331);
+        out.writeInt(0x474b5334); out.writeLong(11); out.writeLong(22);
         out.writeInt(3);
         out.writeUTF("legacy-aes"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("AES");
-        writeBytes(out, aes); out.writeInt(0);
+        writeBytes(out, aes); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("AES", aes.length * 8, new java.util.UUID(1, 1)).write(out, false);
         out.writeUTF("legacy-hmac"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("HmacSHA256");
-        writeBytes(out, hmac); out.writeInt(0);
+        writeBytes(out, hmac); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("HmacSHA256", hmac.length * 8, new java.util.UUID(2, 2)).write(out, false);
         out.writeUTF("legacy-rsa"); out.writeByte(2); out.writeLong(created.getTime()); out.writeUTF("RSA");
-        writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded());
+        writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded()); out.writeBoolean(true);
+        AndroidKeyStorePrivateKeys.unrestricted("RSA", AndroidKeyStorePrivateKeys.bits(rsa), ORIGIN_UNKNOWN, new java.util.UUID(3, 3)).write(out, false);
         out.flush();
         return bytes.toByteArray();
     }
 
-    /** A GKS1 store with an AES key and a DSA private key, which older versions accepted. */
+    /** A known-policy pre-encryption store with an AES key and a DSA private key, which older versions accepted. */
     private static byte[] legacyStoreWithDsa(byte[] aes, byte[] dsa, Certificate cert) throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(0x474b5331);
+        out.writeInt(0x474b5334); out.writeLong(11); out.writeLong(22);
         out.writeInt(2);
         out.writeUTF("kept-aes"); out.writeByte(1); out.writeLong(1_700_000_000_000L); out.writeUTF("AES");
-        writeBytes(out, aes); out.writeInt(0);
+        writeBytes(out, aes); out.writeInt(0); out.writeBoolean(true);
+        AndroidKeyStoreSecretKeys.legacy("AES", aes.length * 8, new java.util.UUID(1, 1)).write(out, false);
         out.writeUTF("legacy-dsa"); out.writeByte(2); out.writeLong(1_700_000_000_000L); out.writeUTF("DSA");
-        writeBytes(out, dsa); out.writeInt(1); writeBytes(out, cert.getEncoded());
+        writeBytes(out, dsa); out.writeInt(1); writeBytes(out, cert.getEncoded()); out.writeBoolean(false);
         out.flush();
         return bytes.toByteArray();
     }
@@ -709,7 +713,7 @@ public final class AndroidKeyStoreContractTest {
         byte[] aes = new byte[16];
         new SecureRandom().nextBytes(aes);
         Files.write(file.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
-        // Main's GKS1 writer's temporary name, left by a writer that died.
+        // Main's known-policy pre-encryption writer's temporary name, left by a writer that died.
         File oldTemporary = new File(file.getParentFile(), ".gesher-keystore.tmp");
         Files.write(oldTemporary.toPath(), new byte[] {1, 2, 3});
         AndroidKeyStore.Store.useFileForTesting(file);
@@ -719,13 +723,13 @@ public final class AndroidKeyStoreContractTest {
                 "An unsupported legacy key does not cost the store its other keys");
         check(!store.containsAlias("legacy-dsa") && !Collections.list(store.aliases()).contains("legacy-dsa"),
                 "An unsupported legacy private key is hidden from apps");
-        check(magic(file) == 0x474b5334 && contains(Files.readAllBytes(file.toPath()), dsa)
+        check(magic(file) == 0x474b5334 && contains(contents(file), dsa)
                         && siblings(file, ".gesher-keystore.unreadable-").length == 0,
                 "The unsupported key stays byte for byte in the rewritten store");
         File[] keptTemporary = siblings(file, ".gesher-keystore.abandoned-");
         check(!oldTemporary.exists() && keptTemporary.length == 1
                         && Arrays.equals(new byte[] {1, 2, 3}, Files.readAllBytes(keptTemporary[0].toPath())),
-                "The GKS1 temporary next to a store is kept under an abandoned name, not deleted");
+                "The known-policy pre-encryption temporary next to a store is kept under an abandoned name, not deleted");
 
         // An app that cannot see the hidden key creates one under the same alias: the hidden
         // key's bytes move to a side store first instead of being lost.
@@ -734,8 +738,8 @@ public final class AndroidKeyStoreContractTest {
                 .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
         generator.generateKey();
         File[] kept = siblings(file, ".gesher-keystore.preserved-");
-        check(store.containsAlias("legacy-dsa") && kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa)
-                        && !contains(Files.readAllBytes(file.toPath()), dsa),
+        check(store.containsAlias("legacy-dsa") && kept.length == 1 && contains(contents(kept[0]), dsa)
+                        && !contains(contents(file), dsa),
                 "Replacing a hidden entry kept its key bytes in a side store");
         // Deleting a hidden entry keeps its bytes the same way.
         File other = new File(dir, "dsa-delete/.gesher-keystore");
@@ -744,12 +748,12 @@ public final class AndroidKeyStoreContractTest {
         AndroidKeyStore.Store.useFileForTesting(other);
         keyStore().deleteEntry("legacy-dsa");
         File[] keptAfterDelete = siblings(other, ".gesher-keystore.preserved-");
-        check(keptAfterDelete.length == 1 && contains(Files.readAllBytes(keptAfterDelete[0].toPath()), dsa)
+        check(keptAfterDelete.length == 1 && contains(contents(keptAfterDelete[0]), dsa)
                         && keyStore().containsAlias("kept-aes"),
                 "Deleting a hidden entry kept its key bytes in a side store");
     }
 
-    /** A GKS1 writer that died between deleting the store and renaming its temporary. */
+    /** A known-policy pre-encryption writer that died between deleting the store and renaming its temporary. */
     private static void adoptedLegacyTemporary(File dir, File pkcs12) throws Exception {
         File file = new File(dir, "gks1-temporary/.gesher-keystore");
         Files.createDirectories(file.getParentFile().toPath());
@@ -764,7 +768,7 @@ public final class AndroidKeyStoreContractTest {
         Files.write(temporary.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
         AndroidKeyStore.Store.useFileForTesting(file);
         check(keyStore().containsAlias("kept-aes") && !temporary.exists() && magic(file) == 0x474b5334,
-                "A GKS1 temporary without its store is adopted as the store");
+                "A known-policy pre-encryption temporary without its store is adopted as the store");
     }
 
     /** Keys made before the Application exists do not replace hidden entries' bytes. */
@@ -790,7 +794,7 @@ public final class AndroidKeyStoreContractTest {
         check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes"),
                 "Early keys merge into the store once the Application exists, keeping its other keys");
         File[] kept = siblings(file, ".gesher-keystore.preserved-");
-        check(kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa),
+        check(kept.length == 1 && contains(contents(kept[0]), dsa),
                 "An early key under a hidden entry's alias kept the hidden key's bytes in a side store: "
                         + Arrays.toString(file.getParentFile().list()));
     }
@@ -833,8 +837,19 @@ public final class AndroidKeyStoreContractTest {
         }
     }
 
-    private static int magic(File file) throws Exception {
+    /** Decode only inside the isolated storage-inspection fixture. */
+    private static byte[] contents(File file) throws Exception {
         byte[] bytes = Files.readAllBytes(file.toPath());
+        if (bytes.length >= 4 && bytes[0] == 'G' && bytes[1] == 'K' && bytes[2] == 'P' && bytes[3] == '1') {
+            var decrypt = AndroidKeyStore.class.getDeclaredMethod("nativeCrypt", byte[].class, boolean.class);
+            decrypt.setAccessible(true);
+            return (byte[]) decrypt.invoke(null, Arrays.copyOfRange(bytes, 4, bytes.length), false);
+        }
+        return bytes;
+    }
+
+    private static int magic(File file) throws Exception {
+        byte[] bytes = contents(file);
         return ((bytes[0] & 0xff) << 24) | ((bytes[1] & 0xff) << 16) | ((bytes[2] & 0xff) << 8) | (bytes[3] & 0xff);
     }
 
@@ -878,9 +893,9 @@ public final class AndroidKeyStoreContractTest {
         Key legacyAes = store.getKey("legacy-aes", null);
         check(legacyAes instanceof SecretKey && !(legacyAes instanceof SecretKeySpec)
                         && legacyAes.getEncoded() == null && legacyAes.getFormat() == null,
-                "A GKS1 secret key becomes an opaque, non-exportable keystore handle");
+                "A known-policy pre-encryption secret key becomes an opaque, non-exportable keystore handle");
         check(magic(file) == 0x474b5334,
-                "Reading a GKS1 store rewrites it once in the current format");
+                "Reading a known-policy pre-encryption store rewrites it once in the current format");
         Cipher newCbc = Cipher.getInstance("AES/CBC/PKCS5Padding");
         newCbc.init(Cipher.DECRYPT_MODE, legacyAes, new javax.crypto.spec.IvParameterSpec(iv));
         check(newCbc.getProvider() instanceof AndroidKeyStore.CryptoOperations
@@ -904,20 +919,20 @@ public final class AndroidKeyStoreContractTest {
                 .getKeySpec((SecretKey) legacyAes, KeyInfo.class);
         check(legacyAesInfo.getOrigin() == ORIGIN_UNKNOWN && legacyAesInfo.getKeySize() == 128
                         && legacyAesInfo.getPurposes() == (PURPOSE_ENCRYPT | PURPOSE_DECRYPT),
-                "A GKS1 AES key reports its legacy authorization");
+                "A known-policy pre-encryption AES key reports its legacy authorization");
         Key legacyHmac = store.getKey("legacy-hmac", null);
-        check(legacyHmac != null && legacyHmac.getEncoded() == null, "A GKS1 HMAC key becomes an opaque handle");
+        check(legacyHmac != null && legacyHmac.getEncoded() == null, "A known-policy pre-encryption HMAC key becomes an opaque handle");
         javax.crypto.Mac newMac = javax.crypto.Mac.getInstance("HmacSHA256");
         newMac.init(legacyHmac);
-        check(Arrays.equals(oldTag, newMac.doFinal(DATA)), "A GKS1 HMAC key computes the same tag through the keystore");
-        rejects(InvalidKeyException.class, "a GKS1 HMAC key with another digest",
+        check(Arrays.equals(oldTag, newMac.doFinal(DATA)), "A known-policy pre-encryption HMAC key computes the same tag through the keystore");
+        rejects(InvalidKeyException.class, "a known-policy pre-encryption HMAC key with another digest",
                 () -> javax.crypto.Mac.getInstance("HmacSHA512").init(legacyHmac));
         PrivateKey legacyRsa = (PrivateKey) store.getKey("legacy-rsa", null);
-        opaque(legacyRsa, "a GKS1 RSA key");
+        opaque(legacyRsa, "a known-policy pre-encryption RSA key");
         KeyInfo legacyInfo = info(legacyRsa);
         check(legacyInfo.getOrigin() == ORIGIN_UNKNOWN
                         && (legacyInfo.getPurposes() & (PURPOSE_SIGN | PURPOSE_DECRYPT)) == (PURPOSE_SIGN | PURPOSE_DECRYPT),
-                "A GKS1 RSA key gets Android's legacy authorization");
+                "A known-policy pre-encryption RSA key gets Android's legacy authorization");
 
         // Another process's view: the same file read again from scratch.
         AndroidKeyStore.Store.useFileForTesting(file);
@@ -1008,6 +1023,7 @@ public final class AndroidKeyStoreContractTest {
 
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
+        System.setProperty("java.boot.class.path", new File(new File(args[0]).getParentFile(), "gesher-app.jar").getAbsolutePath());
         install();
         switch (args[1]) {
             case "contracts" -> {

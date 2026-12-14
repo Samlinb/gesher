@@ -88,10 +88,12 @@ static int notified, woke;
 static void InotifyNoteWrite(int) { ++notified; }
 static bool HasPollWaiters() { return true; }
 static void WakePollers() { ++woke; }
+enum class DescriptorKind : uint32_t { kFile = 0, kZero = 1, kRandom = 2, kUnshareable = 3 };
 // No edge-triggered epoll registration exists in this fixture.
 [[maybe_unused]] static void WakeEdgeWaiters() {}
 struct DescriptorSnapshot {
   HANDLE handle;
+  DescriptorKind kind = DescriptorKind::kFile;
   ~DescriptorSnapshot() { ::close(static_cast<int>(handle)); }
 };
 using DescriptorSnapshotPtr = std::shared_ptr<DescriptorSnapshot>;

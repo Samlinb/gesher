@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
-"""Run actual native profile-selection methods at declared Win32 API boundaries.
+"""Run actual native profile/splash methods at declared platform boundaries.
 
-The host fixture controls environment, file attributes and GetFullPathNameW. It
-checks selection and failures; real Windows path resolution/UI need Windows CI.
+The host fixture controls environment, file attributes, file reads and full-path
+resolution. It checks published presentation and shortcut-record selection;
+real Windows path resolution, shortcut identity and UI need Windows CI.
 """
 from __future__ import annotations
 
@@ -21,11 +22,22 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'c++'))
+    parser.add_argument('--source-ref', help='compile the same fixture against an earlier source')
     args = parser.parse_args()
-    production = (ROOT / 'compat/shell/gesher_launch.cc').read_text(encoding='utf-8')
-    signatures = ('std::wstring Directory(', 'std::wstring Lower(',
-                  'bool IsFile(', 'std::wstring GetDataDirectory(')
-    exact = '\n'.join(method(production, signature) for signature in signatures)
+    path = 'compat/shell/gesher_launch.cc'
+    production = (subprocess.check_output(['git', 'show', args.source_ref + ':' + path],
+                                         cwd=ROOT, text=True)
+                  if args.source_ref else (ROOT / path).read_text(encoding='utf-8'))
+    signatures = ['std::wstring Directory(', 'std::wstring Lower(', 'bool IsFile(',
+                  'std::wstring GetDataDirectory(']
+    if 'std::wstring PackageShellDirectory(' in production:
+        signatures.append('std::wstring PackageShellDirectory(')
+    signatures += ['bool IsCommand(', 'std::wstring Widen(', 'int HexDigit(', 'size_t Unescape(',
+                   'std::wstring PropertiesValue(', 'std::wstring AppUserModelId(',
+                   'bool ApkRecord(', 'std::wstring GesherIcon(', 'bool SplashFor(',
+                   'bool DesktopLinkRecorded(']
+    exact = method(production, 'const wchar_t* const kCommands[] =') + ';\n'
+    exact += '\n'.join(method(production, signature) for signature in signatures)
     template = (ROOT / 'tests/portable/PortableLauncherHost.cc.in').read_text(encoding='utf-8')
     with tempfile.TemporaryDirectory(prefix='gesher-portable-launcher-') as temporary:
         work = Path(temporary)

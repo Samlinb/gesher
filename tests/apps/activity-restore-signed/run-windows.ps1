@@ -22,6 +22,7 @@ $profile = Join-Path $work 'profile'
 $logs = Join-Path $profile 'logs'
 $log = Join-Path $logs "$package.log"
 $serverLog = Join-Path $logs 'system_server.log'
+. (Join-Path $PSScriptRoot '../../windows/shell/PrivateRuntimeLogs.ps1')
 $environment = @{
     GESHER_PROFILE = $profile
     GESHER_LOGS = $null
@@ -67,6 +68,9 @@ function Read-Events {
 
 try {
     Invoke-Launcher ('install "' + $fixture + '"') 'install'
+    $privateRealm = Get-GesherPrivateRealmForTest $profile
+    $log = Get-GesherPrivateAppLogForTest $package $profile
+    $serverLog = Join-Path $privateRealm 'logs\system_server.log'
     Invoke-Launcher "launch $package --headless --keep-task --detach" 'launch'
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
@@ -84,21 +88,31 @@ try {
     $parentPid = [int]$old.Groups[1].Value
     $childPid = [int]$child.Groups[1].Value
     if ($parentPid -eq $childPid) { throw 'The signed fixture did not create separate processes' }
-    $ownedRuntime = Join-Path $runtime 'dalvikvm.exe'
-    $parentProcess = [Diagnostics.Process]::GetProcessById($parentPid)
-    $childProcess = [Diagnostics.Process]::GetProcessById($childPid)
+    $authority = Get-CimInstance Win32_Service -Filter "Name = 'GesherUsbAuthority'"
+    if ($authority.StartName -ine 'LocalSystem' -or $authority.PathName -notmatch '^"([^"]+)"(?:\s|$)') {
+        throw 'Cannot identify the installed LocalSystem runtime authority'
+    }
+    $ownedRuntime = Join-Path (Split-Path -Parent $Matches[1]) 'runtime\dalvikvm.exe'
+    # This elevated fixture intentionally kills its retained parent to test
+    # restoration. Ordinary desktop clients cannot control private processes.
+    $parentProcess = $null
+    $childProcess = $null
+    [Diagnostics.Process]::EnterDebugMode()
     try {
+        $parentProcess = [Diagnostics.Process]::GetProcessById($parentPid)
+        $childProcess = [Diagnostics.Process]::GetProcessById($childPid)
         $null = $parentProcess.Handle
         $null = $childProcess.Handle
         if ($parentProcess.MainModule.FileName -ne $ownedRuntime -or $childProcess.MainModule.FileName -ne $ownedRuntime) {
-            throw 'A returned PID does not belong to the disposable runtime copy'
+            throw 'A returned PID does not belong to the installed protected runtime'
         }
         $parentProcess.Kill()
         if (!$parentProcess.WaitForExit(5000) -or $childProcess.HasExited) { throw 'The retained child did not survive parent exit' }
         "PARENT_PROCESS_EXITED old=$parentPid childStillLive=$childPid"
     } finally {
-        $parentProcess.Dispose()
-        $childProcess.Dispose()
+        if ($parentProcess) { $parentProcess.Dispose() }
+        if ($childProcess) { $childProcess.Dispose() }
+        [Diagnostics.Process]::LeaveDebugMode()
     }
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     $observedDeath = $false
@@ -110,7 +124,7 @@ try {
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
     if (!$observedDeath) { throw 'No system_server parent-death record' }
-    $release = Join-Path $env:GESHER_PROFILE "data\data\$package\files\release-result"
+    $release = Join-Path $privateRealm "data\data\$package\files\release-result"
     New-Item -ItemType File -Path $release | Out-Null
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
@@ -128,12 +142,12 @@ try {
         throw "The signed Windows fixture failed its targeted restoration/result checks"
     }
 } catch {
+    Write-GesherPrivateOperatorFailureForTest $profile
     if (Test-Path $serverLog) { Get-Content -LiteralPath $serverLog -Tail 90 | Write-Host }
     throw
 } finally {
     try {
-        $deviceFile = Join-Path $env:GESHER_PROFILE 'data\system\gesher-device'
-        if (Test-Path -LiteralPath $deviceFile) { Invoke-Launcher 'shutdown' 'shutdown' 45 }
+        Invoke-Launcher 'shutdown' 'shutdown' 45
     } finally {
         foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
         Pop-Location

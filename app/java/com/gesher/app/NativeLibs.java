@@ -214,8 +214,14 @@ public final class NativeLibs {
             }
             // Validate the complete selected set before opening any destination.
             // ZIP uses '/', but Windows also interprets '\\' and ':' as path syntax.
+            Path root = Path.of(dir).toAbsolutePath().normalize();
             for (ZipEntry entry : libraries) {
                 File out = new File(dir, entry.getName().substring(prefix.length()));
+                // Defense in depth beside validateWindowsLeaf: the destination stays in dir.
+                Path target = out.toPath().toAbsolutePath().normalize();
+                if (!target.startsWith(root) || target.equals(root)) {
+                    throw new IOException("Native library path escapes its directory");
+                }
                 if (names != null) names.add(out.getName().toLowerCase(Locale.ROOT));
                 // Unchanged: keep the file a running process may have mapped.
                 if (sameContents(zip, entry, out, buffer, existing)) {

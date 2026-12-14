@@ -41,7 +41,7 @@ namespace binder_wire {
 
 constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
 // Both endpoints must change together; an old endpoint rejects the hello.
-constexpr uint32_t kVersion = 7;  // sockets carry their shared section and anonymous gate
+constexpr uint32_t kVersion = 11;  // sockets carry their shared section and anonymous gate; receiver-owned installed storage capabilities; peer-pid metadata from bit 8
 
 // One entry for every FD object, in object-offset order. The file HANDLE still
 // occupies pad_binder on the wire; this side table carries the exact shared
@@ -53,6 +53,7 @@ struct FileDescription {
   uint64_t shared_handle;
   uint32_t kind;
   uint32_t reserved;
+  uint64_t pipe_gate=0;
 };
 // A socket travels as three owned handles: native socket in pad_binder,
 // shared SocketSharedState section in shared_handle, and its anonymous gate
@@ -65,6 +66,10 @@ constexpr uint32_t kSocketFileDescription = 4;
 // (or a rights entry's metadata) is exactly kCompletedNativeFenceMetadata.
 // The receiver revalidates the event itself before adopting it.
 constexpr uint32_t kNativeFenceFileDescription = 5;
+// The protected broker admits only the exact ApplicationSharedMemory object
+// published by its authority-registered system server. It supplies a kernel
+// read-only file handle, with zero pad_flags and no shared OFD/control mapping.
+constexpr uint32_t kApplicationSharedMemoryDescription = 6;
 constexpr uint32_t kCompletedNativeFenceMetadata = 0x4;
 // One transaction cannot install more than the receiver's UCRT descriptor
 // ceiling. Bound metadata and native pin allocations before capturing handles.
@@ -96,25 +101,87 @@ enum Op : uint32_t {
   //    path ending in the broker's own file name prefix; none when the broker
   //    has none}
   kHelloRights = 7,
-  // Retired split deposit. Version 10 always replies {-EOPNOTSUPP, 0, 0}
-  // with a status and two zero u64 token words, without importing handles.
-  // kSocketSend commits descriptors and native payload in one transaction;
-  // accepting this older operation would restore its lost-reply ambiguity.
+  // Unqueued datagram-relay deposit only (queue must be 0). The broker binds
+  // the group to the relay datagram that carries its token (its carrier).
+  // Every queued stream group replies {-EOPNOTSUPP, 0, 0} without importing
+  // handles: kSocketSend commits those descriptors with their native payload,
+  // and a split deposit would restore its lost-reply ambiguity.
+  // -> {queue (u64): 0; position, length, limit, socket (u64); count (u32);
+  //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32), gate (u64)}}
+  // <- {status, token (2 x u64)}. -ETOOMANYREFS once more than `limit`
+  // descriptors this sender deposited are in flight.
   kRightsDeposit = 8,
-  // Moves a deposited group into the caller (closing the broker's handles).
-  // -> {token}; <- {status, delivery (u64), count,
-  //                count x {handle, metadata, shared_handle, kind}}
+  // Moves a deposited group into the caller as broker-owned staging; the
+  // caller duplicates owned copies, then sends kRightsFinish for `delivery`.
+  // -> {token, carrier (u64)}; relay-bound groups require the actual receiving
+  // socket handle plus a completed authenticated receive reservation.
+  // <- {status, delivery (u64), count,
+  //     count x {handle, metadata, shared_handle, kind, gate}}
   kRightsClaim = 9,
   // Moves the groups waiting in a stream connection's queue whose position is
   // below `limit` (what the receiver has read) into the caller, in order; the
   // others keep waiting. `socket` is the caller's handle of the receiving end
   // (authenticated against the native endpoint's own and peer addresses).
   // -> {queue, limit (u64), socket (u64)};
-  // <- {status, delivery (u64), count, count x {handle, metadata, shared_handle, kind}}
+  // <- {status, delivery (u64), count, count x {handle, metadata, shared_handle, kind, gate}}
   kRightsTake = 10,
   // Takes a group back out of its queue (its sendmsg failed) and closes it.
   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
   kRightsCancel = 11,
+
+  // Protected endpoint only. The authenticated system server publishes its
+  // actual framework region. No caller-supplied PID/UID participates.
+  // -> {magic, version, source_handle (u64), exact_size (u64)}; <- {Win32 status}
+  kPublishApplicationSharedMemory = 26,
+  // Same framing as kHelloProc. The protected broker authenticates the
+  // Windows device operator and assigns Android shell; the fields grant no role.
+  kHelloOperator = 31,
+  // One protected child admission over an authenticated pipe. Source is
+  // a Windows process handle in the admitted parent's handle table.
+  // -> {magic, version, source (u64)}; <- {status}
+  kEnrollChild = 32,
+  // Protected regular-file record locks. Requests refer only to a handle in
+  // the pipe sender's table. The broker derives process and file identities.
+  // -> {magic, version, file_handle:u64, command:i32, flock fields}; <- {-errno or 0[, flock fields]}
+  kFileRecordLock = 33,
+  // -> {magic, version, file_handle:u64}; <- {-errno or 0}. After the client
+  // closes its temporary pin, it sends {1:u32} and receives the commit status.
+  kFileRecordClose = 15,
+  // Protected playback. Each request carries {magic, version, stream, interval}.
+  // Each reply carries {status, payload:u64}. The payload is a section handle
+  // in the sender's process, an activity bit, or a device-unique session ID.
+  kAudioPlaybackPublish = 17,
+  kAudioPlaybackQuery = 18,
+  kAudioPlaybackSession = 19,
+  // Audio request framing, with the writable flag in the stream field.
+  kAudioDeviceControls = 20,
+  // Open a bounded protected WASAPI render connection. The payload is a
+  // version and a UTF-16 label, followed by the audio_render protocol.
+  kAudioRender = 21,
+  // Starts a host capture lane or asks for real input endpoint availability.
+  kAudioCapture = 22,
+  // Private metadata or capture connection backed by the Windows camera.
+  kCamera = 23,
+  // Authenticated worker for Windows file drops.
+  kDropWorker = 24,
+  // -> {magic, version}; <- {status[, available, total, free (u64 bytes)]}.
+  // The host chooses the Android data volume; the sender supplies no path.
+  kAndroidDataCapacity = 25,
+  // Reopen an already held directory-list capability; no guest path input.
+  kReopenDirectory = 27,
+  kInstalledMedia = 28,
+  // Numeric PC-loopback TCP connect. The host retains its socket; only framed
+  // byte/half-close traffic crosses the authenticated pipe.
+  kLoopbackConnect = 29,
+  // Conservative same-installation native listener namespace preflight.
+  kLoopbackNamespace = 30,
+  // Private SystemServer only: installs its real capture-policy pipe. The
+  // source handle is duplicated from that exact authenticated process.
+  kAttachCapturePolicy = 34,
+  kCreateLocalPair = 35,
+  kResolveName = 36,
+  kDesktopFilesystem = 37,
+  kRawDns = 38,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,
@@ -179,7 +246,7 @@ enum Op : uint32_t {
   // The caller retries EAGAIN with the same captured descriptor references;
   // it never replays a request after an unknown/lost reply.
   // -> {socket, section, gate, limit (u64), flags, uid, gid, count (u32),
-  //     count x {handle, metadata, shared_handle (u64), kind (u32)},
+  //     count x {handle, metadata, shared_handle (u64), kind (u32), gate (u64)},
   //     payload length (u32), payload bytes}; <- {status (s32), result (s64)}
   kSocketSend = 23,
   // One managed native read and descriptor claim; positions commit before
@@ -188,7 +255,7 @@ enum Op : uint32_t {
   // -> {socket, section, gate (u64), flags, capacity (u32)};
   // <- {status (s32), result (s64), flags (u32), pid (s32), uid, gid (u32),
   //     delivery (u64), count (u32), count x {handle, metadata, shared_handle
-  //     (u64), kind (u32)}, payload length (u32), payload bytes}
+  //     (u64), kind (u32), gate (u64)}, payload length (u32), payload bytes}
   kSocketRecv = 24,
   // Managed shutdown participates in the broker's record/byte ordering gate;
   // seqpacket END/reset state and committed tails are process-independent.
@@ -212,7 +279,7 @@ enum Op : uint32_t {
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 11;  // bind/listen distinguish uncommitted gate contention
+constexpr uint32_t kRightsVersion = 12;  // exact pipe synchronization capabilities; bind/listen distinguish uncommitted gate contention
 // Only kSocketBind/kSocketListen/kSocketShutdown return this positive status. It
 // proves no native operation started, so the caller can retry the exact pinned
 // request. Negative Linux errno, especially EAGAIN, never carries that proof.
@@ -234,9 +301,9 @@ constexpr uint32_t kHiddenNameDigits = 24;
 // else 1 + the lowest position of the groups that wait. Only the broker
 // writes it; a read asks the broker only once it has read past such a
 // position.
-// Both sections are named for the rights version (v11), so that a process of
+// Both sections are named for the rights version (v12), so that a process of
 // another version never reads this broker's doorbell or positions as its own.
-constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v11-";
+constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v12-";
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
 // kRightsSlots StreamPositions, one per stream connection end, by its slot:
 // the bytes written into the connection from that end, and the bytes read
@@ -247,7 +314,7 @@ constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v1
 // The collector sets `retired` after positive capability reachability proof.
 // Positions reset only when the retired connection generation releases both
 // slots, including its protocol owners and in-flight operation capabilities.
-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v11-";
+constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v12-";
 struct StreamPositions {
   uint64_t sent;
   uint64_t received;
@@ -263,6 +330,7 @@ constexpr uint32_t kSocketIoBoundary = 1u << 16;
 
 // The pipe name of a device: \\.\pipe\gesher-binder-<device>.
 constexpr const wchar_t kPipePrefix[] = L"\\\\.\\pipe\\gesher-binder-";
+constexpr const wchar_t kStandaloneRecordPipe[] = L"\\\\.\\pipe\\gesher-binder-standalone-record-";
 // What a client asks of the device's pipe: GENERIC_READ | FILE_WRITE_DATA |
 // FILE_WRITE_ATTRIBUTES. Not GENERIC_WRITE: for a pipe its FILE_APPEND_DATA is
 // FILE_CREATE_PIPE_INSTANCE, which binderd grants AppContainer clients no more

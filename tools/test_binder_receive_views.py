@@ -50,9 +50,12 @@ def main() -> int:
     print("Binder wire SHA256 " + hashlib.sha256(wire).hexdigest(), flush=True)
     if descriptions is not None:
         print("Binder FD descriptions SHA256 " + hashlib.sha256(descriptions).hexdigest(), flush=True)
-    text = source.decode("utf-8")
-    internal = read("compat/posix/src/internal.h").decode("utf-8")
-    state = read("compat/posix/src/socket_state.cc").decode("utf-8") if "SocketCapabilityOwner" in text else ""
+    # Keep the byte-exact source receipt above; extraction markers use logical
+    # lines on both LF CI checkouts and ordinary CRLF Windows checkouts.
+    text = source.decode("utf-8").replace("\r\n", "\n")
+    internal = read("compat/posix/src/internal.h").decode("utf-8").replace("\r\n", "\n")
+    state = (read("compat/posix/src/socket_state.cc").decode("utf-8").replace("\r\n", "\n")
+             if "SocketCapabilityOwner" in text else "")
     substitutions = {
         "@CAPABILITY_OWNER_DECL@": section(internal, "class SocketCapabilityOwner {", "// A pinned transfer owns")
             if state else "",
@@ -62,6 +65,7 @@ def main() -> int:
         "@SOCKET_DESCRIPTIONS@": str(int(b"kSocketFileDescription" in wire)),
         "@SOCKET_CAPABILITIES@": str(int(b"CaptureSocketTransfer" in source)),
         "@NATIVE_FENCES@": str(int(b"kNativeFenceFileDescription" in wire)),
+        "@APPLICATION_SHARED_MEMORY@": str(int(b"kApplicationSharedMemoryDescription" in wire)),
         "@PIPE@": section(text, "bool ReadExact(HANDLE pipe,", "std::wstring PipeName() {"),
         "@ALLOCATION@": section(text, "struct Allocation {", "std::mutex files_mutex;"),
         "@FD@": section(text, "template <typename F>\nvoid ForEachFdObject", "// The uid the driver gives"),

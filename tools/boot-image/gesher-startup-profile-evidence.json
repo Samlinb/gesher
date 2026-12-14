@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "purpose": "Observed production boot-method profile input; performance remains gated by full CI",
+  "repository": "palmoni5/gesher",
+  "run_id": 47327636749,
+  "source": "96302c801bd238162d35529d4880e42d315dc24c",
+  "workflow_head": "10c61bd64074792d2521d2fad30e9c2eb607876d",
+  "jobs": {
+    "windows-2022": 145036449346,
+    "windows-2025": 145036449365
+  },
+  "aosp_tag": "android-16.0.0_r4",
+  "aosp_profiles": {
+    "art-boot-image-profile.txt": "caff02dee4b6d3514b384bfa2251d01c1a8852cfbfd765fecebcaa1adb3e95fb",
+    "framework-boot-image-profile.txt": "8eea02fdc513dbfee9fd9b923cf1d6d204169ed8810ca662be0c09dd1192fbd9"
+  },
+  "method_count": 640,
+  "declaring_class_count": 88,
+  "additions_sha256": "e2d737685b54a847fa8710c76785eb55c7a0dd87f0a45dbd3bc94b9ded59bdb4",
+  "selection": "Exact method intersection of both ART boot-saver dumps, absent from pinned AOSP inputs and previous supplement; only shared H/S/P flags, plus absent declaring classes; no Gesher or APK classes",
+  "collector": "tests/windows/tracks/64-aot3-boot-profile.ps1",
+  "unchanged_gate": "tests/windows/tracks/61-aot2.ps1"
+}

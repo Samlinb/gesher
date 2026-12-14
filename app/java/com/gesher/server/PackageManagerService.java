@@ -55,7 +55,8 @@ public final class PackageManagerService extends IPackageManager.Default {
     private volatile VisibilitySnapshot mVisibilitySnapshot; // metadata, never decisions
     private PackageEnabledStore mEnabledStore; // guarded by this; snapshot reads are immutable
     private final boolean mTransientEnabled;
-    private final PermissionPolicy mPermissions = new PermissionPolicy(this);
+    private final boolean mCohost;
+    private final PermissionPolicy mPermissions;
     /** Windows' mailto/tel/sms/geo handlers (WindowsUriHandlers), present only when registered. */
     private final WindowsUriHandlers mUriHandlers = new WindowsUriHandlers(WindowsHost::hasUrlHandler);
     private final Executor mPackageEventExecutor = Executors.newSingleThreadExecutor(task -> {
@@ -103,17 +104,21 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (original == null || mPackages.get(original.packageName) != original
                 || mRemoving.containsKey(original.packageName)) throw new SecurityException("Package removal already pending or changed");
         Map<String, ApkPackage> next = new LinkedHashMap<>(mRemoving);
-        next.put(original.packageName, original); mRemoving = next;
-        mVisibilitySnapshot = null;
+        next.put(original.packageName, original);
+        revokePackageResourceIndex(original.packageName);
+        try { mRemoving = next; mVisibilitySnapshot = null; }
+        finally { publishPackageResourceIndexes(); }
     }
     void endPackageRemoval(ApkPackage original) {
         boolean restored;
         synchronized (this) {
             if (mRemoving.get(original.packageName) != original) return;
             Map<String, ApkPackage> next = new LinkedHashMap<>(mRemoving);
-            next.remove(original.packageName); mRemoving = next;
-            mVisibilitySnapshot = null;
-            restored = mPermissions.finishPackageRemoval(original);
+            next.remove(original.packageName);
+            try {
+                mRemoving = next; mVisibilitySnapshot = null;
+                restored = mPermissions.finishPackageRemoval(original);
+            } finally { publishPackageResourceIndexes(); }
         }
         if (restored) mPermissions.packageRemovalRestored(original);
     }
@@ -122,11 +127,12 @@ public final class PackageManagerService extends IPackageManager.Default {
         List<ApkPackage> restored = new ArrayList<>();
         synchronized (this) {
             List<ApkPackage> previous = new ArrayList<>(mRemoving.values());
-            mRemoving = new LinkedHashMap<>();
-            mVisibilitySnapshot = null;
-            for (ApkPackage original : previous) {
-                if (mPermissions.finishPackageRemoval(original)) restored.add(original);
-            }
+            try {
+                mRemoving = new LinkedHashMap<>(); mVisibilitySnapshot = null;
+                for (ApkPackage original : previous) {
+                    if (mPermissions.finishPackageRemoval(original)) restored.add(original);
+                }
+            } finally { publishPackageResourceIndexes(); }
         }
         for (ApkPackage original : restored) mPermissions.packageRemovalRestored(original);
     }
@@ -256,7 +262,13 @@ public final class PackageManagerService extends IPackageManager.Default {
     }
 
     PackageManagerService(Collection<ApkPackage> packages, boolean persistentEnabled) {
+        this(packages, persistentEnabled, false);
+    }
+
+    PackageManagerService(Collection<ApkPackage> packages, boolean persistentEnabled, boolean cohost) {
         mTransientEnabled = !persistentEnabled;
+        mCohost = cohost;
+        mPermissions = new PermissionPolicy(this, cohost);
         Map<String, ApkPackage> map = new LinkedHashMap<>();
         for (ApkPackage p : packages) {
             if (ContactsProviderSupport.hasBuiltInConflict(p)) {
@@ -266,14 +278,21 @@ public final class PackageManagerService extends IPackageManager.Default {
             }
             if (map.put(p.packageName, p) != null) throw new IllegalArgumentException("Duplicate installed package");
         }
-        try (PackageUids.Admission identity = PackageUids.prepare(map.values(), List.of())) {
-            identity.commit();
+        if (cohost) {
             publishPackages(map);
             enabledStore();
-            identity.accept();
+        } else {
+            try (PackageUids.Admission identity = PackageUids.prepare(map.values(), List.of())) {
+                identity.commit();
+                publishPackages(map);
+                enabledStore();
+                identity.accept();
+            }
         }
         mPermissions.initializePackages();
     }
+
+    boolean isCohost() { return mCohost; }
 
     private synchronized PackageEnabledStore enabledStore() {
         if (mEnabledStore == null) {
@@ -446,13 +465,16 @@ public final class PackageManagerService extends IPackageManager.Default {
 
     /** Called under this monitor, or before the constructor publishes this service. */
     private void publishPackages(Map<String, ApkPackage> packages) {
-        mPackages = packages;
-        // Retire references to removed/replaced code even if no provider or
-        // permission query follows.
-        mProviderAuthorityIndex = null;
-        mIntentPackageIndex = null;
-        mVisibilitySnapshot = null;
-        mPermissions.invalidatePackageIndex();
+        revokeChangedPackageResources(packages);
+        try {
+            mPackages = packages;
+            // Retire references to removed/replaced code even if no provider or
+            // permission query follows.
+            mProviderAuthorityIndex = null;
+            mIntentPackageIndex = null;
+            mVisibilitySnapshot = null;
+            mPermissions.invalidatePackageIndex();
+        } finally { publishPackageResourceIndexes(); }
     }
 
     /** Candidates only; callers keep the publication monitor through actual matching. */
@@ -1264,6 +1286,7 @@ public final class PackageManagerService extends IPackageManager.Default {
      * WindowsLocation#hasGnssReceiver}). Google Play filters
      * on these (a RECORD_AUDIO or location permission implies the feature unless the app
      * marks it not required), so an absent one hides an app the device can run.
+     * FEATURE_SECURE_LOCK_SCREEN follows Windows Hello ({@link #addSecureLockScreenFeature}).
      * The rest (docs/system-features.md lists every SDK feature and why it is or is not
      * here) follow what Windows has when the system server starts: FEATURE_WEBVIEW with a
      * WebView2 Runtime behind android.webkit.WebView ({@link #addWebViewFeature}),
@@ -1312,6 +1335,11 @@ public final class PackageManagerService extends IPackageManager.Default {
         }
         addLocationFeatures(FEATURES, WindowsLocation.hasGnssReceiver());
         try {
+            addSecureLockScreenFeature(FEATURES, DeviceCredential.system().supported());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no verifier to report.
+        }
+        try {
             addPrintingFeature(FEATURES, PrintManagerService.supported());
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no printing to report.
@@ -1341,6 +1369,17 @@ public final class PackageManagerService extends IPackageManager.Default {
         addWifiFeature(FEATURES, com.gesher.net.WindowsWifi.hardware());
         // ro.opengles.version, set before app processes start (they may read it).
         glEsVersion();
+    }
+
+    /**
+     * FEATURE_SECURE_LOCK_SCREEN when Windows has a credential verifier Gesher can use
+     * (Windows Hello on build 22000 or later, set up by the user or not), decided once
+     * when the system server starts ({@link DeviceCredential#supported}, ADR 0091).
+     */
+    static void addSecureLockScreenFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
+            boolean supported) {
+        if (supported) addFeature(features, PackageManager.FEATURE_SECURE_LOCK_SCREEN);
     }
 
     /**
@@ -2268,10 +2307,52 @@ public final class PackageManagerService extends IPackageManager.Default {
     private volatile CallerIdentity mInstallSourceCallers;
     private volatile ActivityTaskManagerService mInstallSourceAtm;
     private volatile Installer mInstallSourceStorage;
+    private volatile PackageResourceAccess mResourceAccess;
 
     void attachInstallSourceCallers(ActivityTaskManagerService atm) {
         mInstallSourceAtm = atm;
         mInstallSourceCallers = new CallerIdentity(this, atm);
+        synchronized (this) {
+            if (mResourceAccess == null && SystemServer.isProtectedDevice()) {
+                try { mResourceAccess = new PackageResourceAccess(this); }
+                catch (Exception failure) {
+                    throw new IllegalStateException("Cannot initialize private package resource policy", failure);
+                }
+            }
+        }
+    }
+
+    private static RuntimeException resourceFailure(Exception failure) {
+        return failure instanceof RuntimeException runtime ? runtime
+                : new IllegalStateException("Cannot publish package resource access", failure);
+    }
+    private void revokeChangedPackageResources(Map<String, ApkPackage> next) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.revokeChanged(next); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    private void revokePackageResourceIndex(String packageName) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.revoke(packageName); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    private void publishPackageResourceIndexes() {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.publishCurrent(); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    synchronized void preparePackageResources(ApkPackage pkg) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.prepare(pkg); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    /** The widget service holds PM through validating and committing this binding. */
+    synchronized boolean validateWidgetBinding(String host, String owner, ApkPackage source, String receiver) {
+        ApkPackage reader = get(host);
+        return reader != null && source != null && get(source.packageName) == source
+                && java.util.Objects.equals(owner, reader.enabledStateOwner())
+                && !isRemovalPending(host) && !isRemovalPending(source.packageName)
+                && source.componentEnabled(receiver, ApkPackage.ComponentKind.RECEIVER);
     }
 
     synchronized void attachInstallSourceStorage(Installer installer) {

@@ -60,6 +60,7 @@ public final class AccountClientRemovalProbe {
     public static void main(String[] args) throws Exception {
         require(args.length >= 1, "Pass a fixture stage for the account removal probe");
         System.loadLibrary("android_runtime");
+        args = FixtureProtectedOperator.prepare(args);
         IPackageManager pm = IPackageManager.Stub.asInterface(ServiceManager.getService("package"));
         IAccountManager accounts = IAccountManager.Stub.asInterface(ServiceManager.getService("account"));
         require(pm != null && accounts != null, "A genuine running SystemServer is required");

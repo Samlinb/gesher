@@ -14,6 +14,8 @@
 #include <windows.h>
 #include <ole2.h>
 #include <oleauto.h>
+#include <oleacc.h>
+#include <servprov.h>
 #include <uiautomation.h>
 
 #include <chrono>
@@ -44,7 +46,9 @@ std::atomic<const char*> g_phase{"starting"};
 
 DWORD WINAPI UiaMain(void*) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  const CLSID clsid = {0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
+  // Gesher requires Windows 10. Use its modern proxy providers rather than
+  // CUIAutomation's compatibility proxies for pre-Windows-8 controls.
+  const CLSID clsid = {0xe22ad333, 0xb25f, 0x460c, {0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9}};
   CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
                    reinterpret_cast<void**>(&g_uia));
   while (true) {
@@ -167,22 +171,127 @@ bool CachedBool(IUIAutomationElement* e, PROPERTYID id) {
   return on;
 }
 
-int CachedInt(IUIAutomationElement* e, PROPERTYID id, int fallback) {
+struct CachedObservation {
+  HRESULT status = E_PENDING;
+  VARTYPE type = VT_EMPTY;
+};
+
+int CachedInt(IUIAutomationElement* e, PROPERTYID id, int fallback,
+              CachedObservation* observation = nullptr) {
   VARIANT v;
   VariantInit(&v);
   int out = fallback;
-  if (SUCCEEDED(e->GetCachedPropertyValue(id, &v)) && v.vt == VT_I4) out = v.lVal;
+  const HRESULT status = e->GetCachedPropertyValue(id, &v);
+  if (observation != nullptr) *observation = {status, v.vt};
+  if (SUCCEEDED(status) && v.vt == VT_I4) out = v.lVal;
   VariantClear(&v);
   return out;
 }
 
-std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id) {
+std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id,
+                          CachedObservation* observation = nullptr) {
   VARIANT v;
   VariantInit(&v);
   std::wstring out;
-  if (SUCCEEDED(e->GetCachedPropertyValue(id, &v)) && v.vt == VT_BSTR) out = Clean(v.bstrVal);
+  const HRESULT status = e->GetCachedPropertyValue(id, &v);
+  if (observation != nullptr) *observation = {status, v.vt};
+  if (SUCCEEDED(status) && v.vt == VT_BSTR) out = Clean(v.bstrVal);
   VariantClear(&v);
   return out;
+}
+
+// A lowbox UIA client can be routed through the MSAA proxy even when the
+// original server also implements UIA. Read the *same* native object's extra
+// semantics; never infer roles from its text or generic MSAA control type.
+// QueryService(IAccessible, ...) is Chromium's native interface service.
+// Child-ID objects must not accidentally acquire their parent's heading role.
+bool NativeHeading(IUIAutomationElement* element, std::wstring* name) {
+  static unsigned receipts = 0;  // The UIA thread only; no page content.
+  const auto unavailable = [&](const char* phase, HRESULT status, int child = -1) {
+    if (receipts++ < 64) std::fprintf(stderr,
+        "gesher-a11y: native semantics unavailable pid=%lu phase=%s hr=0x%08x child=%d\n",
+        GetCurrentProcessId(), phase, static_cast<unsigned>(status), child);
+    return false;
+  };
+  IUIAutomationLegacyIAccessiblePattern* raw_pattern = nullptr;
+  HRESULT status = element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
+      __uuidof(IUIAutomationLegacyIAccessiblePattern), reinterpret_cast<void**>(&raw_pattern));
+  UiaPtr<IUIAutomationLegacyIAccessiblePattern> pattern(raw_pattern);
+  if (FAILED(status) || !pattern) return unavailable("legacy-pattern", status);
+  int child = -1;
+  status = pattern->get_CurrentChildId(&child);
+  if (FAILED(status)) return unavailable("legacy-child", status, child);
+  IAccessible* raw_accessible = nullptr;
+  status = pattern->GetIAccessible(&raw_accessible);
+  UiaPtr<IAccessible> accessible(raw_accessible);
+  if (FAILED(status) || !accessible) return unavailable("legacy-accessible", status, child);
+  if (child != CHILDID_SELF) {
+    VARIANT id;
+    VariantInit(&id);
+    id.vt = VT_I4;
+    id.lVal = child;
+    IDispatch* raw_child = nullptr;
+    status = accessible->get_accChild(id, &raw_child);
+    UiaPtr<IDispatch> dispatch(raw_child);
+    if (FAILED(status) || !dispatch) return unavailable("legacy-child-object", status, child);
+    raw_accessible = nullptr;
+    status = dispatch->QueryInterface(__uuidof(IAccessible), reinterpret_cast<void**>(&raw_accessible));
+    accessible.reset(raw_accessible);
+    if (FAILED(status) || !accessible) return unavailable("legacy-child-accessible", status, child);
+  }
+  IRawElementProviderSimple* raw_provider = nullptr;
+  status = accessible->QueryInterface(__uuidof(IRawElementProviderSimple), reinterpret_cast<void**>(&raw_provider));
+  UiaPtr<IRawElementProviderSimple> provider(raw_provider);
+  if (FAILED(status) || !provider) {
+    IServiceProvider* raw_services = nullptr;
+    status = accessible->QueryInterface(__uuidof(IServiceProvider), reinterpret_cast<void**>(&raw_services));
+    UiaPtr<IServiceProvider> services(raw_services);
+    if (SUCCEEDED(status) && services) {
+      raw_provider = nullptr;
+      status = services->QueryService(__uuidof(IAccessible), __uuidof(IRawElementProviderSimple),
+          reinterpret_cast<void**>(&raw_provider));
+      provider.reset(raw_provider);
+    }
+  }
+  bool heading = false;
+  HRESULT heading_status = E_PENDING, aria_status = E_PENDING;
+  if (SUCCEEDED(status) && provider) {
+    VARIANT value;
+    VariantInit(&value);
+    heading_status = provider->GetPropertyValue(UIA_HeadingLevelPropertyId, &value);
+    heading = SUCCEEDED(heading_status) && value.vt == VT_I4 && value.lVal >= 80051 && value.lVal <= 80059;
+    VariantClear(&value);
+    if (!heading) {
+      VariantInit(&value);
+      aria_status = provider->GetPropertyValue(UIA_AriaRolePropertyId, &value);
+      heading = SUCCEEDED(aria_status) && value.vt == VT_BSTR && Clean(value.bstrVal) == L"heading";
+      VariantClear(&value);
+    }
+    if (heading) {
+      VariantInit(&value);
+      if (SUCCEEDED(provider->GetPropertyValue(UIA_NamePropertyId, &value)) && value.vt == VT_BSTR) {
+        *name = Clean(value.bstrVal);
+      }
+      VariantClear(&value);
+    }
+  }
+  if (receipts++ < 64) std::fprintf(stderr,
+      "gesher-a11y: native semantics pid=%lu query-hr=0x%08x heading-hr=0x%08x aria-hr=0x%08x heading=%d name-length=%llu\n",
+      GetCurrentProcessId(), static_cast<unsigned>(status), static_cast<unsigned>(heading_status),
+      static_cast<unsigned>(aria_status), heading, static_cast<unsigned long long>(name->size()));
+  return heading;
+}
+
+bool DiagnosticAsciiMatch(const std::wstring& text, const wchar_t* word, bool contains = false) {
+  const size_t size = std::char_traits<wchar_t>::length(word);
+  if (text.size() < size || (!contains && text.size() != size)) return false;
+  const auto lower = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c; };
+  for (size_t at = 0; at <= (contains ? text.size() - size : 0); ++at) {
+    size_t i = 0;
+    while (i < size && lower(text[at + i]) == lower(word[i])) ++i;
+    if (i == size) return true;
+  }
+  return false;
 }
 
 // Node flags, as uia_bridge.cc's (and UiaClient.java's).
@@ -224,6 +333,7 @@ struct PendingSnapshot {
 };
 
 std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
+  static unsigned diagnostic_count = 0;  // Only accessed on the UIA thread.
   g_phase.store("snapshot setup");
   auto failed = [hwnd](HRESULT hr) {
     std::fprintf(stderr, "gesher-a11y: UIA snapshot of %p failed at %s (0x%08x)\n",
@@ -249,7 +359,8 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
       UIA_IsTogglePatternAvailablePropertyId, UIA_ToggleToggleStatePropertyId,
       UIA_IsValuePatternAvailablePropertyId, UIA_ValueValuePropertyId,
       UIA_ValueIsReadOnlyPropertyId, UIA_HeadingLevelPropertyId,
-      UIA_AriaRolePropertyId,
+      UIA_AriaRolePropertyId, UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+      UIA_LegacyIAccessibleRolePropertyId,
       UIA_IsScrollPatternAvailablePropertyId, UIA_SelectionItemIsSelectedPropertyId,
   };
   g_phase.store("AddProperty");
@@ -257,9 +368,24 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     hr = cache->AddProperty(p);
     if (FAILED(hr)) return failed(hr);
   }
+  // These diagnostics distinguish native UIA, MSAA proxies and our Android
+  // bridge. Their strings never leave this function. Once the finite receipt
+  // budget is spent, stop requesting these additional cached properties.
+  bool provider_diagnostics = diagnostic_count < 64;
+  HRESULT provider_cache_status = S_OK;
+  if (provider_diagnostics) {
+    for (PROPERTYID p : {UIA_FrameworkIdPropertyId, UIA_ProviderDescriptionPropertyId,
+                        UIA_ProcessIdPropertyId, UIA_NativeWindowHandlePropertyId}) {
+      provider_cache_status = cache->AddProperty(p);
+      if (FAILED(provider_cache_status)) { provider_diagnostics = false; break; }
+    }
+  }
   IUIAutomationTreeWalker* raw_walker = nullptr;
-  g_phase.store("get_ControlViewWalker");
-  hr = g_uia->get_ControlViewWalker(&raw_walker);
+  // Android's virtual tree includes static content as well as interactive
+  // controls. Preserve native provider nodes that the control-view filter can
+  // remove; the existing node/depth/query bounds still apply to the full tree.
+  g_phase.store("get_RawViewWalker");
+  hr = g_uia->get_RawViewWalker(&raw_walker);
   UiaPtr<IUIAutomationTreeWalker> walker(raw_walker);
   if (FAILED(hr) || walker == nullptr) return failed(FAILED(hr) ? hr : E_UNEXPECTED);
   IUIAutomationElement* raw_root = nullptr;
@@ -282,6 +408,7 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     stack.push_back({std::move(*it), -1, 0});
   }
   root.reset();
+  unsigned legacy_available = 0, legacy_grouping = 0, legacy_text = 0, legacy_unknown = 0, heading_nodes = 0;
   while (!stack.empty() && static_cast<int>(elements.size()) < max_nodes) {
     g_phase.store("element properties");
     Item item = std::move(stack.back());
@@ -290,11 +417,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     int id = static_cast<int>(elements.size());
     elements.push_back(std::move(item.element));
     BSTR name = nullptr;
-    e->get_CachedName(&name);
+    const HRESULT name_status = e->get_CachedName(&name);
     RECT r = {0, 0, 0, 0};
     e->get_CachedBoundingRectangle(&r);
     int type = 0;
-    e->get_CachedControlType(&type);
+    const HRESULT type_status = e->get_CachedControlType(&type);
     uint32_t flags = 0;
     if (CachedBool(e, UIA_IsEnabledPropertyId)) flags |= kEnabled;
     if (CachedBool(e, UIA_IsKeyboardFocusablePropertyId)) flags |= kFocusable;
@@ -312,15 +439,75 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     // HeadingLevel_None is 80050 (not in mingw-w64's header).
     // Chromium exposed ARIA heading roles before implementing HeadingLevel
     // (older WebView2 runtimes, including 131, have no heading-level value).
-    int heading_level = CachedInt(e, UIA_HeadingLevelPropertyId, 80050);
-    if ((heading_level >= 80051 && heading_level <= 80059) ||
-        CachedString(e, UIA_AriaRolePropertyId) == L"heading") {
+    CachedObservation heading_observation, aria_observation;
+    int heading_level = CachedInt(e, UIA_HeadingLevelPropertyId, 80050, &heading_observation);
+    std::wstring aria_role;
+    bool heading = heading_level >= 80051 && heading_level <= 80059;
+    if (!heading) {
+      // Preserve the existing short circuit: no ARIA query when HeadingLevel
+      // already identifies the element as a heading.
+      aria_role = CachedString(e, UIA_AriaRolePropertyId, &aria_observation);
+      heading = aria_role == L"heading";
+    }
+    std::wstring native_heading_name;
+    // Chromium maps a heading to MSAA grouping, which alone is not evidence
+    // of a heading. Only its native provider's actual role/level can add it.
+    const bool has_legacy = CachedBool(e, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+    const int legacy_role = CachedInt(e, UIA_LegacyIAccessibleRolePropertyId, 0);
+    legacy_available += has_legacy;
+    legacy_grouping += legacy_role == ROLE_SYSTEM_GROUPING;
+    legacy_text += legacy_role == 0x29;  // ROLE_SYSTEM_TEXT.
+    legacy_unknown += legacy_role == 0;
+    // MSAA proxies need not retain the provider's native grouping role. Ask
+    // the exact accessible object for heading metadata rather than guessing
+    // its semantics from the proxy's control/legacy role or displayed text.
+    if (!heading && has_legacy && (type == UIA_PaneControlTypeId || type == UIA_GroupControlTypeId ||
+        type == UIA_TextControlTypeId || type == UIA_HeaderControlTypeId)) {
+      heading = NativeHeading(e, &native_heading_name);
+    }
+    heading_nodes += heading;
+    if (heading) {
       flags |= kHeading;
+    }
+    // A missing property and a failing provider currently share the same
+    // fallback. Valid control types can also omit heading metadata. Record
+    // only bounded scalar receipts; never export page text, names, values,
+    // roles or URLs. Provider-route fields are additional cached observations,
+    // never inputs to node selection, Android metadata or actions.
+    if (diagnostic_count < 64) {
+      ++diagnostic_count;
+      CachedObservation framework_observation, provider_observation, pid_observation, window_observation;
+      std::wstring framework, provider;
+      int provider_pid = 0, provider_window = 0;
+      if (provider_diagnostics) {
+        framework = CachedString(e, UIA_FrameworkIdPropertyId, &framework_observation);
+        provider = CachedString(e, UIA_ProviderDescriptionPropertyId, &provider_observation);
+        provider_pid = CachedInt(e, UIA_ProcessIdPropertyId, 0, &pid_observation);
+        provider_window = CachedInt(e, UIA_NativeWindowHandlePropertyId, 0, &window_observation);
+      }
+      std::fprintf(stderr,
+          "gesher-a11y: cached-property receipt pid=%lu node=%d parent=%d control=%d name-length=%u name-hr=0x%08x control-hr=0x%08x heading-hr=0x%08x heading-vt=%u heading-level=%d aria-hr=0x%08x aria-vt=%u aria-length=%llu is-heading=%d\n",
+          GetCurrentProcessId(), id, item.parent, type, name ? SysStringLen(name) : 0,
+          static_cast<unsigned>(name_status), static_cast<unsigned>(type_status),
+          static_cast<unsigned>(heading_observation.status), static_cast<unsigned>(heading_observation.type),
+          heading_level, static_cast<unsigned>(aria_observation.status),
+          static_cast<unsigned>(aria_observation.type), static_cast<unsigned long long>(aria_role.size()), heading);
+      std::fprintf(stderr,
+          "gesher-a11y: provider-route receipt pid=%lu node=%d cached=%d cache-hr=0x%08x chrome=%d android=%d win32=%d msaa=%d proxy=%d server=%d provider-pid=%u provider-hwnd=0x%08x framework-hr=0x%08x framework-vt=%u provider-hr=0x%08x provider-vt=%u pid-hr=0x%08x pid-vt=%u hwnd-hr=0x%08x hwnd-vt=%u\n",
+          GetCurrentProcessId(), id, provider_diagnostics, static_cast<unsigned>(provider_cache_status),
+          DiagnosticAsciiMatch(framework, L"Chrome"), DiagnosticAsciiMatch(framework, L"Android"),
+          DiagnosticAsciiMatch(framework, L"Win32"), DiagnosticAsciiMatch(provider, L"MSAA", true),
+          DiagnosticAsciiMatch(provider, L"Proxy", true), DiagnosticAsciiMatch(provider, L"Server", true),
+          static_cast<unsigned>(provider_pid), static_cast<unsigned>(provider_window),
+          static_cast<unsigned>(framework_observation.status), static_cast<unsigned>(framework_observation.type),
+          static_cast<unsigned>(provider_observation.status), static_cast<unsigned>(provider_observation.type),
+          static_cast<unsigned>(pid_observation.status), static_cast<unsigned>(pid_observation.type),
+          static_cast<unsigned>(window_observation.status), static_cast<unsigned>(window_observation.type));
     }
     if (CachedBool(e, UIA_SelectionItemIsSelectedPropertyId)) flags |= kSelected;
     std::wstring v = value ? CachedString(e, UIA_ValueValuePropertyId) : std::wstring();
     out += std::to_wstring(id) + L"\t" + std::to_wstring(item.parent) + L"\t" +
-           std::to_wstring(type) + L"\t" + Clean(name) + L"\t" + v + L"\t" +
+           std::to_wstring(type) + L"\t" + (native_heading_name.empty() ? Clean(name) : native_heading_name) + L"\t" + v + L"\t" +
            std::to_wstring(r.left) + L" " + std::to_wstring(r.top) + L" " +
            std::to_wstring(r.right) + L" " + std::to_wstring(r.bottom) + L"\t" +
            std::to_wstring(flags) + L"\t" + CachedString(e, UIA_AutomationIdPropertyId) + L"\t" +
@@ -336,6 +523,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     }
   }
   g_phase.store("idle");
+  static unsigned shape_receipts = 0;
+  if (shape_receipts++ < 64) std::fprintf(stderr,
+      "gesher-a11y: snapshot semantics pid=%lu hwnd=%p nodes=%llu legacy-available=%u legacy-grouping=%u legacy-text=%u legacy-unknown=%u headings=%u\n",
+      GetCurrentProcessId(), static_cast<void*>(hwnd), static_cast<unsigned long long>(elements.size()),
+      legacy_available, legacy_grouping, legacy_text, legacy_unknown, heading_nodes);
   return snapshot;
 }
 

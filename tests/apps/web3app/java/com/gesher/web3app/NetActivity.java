@@ -93,7 +93,7 @@ public class NetActivity extends Activity {
                 Web3.log("net PendingIntent request: " + (network.await(20, TimeUnit.SECONDS)
                         ? got.get() : "not sent"));
                 cm.releaseNetworkRequest(pi);
-                if (!pac) binding(cm, nativeLibrary(getIntent()));
+                if (!pac) binding(cm, nativeLibrary(this, getIntent()));
                 String host = pac ? "pac-proxied.test" : "web3-proxied.test";
                 Web3.log("net http://" + host + "/net: " + get("http://" + host + "/net"));
                 if (pac) {
@@ -119,15 +119,36 @@ public class NetActivity extends Activity {
         if (!success) throw new AssertionError(message);
     }
 
-    static String nativeLibrary(Intent intent) {
-        String path = System.getenv("GESHER_WEB3_NATIVE");
-        // The existing device server inherits the first launcher's environment.
-        // Select an alternate ABI through the launch intent, not later env changes.
-        if (intent.getBooleanExtra("arm64Native", false)) {
-            path = new java.io.File(new java.io.File(path).getParentFile(),
-                    "web3_network_arm64.so").getPath();
+    static String nativeLibrary(Context context, Intent intent) throws Exception {
+        // Only the ABI selector survives from the standalone fixture environment.
+        // Native bytes always come from this app's packaged assets, never a host path.
+        String selection = System.getenv("GESHER_WEB3_NATIVE");
+        String basename = selection == null ? "" : selection.replace('\\', '/');
+        basename = basename.substring(basename.lastIndexOf('/') + 1);
+        boolean arm64 = intent.getBooleanExtra("arm64Native", false)
+                || basename.equals("web3_network_arm64.so");
+        String abi = arm64 ? "arm64-v8a" : "x86_64";
+        java.io.File library = java.io.File.createTempFile("web3-network-" + abi + "-",
+                ".so", context.getCodeCacheDir());
+        try {
+            try (InputStream input = context.getAssets().open(
+                        "gesher-web3-native/" + abi + "/web3_network.so");
+                    java.io.FileOutputStream output = new java.io.FileOutputStream(library)) {
+                byte[] buffer = new byte[16384];
+                int total = 0;
+                for (int read; (read = input.read(buffer)) != -1;) {
+                    total += read;
+                    if (total > 16 * 1024 * 1024) throw new java.io.IOException("native fixture asset exceeds bound");
+                    output.write(buffer, 0, read);
+                }
+                if (total == 0) throw new java.io.IOException("native fixture asset is empty");
+                output.getFD().sync();
+            }
+            return library.getAbsolutePath();
+        } catch (Exception failure) {
+            library.delete();
+            throw failure;
         }
-        return path;
     }
 
     static void binding(ConnectivityManager cm, String library) throws Exception {

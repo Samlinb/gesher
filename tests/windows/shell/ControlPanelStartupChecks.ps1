@@ -7,7 +7,8 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile([IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in 'Get-FileStamp', 'Get-StateStamp', 'Get-AppFilesStamp', 'Test-PanelMetadataVisible',
+foreach ($name in 'Sync-PrivateDesktopState', 'Get-PrivateDeviceStatus', 'Get-PublicAppStamp',
+        'Get-FileStamp', 'Get-StateStamp', 'Get-AppFilesStamp', 'Test-PanelMetadataVisible',
         'Request-PanelMetadataRefresh', 'Update-PanelMetadataWatch', 'Refresh-Dashboard',
         'Invoke-PanelMetadataVisibilityChanged', 'Invoke-PanelMetadataActivated', 'Invoke-LiveRefreshTick') {
     $definition = @($ast.FindAll({ param($node)
@@ -91,6 +92,10 @@ function Update-AppsView($installed, [hashtable] $ReadStamps = $null) {
 
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-startup-' + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $fixture 'profile'
+# This fixture exercises the ordinary on-disk profile, without a service client.
+$here = Join-Path $fixture 'absent-native-client'
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 $script:PackagesPath = Join-Path $root 'data/system/packages.list'
 $script:AppWindowsFile = Join-Path $root 'data/system/app-windows.properties'
 $script:ProxyFile = Join-Path $root 'data/system/proxy.properties'

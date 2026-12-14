@@ -112,6 +112,34 @@ class JvmToolsDownloadTest(unittest.TestCase):
         self.builder.jvm_tools()
         self.assertEqual(jar.read_bytes(), JAVA)
 
+    def test_both_rate_limited_origins_use_verified_mirror_and_cache(self):
+        self.builder.JVM_MAVEN_ORIGINS += (f'http://127.0.0.1:{self.server.server_port}/mirror',)
+        self.server.responses['/primary/javapoet'] = [(429, b'limited', 0)]
+        self.server.responses['/alternate/javapoet'] = [(429, b'limited', 0)]
+        self.server.responses['/mirror/javapoet'] = [(200, JAVA, 0)]
+        self.builder.jvm_tools()
+        self.builder.jvm_tools()
+        self.assertEqual(self.server.requests, ['/primary/javapoet'] * 4 +
+                         ['/alternate/javapoet'] * 4 + ['/mirror/javapoet', '/primary/guava'])
+        self.assertEqual((self.cache / 'javapoet.jar').read_bytes(), JAVA)
+        self.assertEqual((self.cache / 'guava.jar').read_bytes(), GUAVA)
+        self.assertEqual({item.name for item in self.cache.iterdir()},
+                         {'kotlinc', 'javapoet.jar', 'guava.jar'})
+
+    def test_mirror_wrong_bytes_never_replace_existing_cache(self):
+        self.builder.JVM_MAVEN_ORIGINS += (f'http://127.0.0.1:{self.server.server_port}/mirror',)
+        jar = self.cache / 'javapoet.jar'
+        jar.write_bytes(b'stale cache')
+        self.server.responses['/primary/javapoet'] = [(404, b'missing', 0)]
+        self.server.responses['/alternate/javapoet'] = [(404, b'missing', 0)]
+        self.server.responses['/mirror/javapoet'] = [(200, b'wrong mirror artifact', 0)]
+        with self.assertRaisesRegex(RuntimeError, 'SHA-256 mismatch'):
+            self.builder.jvm_tools()
+        self.assertEqual(self.server.requests,
+                         ['/primary/javapoet', '/alternate/javapoet', '/mirror/javapoet'])
+        self.assertEqual(jar.read_bytes(), b'stale cache')
+        self.assertEqual({item.name for item in self.cache.iterdir()}, {'kotlinc', jar.name})
+
     def test_continuous_rate_limit_is_bounded(self):
         self.server.responses['/primary/javapoet'] = [(429, b'limited', 0)]
         self.server.responses['/alternate/javapoet'] = [(404, b'missing', 0)]

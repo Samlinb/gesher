@@ -8,7 +8,8 @@ Add-Type -AssemblyName PresentationCore
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile([IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in 'Get-SeparateWindowApps','Get-InstalledApps','Get-FileStamp','Get-StateStamp','Get-AppFilesStamp',
+foreach ($name in 'Sync-PrivateDesktopState', 'Get-PrivateDeviceStatus', 'Get-PublicAppStamp',
+        'Get-SeparateWindowApps','Get-InstalledApps','Get-FileStamp','Get-StateStamp','Get-AppFilesStamp',
         'Update-AppsView', 'Update-AppsFilter','Test-PanelMetadataVisible','Request-PanelMetadataRefresh','Update-PanelMetadataWatch',
         'Refresh-Dashboard','Invoke-LiveRefreshTick',
         'ConvertTo-ProxyValue','Read-ProxyProperties','ConvertFrom-PropertiesEscapes','Get-ProxySettings','Get-ProxyDisplayText') {
@@ -59,6 +60,9 @@ function Recover-Visible {
 
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('panel-recovery-' + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $fixture 'runtime'
+$here = Join-Path $fixture 'absent-native-client'
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 $packages = Join-Path $root 'data/system/packages.list'
 $shortcut = Join-Path $root 'data/data/fixture.app/gesher-shell/shortcut.properties'
 $conventional = Join-Path $root 'data/data/fixture.app/gesher-shell/icon.ico'

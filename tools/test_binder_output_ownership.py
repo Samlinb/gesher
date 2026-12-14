@@ -5,8 +5,12 @@
 Linux uses real local byte-stream sockets and self-process descriptor duplication
 at an explicit Windows I/O boundary. Windows uses actual byte-mode named pipes
 and handle duplication. Neither path replaces Binder parsing/ownership/results.
-The AppContainer hello/admission path is outside this component; its one global
-flag is annotated unused in the extracted core, never activated or simulated.
+Connection admission and AF_UNIX rights are outside this component. Its peer
+registry boundary aborts if activated: this fixture tests legacy self-process
+FD transport, never simulates a protected admission or an identity verdict.
+The metadata slot is an opaque real resource here, not an OFD mapping. Its
+absent-only gate boundary aborts on offered capabilities; exact gate admission
+and adoption run in the separate OFD and protected native fixtures.
 """
 from __future__ import annotations
 
@@ -31,14 +35,40 @@ def section(source: str, begin: str, end: str) -> str:
 def generated(source: str) -> str:
     canonical = 'bool TryCloseSocketHandles(' in source
     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
+    # Network admission/endpoint publication is not Binder transaction/output
+    # ownership. Its declarations now sit between the driver's globals. Keep
+    # both surrounding core sections verbatim, without importing or simulating
+    # the network authority into this self-process transport fixture. Historical
+    # comparison refs predate this block; validate unique boundaries when it is
+    # present, and retain the original extraction for those older sources.
+    network_begin = 'std::mutex g_loopback_admission_mutex;'
+    network_end = 'uint64_t g_next_buffer_id = 1;'
+    if network_begin in core:
+        core = core.replace(section(core, network_begin, network_end), '', 1)
+    live_broker = 'bool LiveBroker(const peer::Registry::Lease& process) {'
+    if core.count(live_broker) > 1:
+        raise RuntimeError('Broker admission liveness boundary is not unique')
+    # Its connection-admission callers are excluded, as AuthenticateBroker's
+    # are. Retain the actual body and all warnings for the exercised core.
+    core = core.replace(live_broker, '[[maybe_unused]] ' + live_broker)
     # Only ServeProc's excluded AppContainer handshake uses this new main flag.
     # Keep its actual declaration/value while retaining -Werror for this fixture.
     sandbox_flag = 'bool g_sandbox = false;'
     if core.count(sandbox_flag) > 1:
         raise RuntimeError('AppContainer admission flag boundary is not unique')
     core = core.replace(sandbox_flag, '[[maybe_unused]] ' + sandbox_flag)
+    for declaration in ('bool g_record_only = false;',
+                        'gesher::process_identity::Sid g_record_container;',
+                        'std::atomic<unsigned> g_loopback_queries{0};'):
+        if core.count(declaration) > 1:
+            raise RuntimeError('Record admission boundary is not unique')
+        core = core.replace(declaration, '[[maybe_unused]] ' + declaration)
     io = section(source, 'bool ReadExact(HANDLE pipe,', 'uint64_t RandomKey() {')
-    dispatch = section(source, 'int DoIoctl(Proc* proc,', 'void Serve(HANDLE pipe) {')
+    # Keep ServeThread, which the fixture calls for real framed I/O. End before
+    # connection routing on both current and pre-protected comparison refs.
+    connection = ('bool ReadStandaloneRequest(' if 'bool ReadStandaloneRequest(' in source else
+                  'void ServeConnection(' if 'void ServeConnection(' in source else 'void Serve(HANDLE pipe) {')
+    dispatch = section(source, 'int DoIoctl(Proc* proc,', connection)
     start = dispatch.index('if (op == wire::kWriteRead) {') + len('if (op == wire::kWriteRead) {')
     end = dispatch.index('} else if (op == wire::kClaimBuffer', start)
     body = dispatch[start:end]

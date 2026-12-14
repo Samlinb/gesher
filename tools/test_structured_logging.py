@@ -29,11 +29,15 @@ def main() -> int:
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--property-role", action="store_true",
+                        help="Exercise full Windows property mapping across authenticated lowbox role publication")
     args = parser.parse_args()
     if args.compile_only and args.output is None:
         parser.error("--compile-only requires --output")
     compiler = shlex.split(args.cxx)
     windows = os.name == "nt" or "mingw" in compiler[0] or bool(args.output and args.output.suffix.lower() == ".exe")
+    if args.property_role and not windows:
+        parser.error("--property-role requires real Windows")
 
     def read(path: str) -> str:
         if args.source_ref:
@@ -97,6 +101,21 @@ def main() -> int:
             source = work / "environment_native.cc"
             source.write_text(native, encoding="utf-8")
             environment_sources.append(source)
+        if windows and '#include "rooted_storage_client.h"' in (work / "system_properties.cc").read_text():
+            for name in ("binder_bootstrap", "cohost_bootstrap", "rooted_storage_wire"):
+                (work / f"include/gesher/{name}.h").write_text(
+                    read(f"compat/posix/include/gesher/{name}.h"), encoding="utf-8")
+            (work / "rooted_storage_client.h").write_text(
+                read("compat/posix/src/rooted_storage_client.h"), encoding="utf-8")
+            # This fixture starts a normal Windows process, without inherited
+            # cohost authority. Fail if it attempts to use the storage broker.
+            source = work / "rooted_storage_boundary.cc"
+            source.write_text(
+                '#include "rooted_storage_client.h"\n#include <cstdlib>\n'
+                'int gesher::storage_root::OpenBootstrap(gesher::rooted_storage_wire::Op, HANDLE*) {\n'
+                '  std::abort();\n'
+                '}\n', encoding="utf-8")
+            environment_sources.append(source)
         revised = "struct Revision" in (work / "include/gesher/system_properties.h").read_text()
         redaction = "RedactCredentials" in (work / "include/gesher/logging.h").read_text()
         flags = ["-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-pthread",
@@ -110,19 +129,20 @@ def main() -> int:
         if args.sanitize:
             flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
         objects = []
-        sources = [work / "logging.cc", ROOT / "tests/logging/contracts.cc"]
+        sources = [ROOT / "tests/logging/protected_property_mapping.cc"] if args.property_role else [work / "logging.cc", ROOT / "tests/logging/contracts.cc"]
         sources.append(work / "system_properties.cc" if windows else ROOT / "tests/logging/host_boundary.cc")
         sources += environment_sources
         for i, source in enumerate(sources):
             obj = work / f"source{i}.o"
-            extra = ["-include", str(ROOT / "tests/logging/windows_calls.h")] if windows and source in (work / "logging.cc", work / "system_properties.cc") else []
+            extra = ["-include", str(ROOT / "tests/logging/windows_calls.h")] if windows and not args.property_role and source in (work / "logging.cc", work / "system_properties.cc") else []
             if source == work / "environment.cc":
                 extra += ["-fexceptions"]  # Same per-source override as posix.cmake.
             subprocess.run(compiler + flags + extra + ["-c", str(source), "-o", str(obj)], check=True, timeout=120)
             objects.append(str(obj))
         output = args.output.resolve() if args.output else work / ("test.exe" if windows else "test")
         output.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(compiler + flags + objects + (["-lpsapi"] if windows else []) + ["-o", str(output)], check=True, timeout=120)
+        libraries = ["-luserenv", "-ladvapi32"] if args.property_role else (["-lpsapi"] if windows else [])
+        subprocess.run(compiler + flags + objects + libraries + ["-o", str(output)], check=True, timeout=120)
         if args.compile_only:
             print(f"Compiled real Windows structured logger contracts: {output}", flush=True)
             return 0

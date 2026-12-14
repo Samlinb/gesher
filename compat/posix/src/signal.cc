@@ -415,8 +415,20 @@ int sigaltstack(const stack_t* ss, stack_t* old_ss) {
   stack_t old;
   alt_stack.Report(on, &old);
   if (ss != nullptr) {
-    const int error = alt_stack.Set(on, *ss, MINSIGSTKSZ);
+    auto next = alt_stack;
+    const int error = next.Set(on, *ss, MINSIGSTKSZ);
     if (error != 0) return errno = error, -1;
+    if (next.size != 0 && alt_stack.size == 0) {
+      // Windows first dispatches an overflow on the exhausted native stack,
+      // before Dispatch can switch to this alternate stack. Its default x64
+      // guarantee is too small for that bootstrap on some Windows versions.
+      // Reserve eight pages for native exception dispatch, not for the user's
+      // handler (which still runs on exactly the supplied alternate stack).
+      // Windows preserves a larger existing guarantee and cannot reduce it.
+      ULONG guarantee = 32 * 1024;
+      if (!SetThreadStackGuarantee(&guarantee)) return errno = ENOMEM, -1;
+    }
+    alt_stack = next;
   }
   if (old_ss != nullptr) *old_ss = old;
   return 0;

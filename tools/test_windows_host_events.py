@@ -49,8 +49,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix='gesher-windows-events-') as temporary:
         work = Path(temporary); classes = work / 'classes'; classes.mkdir()
         source = work / 'WindowsHost.java'; source.write_bytes(java)
-        sources = [source, ROOT / 'app/java/com/gesher/server/DeviceConstraints.java',
+        sources = [source, ROOT / 'app/java/com/gesher/server/DesktopFiles.java', ROOT / 'app/java/com/gesher/server/DeviceConstraints.java',
                    ROOT / 'tests/windows-host-events/WindowsHostEventsHost.java']
+        zygote = work / 'Zygote.java'
+        zygote.write_text('package com.gesher.server; final class Zygote { static String windowsPath(String path) { return path; } static String fromWindowsPath(String path) { return path; } }')
+        sources.append(zygote)
         for name, body in {
                 'Process': 'public static final int SYSTEM_UID = 1000;',
                 'SystemClock': 'public static long uptimeMillis() { return System.nanoTime()/1000000; }'}.items():

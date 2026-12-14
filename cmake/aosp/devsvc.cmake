@@ -10,6 +10,11 @@
 target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_natives.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_win32.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/document_picker.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_natives.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_winusb.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_storage_observation.cc
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/protected_usb_observation.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/camera_image_framing_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/url_handlers_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_hardware.cc
@@ -17,9 +22,12 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devsvc/clipboard_access.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_toast.c
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_activator.c)
-# Release pinned JNI strings and report an unavailable clipboard write when
-# allocating its immutable input fails; other framework sources keep AOSP flags.
+# The clipboard and USB JNI entry points handle allocation failures locally.
 set_property(SOURCE ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_natives.cc
+                    ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_natives.cc
+                    ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_winusb.cc
+                    ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_storage_observation.cc
+                    ${CMAKE_SOURCE_DIR}/compat/usb_storage/protected_usb_observation.cc
   APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 # camera_image_framing_win.cc draws a GDI preview and uses host_dialog_theme.h.
 set_property(SOURCE ${CMAKE_SOURCE_DIR}/compat/devsvc/camera_image_framing_win.cc
@@ -29,4 +37,4 @@ target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/
 set_property(SOURCE ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_natives.cc
   APPEND PROPERTY INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/compat/bionic/include)
 target_link_libraries(framework_runtime PUBLIC ole32 oleaut32 uuid user32 gdi32 comctl32
-  windowscodecs advapi32 shell32 shlwapi wtsapi32 iphlpapi)
+  windowscodecs advapi32 shell32 shlwapi wtsapi32 iphlpapi cfgmgr32 setupapi winusb)

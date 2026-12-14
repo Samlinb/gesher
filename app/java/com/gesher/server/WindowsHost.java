@@ -90,11 +90,21 @@ public final class WindowsHost {
                 ? "from a hidden window 0x" + Long.toHexString(window)
                 : "not available (no window)"));
         Thread t = new Thread(() -> {
+            boolean retryDesktopSettings = false;
             while (true) {
                 // This server-owned dispatcher has no housekeeping deadline.
                 // The native condition variable wakes on actual window/activation events.
-                int events = nativeWaitEvents(-1);
+                int events = nativeWaitEvents(retryDesktopSettings ? 1000 : -1);
+                if (retryDesktopSettings) events |= EVENT_SETTING_CHANGED;
                 if (events == 0) continue;
+                if ((events & EVENT_SETTING_CHANGED) != 0 && DesktopFiles.enabled() && inSystemServer()) {
+                    int refreshed = DesktopFiles.refreshDesktopSnapshot();
+                    retryDesktopSettings = refreshed != 0;
+                    if (retryDesktopSettings) {
+                        SystemServer.log("devsvc: desktop settings publication failed: " + refreshed);
+                        events &= ~EVENT_SETTING_CHANGED;
+                    }
+                }
                 for (Listener l : sListeners) {
                     try {
                         l.onWindowsEvents(events);
@@ -446,6 +456,10 @@ public final class WindowsHost {
 
     /** Launches the default Windows handler/browser for the given URL. */
     public static boolean openUrl(String url) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.openUrl(url); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
         if (!available() || url == null) return false;
         try {
             return nativeOpenUrl(url);
@@ -473,6 +487,10 @@ public final class WindowsHost {
      * default, AssocQueryStringW with ASSOCF_IS_PROTOCOL). False without the natives.
      */
     public static boolean hasUrlHandler(String scheme) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.hasUrlHandler(scheme); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
         if (!available() || scheme == null) return false;
         try {
             return nativeHasUrlHandler(scheme);
@@ -516,6 +534,8 @@ public final class WindowsHost {
     static String[] pickDocuments(int mode, String title, String suggestedName,
             String initialDirectory, String filter, String extension, boolean multiple,
             boolean localOnly, int ownerPid, java.util.function.BooleanSupplier active) throws java.io.IOException {
+        if (DesktopFiles.enabled()) return DesktopFiles.pick(mode, title, suggestedName, initialDirectory,
+                filter, extension, multiple, localOnly, ownerPid, active);
         if (!available()) throw new java.io.IOException("Windows document picker unavailable");
         try {
             return nativePickDocuments(mode, title, suggestedName, initialDirectory, filter,
@@ -531,6 +551,7 @@ public final class WindowsHost {
 
     /** Query the resolved Windows handle and volume, never infer locality from a path prefix. */
     static boolean isLocalDocument(String windowsPath) throws java.io.IOException {
+        if (DesktopFiles.enabled()) return DesktopFiles.local(windowsPath);
         if (!available()) throw new java.io.IOException("Windows document locality check unavailable");
         try { return nativeIsLocalDocument(windowsPath); }
         catch (UnsatisfiedLinkError unavailable) {
@@ -547,6 +568,10 @@ public final class WindowsHost {
      */
     static float[] frameCameraImage(String title, String windowsPath, int frameWidth,
             int frameHeight, int ownerPid, java.util.function.BooleanSupplier active) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.nativeFrame(title, windowsPath, frameWidth, frameHeight, ownerPid, active); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return null; }
+        }
         if (!available()) return null;
         try {
             return nativeFrameCameraImage(title, windowsPath, frameWidth, frameHeight,

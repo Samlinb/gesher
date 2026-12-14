@@ -25,9 +25,29 @@ final class SharedLibraryGraph {
 }
 final class ApkPackage {
     String packageName;
+    String apkPath;
     SharedLibraryGraph sharedLibraries = new SharedLibraryGraph();
     static ApkPackage parseCodeDirectory(String path) {
         ApkPackage result = new ApkPackage(); result.packageName = new File(path).getName(); return result;
+    }
+}
+// This host fixture validates scheduler/file transactions in the legacy mode.
+// Private-identity enrollment and compiler admission require the Windows
+// authority tests; accidentally entering those boundaries must fail here.
+final class ApkEnrollmentVerifier {
+    record Archive(String splitName, String sha256) {}
+    record Identity(List<Archive> archives) {}
+}
+final class ProtectedRuntime {
+    static boolean enabled() { return false; }
+    static ApkEnrollmentVerifier.Identity verify(ApkPackage code) {
+        throw new AssertionError("private compiler verification in legacy host fixture");
+    }
+    static String signerDigest(ApkEnrollmentVerifier.Identity identity) {
+        throw new AssertionError("private compiler signer in legacy host fixture");
+    }
+    static String[] archiveIdentity(ApkEnrollmentVerifier.Identity identity) {
+        throw new AssertionError("private compiler archives in legacy host fixture");
     }
 }
 /** Explicit notification boundary: real host WatchService, not the Windows implementation. */
@@ -139,6 +159,10 @@ final class Zygote {
         if (command.contains("dex2oat") && (!command.contains("-j1") || !command.contains("-Xmx512m")))
             throw new AssertionError("compiler worker/heap budgets");
         return spawn(command, List.of(), log, false);
+    }
+    static int nativeSpawnPrivateCompiler(String name, String apk, String digest, String signer,
+            String generation, String[] archives, String tool, String[] args, int memory, int cpu) {
+        throw new AssertionError("private compiler admission in legacy host fixture");
     }
     static long childStartTime(int pid) { return pid + 100L; }
     static int nativeWaitChild(int pid, long identity, int timeout, long event, boolean memory) {

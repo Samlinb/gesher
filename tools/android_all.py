@@ -12,11 +12,16 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-import urllib.request
+import subprocess
+import tempfile
 
 VERSION = '16-robolectric-13921718'
-URL = ('https://repo1.maven.org/maven2/org/robolectric/android-all/' + VERSION
-       + '/android-all-' + VERSION + '.jar')
+ARTIFACT = ('org/robolectric/android-all/' + VERSION
+            + '/android-all-' + VERSION + '.jar')
+ORIGINS = ('https://repo1.maven.org/maven2',
+           'https://repo.maven.apache.org/maven2',
+           'https://maven-central.storage-download.googleapis.com/maven2')
+URL = ORIGINS[0] + '/' + ARTIFACT
 SHA256 = '8b74a0a137330658d2f33f0dc715d42734f74ba8b2d7014fc2e95aa40d3f682d'
 
 
@@ -40,15 +45,26 @@ def jar(explicit: Path | None = None) -> Path:
     if path.exists() and _sha256(path) == SHA256:
         return path
     cache.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix('.part')
-    with urllib.request.urlopen(URL, timeout=300) as response, partial.open('wb') as out:
-        while True:
-            block = response.read(1 << 20)
-            if not block:
-                break
-            out.write(block)
-    if _sha256(partial) != SHA256:
-        partial.unlink()
-        raise SystemExit(f'{URL}: SHA-256 mismatch')
-    partial.replace(path)
-    return path
+    errors = []
+    for origin in ORIGINS:
+        url = origin + '/' + ARTIFACT
+        # One bounded transfer per fixed origin. curl's whole-transfer bound
+        # also covers a peer trickling data; the private temporary directory
+        # keeps concurrent fetchers and failed transfers out of the cache.
+        with tempfile.TemporaryDirectory(prefix='android-all-', dir=cache) as temporary:
+            partial = Path(temporary) / path.name
+            try:
+                subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
+                                '--connect-timeout', '20', '--max-time', '300',
+                                '--output', str(partial), url], check=True, timeout=330,
+                               capture_output=True)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                errors.append(f'{url}: {error}')
+                continue
+            # A content mismatch is a failure, not a reason to trust another
+            # response or the pre-existing invalid cache entry.
+            if _sha256(partial) != SHA256:
+                raise SystemExit(f'{url}: SHA-256 mismatch')
+            partial.replace(path)
+            return path
+    raise SystemExit(f'Cannot acquire verified android-all {VERSION}:\n' + '\n'.join(errors))

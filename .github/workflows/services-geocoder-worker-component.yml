@@ -5,6 +5,8 @@ on:
   push:
     branches: [wip/services3-cancel-current, wip/services-real-winrt]
     paths: [.github/workflows/services-geocoder-worker-component.yml]
+permissions:
+  contents: read
 jobs:
   controlled-worker:
     strategy:
@@ -47,7 +49,7 @@ jobs:
             # checks, the CamcorderProfile camera-profile checks (#647) and the camera
             # session-capability checks (#56 C01). Its geocoder implementation and the
             # other nine source pins are unchanged.
-            'tests/windows/tracks/58-devices.ps1' = 'e60c92485e04ae3c63a0ba637aae509eec32b6fa'
+            'tests/windows/tracks/58-devices.ps1' = '91f72a31b04001899cb147149373a98b7e98739a'
           }
           foreach ($path in $expected.Keys) {
             $actual = git hash-object $path

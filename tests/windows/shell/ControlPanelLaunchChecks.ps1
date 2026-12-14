@@ -42,6 +42,8 @@ Assert-Launch ($launchButtons[0].GetAttribute('Tag') -eq '{Binding Package}' -an
 $scratchRoot = [IO.Path]::GetFullPath((Join-Path $repo 'out')) + [IO.Path]::DirectorySeparatorChar
 $scratch = Join-Path $scratchRoot ('gesher-panel-launch-' + [Guid]::NewGuid().ToString('N'))
 $root = $scratch
+$script:PrivateDesktop = $false
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 $script:AppWindowsFile = Join-Path $root 'system/app-windows.properties'
 $script:ProxyFile = Join-Path $root 'data/system/proxy.properties'
 $icoFile = Join-Path $root 'gesher.ico'

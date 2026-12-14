@@ -3,6 +3,7 @@
 #include "record_lock_registry.h"
 #include "record_lock_wait.h"
 #include "record_lock_test_hooks.h"
+#include "record_lock_diagnostics.h"
 #include "internal.h"
 #include <sddl.h>
 #include <shlobj.h>
@@ -95,7 +96,12 @@ bool ValidState(const RegistryState& state) {
   return true;
 }
 
-int WinError() { return gesher::ErrnoFromWin32(GetLastError()); }
+int WinError(diagnostics::Phase phase = diagnostics::Phase::kRegistryOperation) {
+  const DWORD native_error = GetLastError();
+  const int error = gesher::ErrnoFromWin32(native_error);
+  diagnostics::Report(phase, error, native_error);
+  return error;
+}
 
 struct ParentDirectories {
   HANDLE handles[3]{INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
@@ -105,14 +111,15 @@ struct ParentDirectories {
 };
 
 int Directory(const wchar_t* path, SECURITY_ATTRIBUTES* security, bool create, HANDLE* retained) {
-  if (create && !CreateDirectoryW(path, security) && GetLastError() != ERROR_ALREADY_EXISTS) return WinError();
+  if (create && !CreateDirectoryW(path, security) && GetLastError() != ERROR_ALREADY_EXISTS)
+    return WinError(diagnostics::Phase::kRegistryDirectoryCreate);
   HANDLE directory = CreateFileW(path, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  if (directory == INVALID_HANDLE_VALUE) return WinError();
+  if (directory == INVALID_HANDLE_VALUE) return WinError(diagnostics::Phase::kRegistryDirectoryOpen);
   BY_HANDLE_FILE_INFORMATION info{};
   int error = 0;
-  if (!GetFileInformationByHandle(directory, &info)) error = WinError();
+  if (!GetFileInformationByHandle(directory, &info)) error = WinError(diagnostics::Phase::kRegistryDirectoryInformation);
   else if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) error = ELOOP;
   else if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) error = ENOTDIR;
   if (error) CloseHandle(directory);
@@ -123,7 +130,7 @@ int Directory(const wchar_t* path, SECURITY_ATTRIBUTES* security, bool create, H
 int CanonicalPath(HANDLE handle, wchar_t* path, size_t count) {
   DWORD length = GetFinalPathNameByHandleW(handle, path, static_cast<DWORD>(count),
                                          FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-  if (!length) return WinError();
+  if (!length) return WinError(diagnostics::Phase::kRegistryCanonical);
   return length >= count ? ENAMETOOLONG : 0;
 }
 
@@ -132,8 +139,15 @@ int CanonicalPath(HANDLE handle, wchar_t* path, size_t count) {
 // failed namespace/ACL operation is an error, never a per-session fallback.
 int MetadataPath(wchar_t* path, size_t count, SECURITY_ATTRIBUTES* security, ParentDirectories* parents) {
   PWSTR program_data = nullptr;
-  HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &program_data);
-  if (FAILED(result)) return EACCES;
+  // Discover the common location without the shell's profile-dependent folder
+  // verification. The private service account may have no initialized shell
+  // profile. Directory(false) below still opens and pins the actual existing
+  // non-reparse directory before CanonicalPath and the global metadata walk.
+  HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &program_data);
+  if (FAILED(result)) {
+    diagnostics::Report(diagnostics::Phase::kRegistryKnownFolder, EACCES, static_cast<DWORD>(result));
+    return EACCES;
+  }
   int error = Directory(program_data, security, false, &parents->handles[0]);
   CoTaskMemFree(program_data);
   if (error) return error;
@@ -188,7 +202,8 @@ int Registry::Open() {
   if ((allocate_ == nullptr) != (release_ == nullptr)) return EINVAL;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-      L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &descriptor, nullptr)) return WinError();
+      L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &descriptor, nullptr))
+    return WinError(diagnostics::Phase::kRegistryDescriptor);
   SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
   // Keep every canonical parent open without delete sharing until the file
   // handle is acquired and checked. A rename/recreate cannot redirect the
@@ -198,17 +213,18 @@ int Registry::Open() {
   int error = MetadataPath(path, std::size(path), &security, &parents);
   if (!error) {
     mutex_ = CreateMutexW(&security, FALSE, L"Global\\Gesher.RecordLocks.v1");
-    if (!mutex_) error = WinError();
+    if (!mutex_) error = WinError(diagnostics::Phase::kRegistryMutex);
   }
   if (!error) {
     DWORD wait = WaitForSingleObject(mutex_, INFINITE);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) error = wait == WAIT_FAILED ? WinError() : EIO;
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
+      error = wait == WAIT_FAILED ? WinError(diagnostics::Phase::kRegistryWait) : EIO;
     else held_ = true;
   }
   if (!error) {
     file_ = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
       &security, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) error = WinError();
+    if (file_ == INVALID_HANDLE_VALUE) error = WinError(diagnostics::Phase::kRegistryFile);
   }
   LocalFree(descriptor);
   if (!error) {
@@ -219,21 +235,23 @@ int Registry::Open() {
   if (!error) {
     BY_HANDLE_FILE_INFORMATION info{};
     LARGE_INTEGER size{};
-    if (!GetFileInformationByHandle(file_, &info) || !GetFileSizeEx(file_, &size)) error = WinError();
+    if (!GetFileInformationByHandle(file_, &info) || !GetFileSizeEx(file_, &size))
+      error = WinError(diagnostics::Phase::kRegistryInformation);
     else if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) error = ELOOP;
     else if (size.QuadPart == 0) {
       LARGE_INTEGER required{};
       required.QuadPart = sizeof(Disk);
-      if (!SetFilePointerEx(file_, required, nullptr, FILE_BEGIN) || !SetEndOfFile(file_)) error = WinError();
+      if (!SetFilePointerEx(file_, required, nullptr, FILE_BEGIN) || !SetEndOfFile(file_))
+        error = WinError(diagnostics::Phase::kRegistryResize);
     } else if (static_cast<uint64_t>(size.QuadPart) != sizeof(Disk)) error = EPROTO;
   }
   if (!error) {
     mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READWRITE, 0, sizeof(Disk), nullptr);
-    if (!mapping_) error = WinError();
+    if (!mapping_) error = WinError(diagnostics::Phase::kRegistryMapping);
   }
   if (!error) {
     disk_ = MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Disk));
-    if (!disk_) error = WinError();
+    if (!disk_) error = WinError(diagnostics::Phase::kRegistryView);
   }
   if (!error) {
     auto* disk = static_cast<Disk*>(disk_);

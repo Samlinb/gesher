@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <gesher/file_description.h>
+#include <gesher/filesystem_capacity.h>
 #include <gesher/tid.h>
 
 #include <array>
@@ -39,6 +40,7 @@
 #include "binder_internal.h"
 #include "event_internal.h"
 #include "internal.h"
+#include "usb_block_internal.h"
 #include "storage_policy.h"
 #include "native_fence_internal.h"
 #include "pipe_io.h"
@@ -47,6 +49,7 @@
 #include "record_lock_descriptors.h"
 #include "record_lock_duplicate.h"
 #include "netlink_internal.h"
+#include "rooted_storage_client.h"
 #include "socket_internal.h"
 
 namespace {
@@ -83,15 +86,14 @@ int NiceFromPriority(int priority) {
   return 19;
 }
 
-void FillStatvfs(ULARGE_INTEGER avail, ULARGE_INTEGER total, ULARGE_INTEGER free,
-                 struct statvfs* buf) {
+void FillStatvfs(uint64_t avail, uint64_t total, uint64_t free, struct statvfs* buf) {
   const unsigned long long block = 4096;
   memset(buf, 0, sizeof(*buf));
   buf->f_bsize = block;
   buf->f_frsize = block;
-  buf->f_blocks = total.QuadPart / block;
-  buf->f_bfree = free.QuadPart / block;
-  buf->f_bavail = avail.QuadPart / block;
+  buf->f_blocks = total / block;
+  buf->f_bfree = free / block;
+  buf->f_bavail = avail / block;
   buf->f_namemax = 255;
 }
 
@@ -129,6 +131,14 @@ int uname(struct utsname* buf) {
 
 namespace {
 
+int RootedStatvfs(HANDLE file, struct statvfs* buf) {
+  gesher::rooted_storage_wire::Filesystem capacity;
+  const int error = gesher::QueryFilesystemCapacity(file, &capacity);
+  if (error != 0) return errno = error, -1;
+  FillStatvfs(capacity.available_bytes, capacity.total_bytes, capacity.free_bytes, buf);
+  return 0;
+}
+
 // Keep the final Win32 namespace intact: in particular, \\?\UNC\ is not a
 // drive prefix that can be removed. A handle also follows a file symlink or
 // directory junction to the volume containing the actual file.
@@ -156,7 +166,7 @@ int StatvfsHandle(HANDLE h, struct statvfs* buf) {
   ULARGE_INTEGER avail, total, free;
   if (!GetDiskFreeSpaceExW(root.c_str(), &avail, &total, &free))
     return gesher::FailWithLastError();
-  FillStatvfs(avail, total, free, buf);
+  FillStatvfs(avail.QuadPart, total.QuadPart, free.QuadPart, buf);
   return 0;
 }
 
@@ -219,12 +229,30 @@ bool ParentFilesystemPath(std::wstring* path) {
 int statvfs(const char* path, struct statvfs* buf) {
   if (path == nullptr || buf == nullptr) return errno = EFAULT, -1;
   if (*path == '\0') return errno = ENOENT, -1;
+  if (strcmp(path, "/data") == 0 && gesher::storage_root::HasBroker()) {
+    gesher::rooted_storage_wire::Filesystem capacity;
+    const int error = gesher::storage_root::StatAndroidData(&capacity);
+    if (error != 0) return errno = error, -1;
+    FillStatvfs(capacity.available_bytes, capacity.total_bytes, capacity.free_bytes, buf);
+    return 0;
+  }
   std::wstring mapped;
   gesher::PathKind kind = gesher::MapPath(path, &mapped);
   if (kind == gesher::PathKind::kMissing) return errno = ENOENT, -1;
   if (kind == gesher::PathKind::kFile) {
     if (!gesher::CheckExternalStorageAccess(mapped, gesher::AccessKind::kStat)) return -1;
-  } else {
+    if (const auto rooted = gesher::storage_root::Lookup(mapped)) {
+      HANDLE h;
+      const int error = gesher::storage_root::Open(rooted, gesher::rooted_storage_wire::kMetadata, &h);
+      if (error != 0) return errno = error, -1;
+      const int result = RootedStatvfs(h, buf);
+      const int saved_errno = errno;
+      CloseHandle(h);
+      errno = saved_errno;
+      return result;
+    }
+  }
+  if (kind != gesher::PathKind::kFile) {
     // Retain the existing backing-volume approximation for virtual paths.
     // This repair does not supply procfs/device filesystem statistics.
     mapped = gesher::Widen(path);
@@ -268,6 +296,7 @@ int fstatvfs(int fd, struct statvfs* buf) {
   if (buf == nullptr) return errno = EFAULT, -1;
   HANDLE h = gesher::HandleFromFd(fd);
   if (h == INVALID_HANDLE_VALUE) return errno = EBADF, -1;
+  if (!gesher::storage_root::DescriptorPath(h).empty()) return RootedStatvfs(h, buf);
   return StatvfsHandle(h, buf);
 }
 
@@ -361,11 +390,11 @@ int ioctl(int fd, unsigned long request, ...) {
     if (!argp && (request == FIONREAD || request == FIONBIO)) return errno = EFAULT, -1;
     if (request == FIONREAD) {
       // An AF_UNIX SOCK_SEQPACKET pair's queued record payloads (N44).
-      if (state.description->unix_seqpacket_pair.load())
+      if (state.description->unix_seqpacket_pair.load() && !gesher::ws::HasDatagramRelay(state.description))
         return gesher::ws::UnixSeqpacketAvailable(state.socket, *state.description, argp) != 0 ? -1 : 0;
-      if (gesher::ws::Available(state.socket, argp) != 0) return -1;
+      if (gesher::ws::Available(state.socket, argp, state.description) != 0) return -1;
       // An AF_UNIX datagram pair's payload, without its framing (ADR 0088).
-      if (state.description->unix_datagram_pair.load()) *argp = gesher::ws::UnixDatagramPayload(*argp);
+      if (state.description->unix_datagram_pair.load() && !gesher::ws::HasDatagramRelay(state.description)) *argp = gesher::ws::UnixDatagramPayload(*argp);
       return 0;
     }
     int result;
@@ -375,14 +404,25 @@ int ioctl(int fd, unsigned long request, ...) {
       if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
       std::lock_guard<std::mutex> lock(state.description->status_mutex);
       const bool on = *argp != 0;
+      if (gesher::ws::HasDatagramRelay(state.description)) {
+        bool mode = on;
+        return gesher::ws::RetainedNonblocking(true, &mode, state.description);
+      }
       return gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on);
     }
     return errno = ENOTTY, -1;
   }
   auto snapshot = gesher::CaptureDescriptor(fd);
   if (!snapshot) return -1;
+  int block_result;
+  if (gesher::usb_block::Ioctl(snapshot, request, argp, &block_result)) return block_result;
   HANDLE h = snapshot->handle;
   if (!argp && (request == FIONREAD || request == FIONBIO)) return errno = EFAULT, -1;
+  if (snapshot->kind == gesher::DescriptorKind::kUnshareable) {
+    if (request != FIONREAD) return errno = ENOTTY, -1;
+    *argp = 0;
+    return 0;
+  }
   if (request == FIONBIO && GetFileType(h) == FILE_TYPE_PIPE) {
     int flags = gesher::FileDescriptionFlags(snapshot);
     if (flags < 0) return -1;
@@ -460,14 +500,22 @@ int fcntl(int fd, int cmd, ...) {
           return gesher::NetlinkSetStatus(*state.description->netlink, (arg & O_NONBLOCK) != 0);
       }
       switch (cmd) {
-        case F_GETFL:
-          return O_RDWR | (state.description->nonblocking.load() ? O_NONBLOCK : 0);
+        case F_GETFL: {
+          bool mode = state.description->nonblocking.load();
+          if (gesher::ws::HasDatagramRelay(state.description) &&
+              gesher::ws::RetainedNonblocking(false, &mode, state.description) < 0) return -1;
+          return O_RDWR | (mode ? O_NONBLOCK : 0);
+        }
         case F_SETFL:
           {
             gesher::SocketFd current;
             if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
             std::lock_guard<std::mutex> lock(state.description->status_mutex);
             const bool on = (arg & O_NONBLOCK) != 0;
+            if (gesher::ws::HasDatagramRelay(state.description)) {
+              bool mode = on;
+              return gesher::ws::RetainedNonblocking(true, &mode, state.description);
+            }
             if (on != state.description->nonblocking.load()) {
               if (gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on) < 0) return -1;
             }

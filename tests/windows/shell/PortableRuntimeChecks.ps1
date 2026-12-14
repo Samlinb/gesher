@@ -16,6 +16,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'PrivateRuntimeLogs.ps1')
+if (-not ('PortablePasswordAutomation' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortablePasswordAutomation.cs')
+}
+if (-not ('PortableRuntimeProcess' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortableRuntimeProcess.cs')
+}
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $PSVersionTable.PSVersion.Major -lt 7) {
     throw 'PortableRuntimeChecks requires Windows and pwsh 7; it is not a host-only fixture.'
 }
@@ -114,7 +121,10 @@ function Host-State {
         UninstallerHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'unins000.exe')
         UninstallerDataHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'unins000.dat')
         InstalledVersionHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'gesher-version.ini')
+        InstalledLifecycleHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'lifecycle.apk')
         NormalPackagesHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\data\system\packages.list')
+        NormalPrivatePackagesHash = File-Hash (Join-Path (Get-GesherPrivateRealmForTest '') 'data\system\packages.list')
+        NormalPublicLifecycleHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\public-shell\com.gesher.lifecycle\shortcut.properties')
     } | ConvertTo-Json -Depth 30 -Compress
 }
 function Assert-HostUnchanged([string] $Phase) {
@@ -126,7 +136,8 @@ function Assert-HostUnchanged([string] $Phase) {
 # dialogs); its result is left in $script:whileRunningResult, the exit code in
 # $script:lastProcessExit.
 function Invoke-CheckedProcess([string] $Executable, [string[]] $Arguments, [string] $Directory,
-        [string] $Name, [int] $TimeoutSeconds = 180, [switch] $ExpectFailure, [scriptblock] $WhileRunning = $null) {
+        [string] $Name, [int] $TimeoutSeconds = 180, [switch] $ExpectFailure, [scriptblock] $WhileRunning = $null,
+        [string] $PasswordResponse = 'correct') {
     $script:sequence++
     $log = Join-Path $logs ('{0:D2}-{1}' -f $script:sequence, $Name)
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
@@ -147,9 +158,11 @@ function Invoke-CheckedProcess([string] $Executable, [string[]] $Arguments, [str
     $start.Environment['GESHER_PANEL_UI_LANGUAGE'] = 'en'
     $process = [Diagnostics.Process]::new(); $process.StartInfo = $start
     $started = $false
+    $passwords = $null
     try {
         $started = $process.Start()
         if (-not $started) { throw "Could not start $Name" }
+        $passwords = [PortablePasswordAutomation]::new($process, $work, $PasswordResponse)
         $output = $process.StandardOutput.ReadToEndAsync()
         $errors = $process.StandardError.ReadToEndAsync()
         $script:whileRunningResult = $null
@@ -162,9 +175,34 @@ function Invoke-CheckedProcess([string] $Executable, [string[]] $Arguments, [str
         $outputClosed = $output.Wait(5000); $errorsClosed = $errors.Wait(5000)
         if ($outputClosed) { [IO.File]::WriteAllText(($log + '.out.log'), $output.Result) }
         if ($errorsClosed) { [IO.File]::WriteAllText(($log + '.err.log'), $errors.Result) }
+        # Capture the actual native preparation phase before shutdown or another
+        # portable command replaces the machine authority's last-startup log.
+        if (-not $finished -or $process.ExitCode -ne 0) {
+            try {
+                $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+                if (Test-Path -LiteralPath $native -PathType Leaf) {
+                    $evidence = @(Get-Content -LiteralPath $native -Tail 10 -ErrorAction Stop)
+                    [IO.File]::WriteAllLines(($log + '.native.log'), [string[]]$evidence)
+                    $evidence | Write-Host
+                }
+            } catch { Write-Warning "Could not capture native failure evidence: $_" }
+        }
         if (-not $finished) { throw "$Name exceeded ${TimeoutSeconds}s; its own process tree was stopped. Evidence: $log" }
         if (-not $outputClosed -or -not $errorsClosed) { throw "$Name output pipes did not close within 5s" }
+        $passwords.Dispose()
+        if ($passwords.Error) { throw "Password dialog automation failed: $($passwords.Error)" }
+        $script:lastPasswordPrompts = $passwords.Prompts
         $combined = $output.Result + "`n" + $errors.Result
+        $portableRoot = if (Test-Path -LiteralPath (Join-Path $Directory 'portable.marker')) { $Directory }
+            elseif (Test-Path -LiteralPath (Join-Path (Split-Path $Directory) 'portable.marker')) { Split-Path $Directory }
+        if ($portableRoot) {
+            $launched = [regex]::Match($combined, '(?m)^launched\t([A-Za-z0-9_.]+)\t')
+            if ($launched.Success) {
+                $appLog = Get-GesherPrivateAppLogForTest $launched.Groups[1].Value (Join-Path $portableRoot 'Data')
+                $combined += "`n" + (Get-Content -LiteralPath $appLog -Raw -ErrorAction Stop)
+                [IO.File]::WriteAllText(($log + '.private-app.log'), (Get-Content -LiteralPath $appLog -Raw))
+            }
+        }
         $script:lastProcessExit = $process.ExitCode
         Write-Host "$Name (exit $($process.ExitCode)):"
         Write-Host (($combined -split "`r?`n" | Select-Object -Last 15) -join "`n")
@@ -175,15 +213,17 @@ function Invoke-CheckedProcess([string] $Executable, [string[]] $Arguments, [str
         }
         return $combined
     } finally {
+        if ($passwords) { $passwords.Dispose() }
         if ($started -and -not $process.HasExited) {
             $process.Kill($true); $null = $process.WaitForExit(5000)
         }
         $process.Dispose()
     }
 }
-function Invoke-App([string] $Runtime, [string[]] $Arguments, [string] $Name, [int] $TimeoutSeconds = 180) {
+function Invoke-App([string] $Runtime, [string[]] $Arguments, [string] $Name, [int] $TimeoutSeconds = 180,
+        [switch] $ExpectFailure, [string] $PasswordResponse = 'correct') {
     return Invoke-CheckedProcess $powershell (@('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', (Join-Path $Runtime 'gesher-app.ps1')) + $Arguments) $Runtime $Name $TimeoutSeconds
+        '-File', (Join-Path $Runtime 'gesher-app.ps1')) + $Arguments) $Runtime $Name $TimeoutSeconds -ExpectFailure:$ExpectFailure -PasswordResponse $PasswordResponse
 }
 function Owned-Processes([string] $Root) {
     foreach ($process in Get-Process) {
@@ -209,23 +249,32 @@ function Stop-OwnedProcesses([string] $Root) {
     }
 }
 function Stop-PortableDevice([string] $Root, [string] $Runtime, [string] $Name) {
-    $stateFile = Join-Path $Root 'Data\data\system\gesher-device'
-    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
-        $state = @{}
-        foreach ($line in Get-Content -LiteralPath $stateFile) {
-            if ($line -match '^(binderd|servicemanager|system_server)(\.start)?=(\d+)$') { $state[$Matches[1] + $Matches[2]] = $Matches[3] }
+    $stateFile = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $Root 'Data')) 'data\system\gesher-device'
+    $running = @()
+    try {
+        if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+            $state = @{}
+            foreach ($line in Get-Content -LiteralPath $stateFile) {
+                if ($line -match '^(binderd|servicemanager|system_server)(\.start)?=(\d+)$') { $state[$Matches[1] + $Matches[2]] = $Matches[3] }
+            }
+            foreach ($role in 'binderd', 'servicemanager', 'system_server') {
+                if (-not $state.ContainsKey($role)) { continue }
+                Assert-PortableRuntime ($state.ContainsKey($role + '.start')) 'Portable state omitted the process birth identity'
+                $process = [PortableRuntimeProcess]::Retain([uint32]$state[$role], [long]$state[$role + '.start'])
+                if (-not $process) { continue }
+                try {
+                    Assert-PortableRuntime ((Is-InDirectory $process.Image (Join-Path $env:ProgramFiles 'Gesher Raw USB Broker\runtime')) -and $process.Birth -ge $testStarted.ToFileTimeUtc()) 'Refusing to shut down a portable state file that names a foreign process'
+                    $running += $process
+                } catch { $process.Dispose(); throw }
+            }
         }
-        foreach ($role in 'binderd', 'servicemanager', 'system_server') {
-            if (-not $state.ContainsKey($role)) { continue }
-            $process = Get-Process -Id ([int]$state[$role]) -ErrorAction SilentlyContinue
-            if (-not $process) { continue }
-            try {
-                if ($state.ContainsKey($role + '.start') -and $process.StartTime.ToFileTimeUtc() -ne [long]$state[$role + '.start']) { continue }
-                Assert-PortableRuntime ((Is-InDirectory $process.Path $Root) -and $process.StartTime.ToUniversalTime() -ge $testStarted) 'Refusing to shut down a portable state file that names a foreign process'
-            } finally { $process.Dispose() }
+        $null = Invoke-App $Runtime @('shutdown') $Name 45
+        foreach ($process in $running) {
+            Assert-PortableRuntime $process.HasExited 'Private portable runtime process survived shutdown'
         }
-    }
-    $null = Invoke-App $Runtime @('shutdown') $Name 45
+    } finally { foreach ($process in $running) { $process.Dispose() } }
+    Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $Root 'Data\portable-data.gsh') -PathType Leaf) 'Shutdown did not publish the encrypted portable snapshot'
+    Assert-PortableRuntime (-not (Test-Path -LiteralPath (Join-Path $Root 'Data\data\app'))) 'Portable drive contains plaintext installed application code/data'
     Assert-PortableRuntime (@(Owned-Processes $Root).Count -eq 0) "Portable device still running after shutdown: $Root"
 }
 function Assert-Layout([string] $Root, [string] $Runtime) {
@@ -255,24 +304,28 @@ function Invoke-PortableSetup([string] $Runtime, [string] $Name, [switch] $Expec
         ('/DIR=' + $Runtime), ('/LOG=' + (Join-Path $logs ($Name + '-setup.log')))) $work $Name 240 -ExpectFailure:$ExpectFailure
 }
 function Assert-PackageProfile([string] $Listing, [string] $Root, [string] $Runtime) {
-    $match = [regex]::Match($Listing, '(?m)^package:com\.gesher\.lifecycle version .*? \(\d+\) (.+?), \d+ activities,')
-    Assert-PortableRuntime $match.Success 'The real package list does not contain lifecycle.apk'
+    Assert-PortableRuntime ($Listing -match '(?m)^package\tcom\.gesher\.lifecycle\t\d+\s*$') 'The real package list does not contain lifecycle.apk'
+    $privateData = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $Root 'Data')) 'data'
+    $trace = Get-Content -LiteralPath (Get-GesherPrivateAppLogForTest 'com.gesher.lifecycle' (Join-Path $Root 'Data')) -Raw
+    $match = [regex]::Match($trace, '(?m)LifecycleActivity sourceDir: (.+?)\r?$')
+    Assert-PortableRuntime $match.Success 'The actual lifecycle activity did not report its loaded ApplicationInfo source path'
     $path = $match.Groups[1].Value.Replace('/', '\')
     if ($path -match '^\\mnt\\([a-zA-Z])\\(.*)$') { $path = $Matches[1] + ':\' + $Matches[2] }
-    elseif ($path.StartsWith('\')) { $path = [IO.Path]::GetPathRoot($Runtime).TrimEnd('\') + $path }
+    elseif ($path.StartsWith('\')) { $path = [IO.Path]::GetPathRoot($privateData).TrimEnd('\') + $path }
     Assert-PortableRuntime (Test-Path -LiteralPath $path -PathType Leaf) "The package service reported a missing APK: $path"
     $long = [Text.StringBuilder]::new(32768)
     $length = [Gesher.PortableRuntimePaths]::GetLongPathName($path, $long, $long.Capacity)
     Assert-PortableRuntime ($length -gt 0 -and $length -lt $long.Capacity) 'Could not resolve the package service APK path'
-    Assert-PortableRuntime (Is-InDirectory $long.ToString() (Join-Path $Root 'Data\data\app')) "The copied profile is still executing APK code from another profile: $long"
-    $record = Join-Path $Root 'Data\data\data\com.gesher.lifecycle\gesher-shell\shortcut.properties'
-    Assert-PortableRuntime (Test-Path -LiteralPath $record -PathType Leaf) 'Portable app metadata was not written in Data'
+    Assert-PortableRuntime (Is-InDirectory $long.ToString() (Join-Path $privateData 'app')) "The copied profile is still executing APK code from another profile: $long"
+    $record = Join-Path $Root 'Data\public-shell\com.gesher.lifecycle\shortcut.properties'
+    Assert-PortableRuntime (Test-Path -LiteralPath $record -PathType Leaf) 'Portable public app metadata was not written in Data'
     $text = Get-Content -LiteralPath $record -Raw
     Assert-PortableRuntime ($text -match '(?m)^target=portable\s*$' -and $text -notmatch '(?m)^link=') 'Portable metadata retains authority over a host shortcut'
 }
 
 try {
     Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $InstalledRuntimeDirectory 'unins000.exe') -PathType Leaf) 'The existing standard installation is required for preservation checks'
+    Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $InstalledRuntimeDirectory 'lifecycle.apk') -PathType Leaf) 'The standard installation did not publish its bundled lifecycle APK'
     $registration = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallKey, $false)
     Assert-PortableRuntime ($null -ne $registration) 'Standard uninstall registration is missing before the portable check'
     $registration.Dispose()
@@ -336,14 +389,15 @@ namespace Gesher {
     Assert-Layout $original $originalRuntime
     Invoke-Hello $originalRuntime 'zip-hello'
     $null = Invoke-App $originalRuntime @('install', (Join-Path $originalRuntime 'lifecycle.apk')) 'zip-install-lifecycle'
+    Assert-PortableRuntime ($script:lastPasswordPrompts -eq 1) 'First portable app install did not require the real password setup dialog'
     # A desktop shortcut asked for in portable mode: none, and the output says why
     # (Assert-HostUnchanged below: no .lnk on the desktop changed or appeared).
     $desktopInstall = Invoke-App $originalRuntime @('install', (Join-Path $originalRuntime 'lifecycle.apk'), '--desktop-shortcut') 'zip-install-desktop-shortcut'
     Assert-PortableRuntime ($desktopInstall -match 'no desktop shortcut for com\.gesher\.lifecycle') 'Portable install --desktop-shortcut did not say why it made no desktop shortcut'
-    $lifecycleRecordText = Get-Content -LiteralPath (Join-Path $original 'Data\data\data\com.gesher.lifecycle\gesher-shell\shortcut.properties') -Raw
+    $lifecycleRecordText = Get-Content -LiteralPath (Join-Path $original 'Data\public-shell\com.gesher.lifecycle\shortcut.properties') -Raw
     Assert-PortableRuntime ($lifecycleRecordText -notmatch '(?m)^desktop_link=') 'Portable install recorded a desktop shortcut'
     $launched = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'zip-launch-lifecycle'
-    Assert-PortableRuntime ($launched.Contains('LifecycleActivity onResume') -and $launched.Contains('gesher-app: done')) 'Portable lifecycle did not reach onResume through the real Android runtime'
+    Assert-PortableRuntime ($launched.Contains('LifecycleActivity onResume') -and $launched -match '(?m)^exited\tcom\.gesher\.lifecycle\t0\s*$') 'Portable lifecycle did not reach onResume and actually exit successfully through the real Android runtime'
     if ($ComponentsApk) {
         $null = Invoke-App $originalRuntime @('install', $ComponentsApk) 'zip-install-components'
     } else { Write-Host 'LIMIT: no ComponentsApk supplied; custom URI protocol candidate was not exercised.' }
@@ -351,11 +405,49 @@ namespace Gesher {
     $listing = Invoke-App $originalRuntime @('list') 'zip-list'
     Assert-PackageProfile $listing $original $originalRuntime
     Assert-HostUnchanged 'zip-app-install'
-    $userFile = Join-Path $original 'Data\data\data\com.gesher.lifecycle\portable-check.txt'
+    $originalPrivateData = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $original 'Data')) 'data'
+    $userFile = Join-Path $originalPrivateData 'data\com.gesher.lifecycle\portable-check.txt'
     [IO.File]::WriteAllText($userFile, [guid]::NewGuid().ToString('N'))
     $userHash = File-Hash $userFile
     Stop-PortableDevice $original $originalRuntime 'zip-shutdown-before-copy'
-    $originalRegistryHash = File-Hash (Join-Path $original 'Data\data\system\packages.list')
+    $originalRegistryHash = File-Hash (Join-Path $originalPrivateData 'system\packages.list')
+    $snapshot = Join-Path $original 'Data\portable-data.gsh'
+    $originalSnapshotHash = File-Hash $snapshot
+
+    $null = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'open-before-save-failure'
+    [IO.File]::WriteAllText($userFile, 'Latest unsaved fixture ' + [guid]::NewGuid().ToString('N'))
+    $userHash = File-Hash $userFile
+    $snapshotAttributes = [IO.File]::GetAttributes($snapshot)
+    try {
+        [IO.File]::SetAttributes($snapshot, $snapshotAttributes -bor [IO.FileAttributes]::ReadOnly)
+        $null = Invoke-App $originalRuntime @('shutdown') 'refuse-readonly-portable-save' 90 -ExpectFailure
+        Assert-PortableRuntime ((File-Hash $snapshot) -ceq $originalSnapshotHash -and (File-Hash $userFile) -ceq $userHash) 'Failed portable save changed the committed snapshot or lost latest private data'
+        $null = Invoke-App $originalRuntime @('shutdown') 'unsaved-stopped-realm-shutdown' -ExpectFailure
+    } finally { [IO.File]::SetAttributes($snapshot, $snapshotAttributes) }
+    $recoveredSave = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'recover-private-data-after-save-failure'
+    Assert-PortableRuntime ($recoveredSave.Contains('LifecycleActivity onResume') -and (File-Hash $userFile) -ceq $userHash) 'Retry replaced latest private data with the older portable snapshot'
+    Stop-PortableDevice $original $originalRuntime 'commit-recovered-portable-data'
+    $originalSnapshotHash = File-Hash $snapshot
+    $context = [Convert]::ToHexString([IO.File]::ReadAllBytes((Join-Path $originalPrivateData 'system\portable-context')))
+    $null = Invoke-App $originalRuntime @('list') 'wrong-portable-password' -ExpectFailure -PasswordResponse wrong
+    Assert-PortableRuntime ($script:lastProcessExit -eq 86 -and $script:lastPasswordPrompts -eq 3) 'Wrong password was not refused by actual authority authentication'
+    Assert-PortableRuntime ((File-Hash $snapshot) -ceq $originalSnapshotHash -and (File-Hash $userFile) -ceq $userHash) 'Failed password changed committed or cached application data'
+    $null = Invoke-App $originalRuntime @('list') 'cancel-portable-password' -ExpectFailure -PasswordResponse cancel
+    Assert-PortableRuntime ($script:lastProcessExit -eq 1223 -and $script:lastPasswordPrompts -eq 1) 'Cancelling portable unlock did not cancel the operation'
+    $snapshotBytes = [IO.File]::ReadAllBytes($snapshot)
+    try {
+        $damaged = [byte[]]$snapshotBytes.Clone(); $damaged[120] = $damaged[120] -bxor 1
+        [IO.File]::WriteAllBytes($snapshot, $damaged)
+        $null = Invoke-App $originalRuntime @('list') 'tampered-portable-snapshot' -ExpectFailure
+        Assert-PortableRuntime ((File-Hash $userFile) -ceq $userHash) 'Tamper failure published a partial imported generation'
+        [IO.File]::WriteAllBytes($snapshot, $snapshotBytes[0..63])
+        $null = Invoke-App $originalRuntime @('list') 'truncated-portable-snapshot' -ExpectFailure
+        Assert-PortableRuntime ((File-Hash $userFile) -ceq $userHash) 'Truncation failure replaced valid private app data'
+    } finally { [IO.File]::WriteAllBytes($snapshot, $snapshotBytes) }
+    $restored = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'unlock-after-refused-snapshots'
+    Assert-PortableRuntime ($restored.Contains('LifecycleActivity onResume')) 'Original profile did not recover after failed authentication/import'
+    Stop-PortableDevice $original $originalRuntime 'shutdown-after-import-recovery'
+    $originalSnapshotHash = File-Hash $snapshot
 
     # Keep the original populated code tree present. A missing-old-path-only
     # relocation fallback would otherwise pass without providing copy isolation.
@@ -363,24 +455,31 @@ namespace Gesher {
     $ownedRoots.Add($copy)
     Copy-Item -LiteralPath $original -Destination $copy -Recurse
     $copyRuntime = Join-Path $copy 'App'
-    Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $original 'Data\data\app') -PathType Container) 'Original populated profile vanished before copied-profile validation'
+    Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $originalPrivateData 'app') -PathType Container) 'Original populated private profile vanished before copied-profile validation'
     Assert-Layout $copy $copyRuntime
     $copiedLaunch = Invoke-App $copyRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'copy-launch-lifecycle'
     Assert-PortableRuntime ($copiedLaunch.Contains('LifecycleActivity onResume')) 'Copied profile could not execute its installed lifecycle activity'
     $copyList = Invoke-CheckedProcess (Join-Path $copy 'Gesher.exe') @('list') $copy 'copy-public-launcher-list'
     Assert-PackageProfile $copyList $copy $copyRuntime
-    Assert-PortableRuntime ((File-Hash (Join-Path $copy 'Data\data\data\com.gesher.lifecycle\portable-check.txt')) -ceq $userHash) 'Copied profile lost private app data'
-    Assert-PortableRuntime ((File-Hash (Join-Path $original 'Data\data\system\packages.list')) -ceq $originalRegistryHash -and (File-Hash $userFile) -ceq $userHash) 'Running the copied profile mutated original package data'
+    $copyPrivateData = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $copy 'Data')) 'data'
+    Assert-PortableRuntime ((File-Hash (Join-Path $copyPrivateData 'data\com.gesher.lifecycle\portable-check.txt')) -ceq $userHash) 'Copied profile lost private app data'
+    $copyContext = [IO.File]::ReadAllBytes((Join-Path $copyPrivateData 'system\portable-context'))
+    Assert-PortableRuntime ([Convert]::ToHexString($copyContext) -cne $context -and [BitConverter]::ToUInt32($copyContext, 24) -eq 0) 'Copied private profile retained its source Windows consent context'
+    Assert-PortableRuntime ((File-Hash (Join-Path $originalPrivateData 'system\packages.list')) -ceq $originalRegistryHash -and (File-Hash $userFile) -ceq $userHash -and (File-Hash $snapshot) -ceq $originalSnapshotHash) 'Running the copied profile mutated original package data or ciphertext'
     Stop-PortableDevice $copy $copyRuntime 'copy-shutdown-before-update'
     [IO.File]::WriteAllText((Join-Path $copy 'Gesher.exe'), 'stale public launcher fixture; never executed')
     Invoke-PortableSetup $copyRuntime 'app-layout-update'
     Assert-Layout $copy $copyRuntime
     Assert-PortableRuntime (-not (Test-Path -LiteralPath (Join-Path $copyRuntime 'portable.marker'))) 'App update created a second portable root inside App'
-    Assert-PortableRuntime ((File-Hash (Join-Path $copy 'Data\data\data\com.gesher.lifecycle\portable-check.txt')) -ceq $userHash) 'App-layout update changed private app data'
+    Assert-PortableRuntime ((File-Hash (Join-Path $copyPrivateData 'data\com.gesher.lifecycle\portable-check.txt')) -ceq $userHash) 'App-layout update changed private app data'
     $afterUpdate = Invoke-CheckedProcess (Join-Path $copy 'Gesher.exe') @('list') $copy 'updated-public-launcher-list'
+    Assert-PortableRuntime ($script:lastPasswordPrompts -eq 1) 'The updated public launcher did not show the real portable unlock dialog'
     Assert-PackageProfile $afterUpdate $copy $copyRuntime
     if ($ComponentsApk) {
         $null = Invoke-App $copyRuntime @('uninstall', 'com.gesher.components') 'copy-remove-components'
+        $remaining = Invoke-App $copyRuntime @('list') 'copy-list-after-component-removal'
+        Assert-PortableRuntime ($remaining -notmatch '(?m)^package\tcom\.gesher\.components\t' -and $remaining -match '(?m)^package\tcom\.gesher\.lifecycle\t') 'Copied-profile uninstall did not remove exactly the selected app'
+        Assert-PortableRuntime ((File-Hash (Join-Path $originalPrivateData 'system\packages.list')) -ceq $originalRegistryHash -and (File-Hash $userFile) -ceq $userHash -and (File-Hash $snapshot) -ceq $originalSnapshotHash) 'Uninstalling from the copy changed the original private profile or encrypted snapshot'
         Assert-HostUnchanged 'portable-protocol-removal'
     }
     # An APK dropped on the portable Gesher.exe (Explorer's bare form): the
@@ -427,10 +526,23 @@ namespace Gesher {
 } finally {
     foreach ($root in $ownedRoots) {
         try {
+            if (-not (Is-InDirectory $root $work)) { throw 'Refusing cleanup outside the unique test workspace' }
+            if (Test-Path -LiteralPath $root) {
+                $privateRealm = Get-GesherPrivateRealmForTest (Join-Path $root 'Data')
+                $runtime = if (Test-Path -LiteralPath (Join-Path $root 'App\gesher-app.ps1')) { Join-Path $root 'App' } else { $root }
+                if (Test-Path -LiteralPath $privateRealm) {
+                    $privateLogs = Join-Path $privateRealm 'logs'
+                    if (Test-Path -LiteralPath $privateLogs) {
+                        Copy-Item -LiteralPath $privateLogs -Destination (Join-Path $logs ((Split-Path $root -Leaf) + '-private-device')) -Recurse -Force
+                    }
+                    # The private device uses immutable Program Files images,
+                    # so killing only portable-folder processes cannot stop it.
+                    $null = Invoke-App $runtime @('shutdown') 'cleanup-owned-private-portable-profile' 90
+                }
+            }
             Stop-OwnedProcesses $root
             if (@(Owned-Processes $root).Count) { throw "Runtime processes remain under $root" }
             if (Test-Path -LiteralPath $root) {
-                if (-not (Is-InDirectory $root $work)) { throw 'Refusing cleanup outside the unique test workspace' }
                 $profileLogs = Join-Path $root 'Data\logs'
                 if (Test-Path -LiteralPath $profileLogs) {
                     Copy-Item -LiteralPath $profileLogs -Destination (Join-Path $logs ((Split-Path $root -Leaf) + '-device')) -Recurse -Force

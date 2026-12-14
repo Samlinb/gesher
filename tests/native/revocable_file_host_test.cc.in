@@ -77,6 +77,7 @@ static HANDLE MutexHandle(const wchar_t* name, bool create) {
   fd = host::Own(fd);
   host::Require(fd >= 0);
   mutex_views.emplace(fd, view);
+  host::mutex_metadata.emplace(fd, host::MutexMetadata{L"\\BaseNamedObjects\\" + std::wstring(name), 0x1f0001});
   SetLastError(ERROR_SUCCESS);
   return host::Handle(fd);
 }
@@ -86,7 +87,9 @@ static HANDLE CreateMutexW(void*, BOOL owner, const wchar_t* name) {
 }
 static HANDLE OpenMutexW(DWORD access, BOOL inherit, const wchar_t* name) {
   host::Require(access == (SYNCHRONIZE | MUTEX_MODIFY_STATE) && !inherit);
-  return MutexHandle(name, false);
+  const HANDLE result = MutexHandle(name, false);
+  if (result) host::mutex_metadata[host::Native(result)].access = access;
+  return result;
 }
 static HANDLE CreateMutexExW(void* attributes, const wchar_t* name, DWORD flags, DWORD access) {
   host::Require(!attributes && !flags && access == (SYNCHRONIZE | MUTEX_MODIFY_STATE));
@@ -95,6 +98,7 @@ static HANDLE CreateMutexExW(void* attributes, const wchar_t* name, DWORD flags,
     result = MutexHandle(name, false);
     if (result) SetLastError(ERROR_ALREADY_EXISTS);
   }
+  if (result) host::mutex_metadata[host::Native(result)].access = access;
   return result;
 }
 // Finite waits are real timed waits. A test may shorten the actual wait while
@@ -103,6 +107,7 @@ static DWORD last_finite_wait = 0;
 static DWORD finite_wait_override = 0;
 static DWORD WaitForSingleObject(HANDLE handle, DWORD timeout) {
   auto found = mutex_views.find(host::Native(handle));
+  if (found == mutex_views.end()) return HostWaitForSingleObject(handle, timeout);
   host::Require(found != mutex_views.end());
   int result;
   if (timeout == INFINITE) {
@@ -127,6 +132,7 @@ static DWORD WaitForSingleObject(HANDLE handle, DWORD timeout) {
 }
 static BOOL ReleaseMutex(HANDLE handle) {
   auto found = mutex_views.find(host::Native(handle));
+  if (found == mutex_views.end()) return HostReleaseMutex(handle);
   host::Require(found != mutex_views.end());
   return pthread_mutex_unlock(found->second) == 0;
 }
@@ -349,7 +355,8 @@ int main() {
   int reused = NewFile("unrelated");
   Check(reused == fd && Write(reused, "reused", 6) == 6, "numeric fd reuse does not inherit revocation");
   CloseFd(reused);
-  Check(host::owned.size() == initial_handles && host::views.size() == initial_views && mutex_views.empty(),
+  Check(host::owned.size() == initial_handles && host::views.size() == initial_views && mutex_views.empty() &&
+        host::mutexes.empty() && host::mutex_metadata.empty(),
         "all owned native handles and section views are released");
   for (const auto& object : named_objects) shm_unlink(object.c_str());
   std::printf("revocable file contracts: %u checks, 0 failures; Linux boundary only\n", checks);

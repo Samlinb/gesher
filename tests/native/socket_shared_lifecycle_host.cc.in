@@ -171,6 +171,12 @@ ptrdiff_t ReceivePreparedSocket(const std::shared_ptr<PreparedSocketReceive>&, w
 }
 }  // namespace gesher
 
+// Loopback relays are never attached to these managed shared sockets; the
+// relay and datagram close paths have their own fixtures.
+namespace gesher::loopback_relay {
+class Client { public: void Close() { std::abort(); } };
+class DatagramClient { public: int CommitClose() { std::abort(); } void Close() { std::abort(); } };
+}
 namespace gesher::ws {
 namespace shared = gesher::socket_shared;
 constexpr SHORT POLLRDNORM = 1, POLLWRNORM = 2, POLLERR = 4, POLLHUP = 8;
@@ -179,6 +185,15 @@ static RecordHead peek_head = RecordHead::kRecord;
 struct UnixRecordHeader {};
 RecordHead PeekHead(Socket, UnixRecordHeader*, size_t*) { return peek_head; }
 int Fail() { return errno = EIO, -1; }
+int ErrnoFromWsa(int) { std::abort(); }
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->datagram_relay : nullptr;
+}
+std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->relay : nullptr;
+}
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
 void SeqpacketBeforeCloseImpl(Socket, SocketDescription&) { ++old_drains; }
 void UnixPairBeforeClose(Socket, SocketDescription& description) {
   if (description.unix_stream_pair.load() || description.unix_datagram_pair.load() || description.unix_named_stream.load())
@@ -188,8 +203,8 @@ ULONGLONG DeadlineAfter(int milliseconds) { return now + milliseconds; }
 int MillisUntil(ULONGLONG deadline) { return now >= deadline ? 0 : static_cast<int>(deadline - now); }
 int GetOption(Socket, Option, int* out) { *out = timeout_ms; return 0; }
 int SetNonBlocking(Socket, bool) { ++native_modes; return 0; }
-int GetPeerName(Socket, Address*) { ++native_peer_calls; return errno = ENOTCONN, -1; }
-int Shutdown(Socket socket, bool, bool) {
+int GetPeerName(Socket, Address*, const std::shared_ptr<SocketDescription>&) { ++native_peer_calls; return errno = ENOTCONN, -1; }
+int Shutdown(Socket socket, bool, bool, const std::shared_ptr<SocketDescription>&) {
   ++raw_shutdowns; shutdown_socket = socket; events.push_back("shutdown");
   if (shutdown_error) { wsa_error = 10054; errno = shutdown_error; return -1; }
   return 0;

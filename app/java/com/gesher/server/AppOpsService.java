@@ -176,6 +176,51 @@ public final class AppOpsService extends IAppOpsService.Default {
         if (packageFor(uid, name) == null) return MODE_ERRORED;
         return raw(mStore.state(), op, uid, name);
     }
+
+    /** Clipboard policy for a host-admitted signed APK, including transient APKs. */
+    boolean scopedClipboardAllowed(PermissionPolicy.ScopedOwner owner, int op,
+            boolean foreground, String tag, boolean checkOnly) {
+        if (!owner.isCurrent() || (op != OP_READ_CLIPBOARD && op != OP_WRITE_CLIPBOARD)) {
+            return false;
+        }
+        ApkPackage code = owner.code();
+        return scopedClipboardMode(code, op, foreground, attribution(code, tag), checkOnly) == MODE_ALLOWED;
+    }
+
+    private int scopedClipboardMode(ApkPackage code, int op, boolean foreground,
+            String tag, boolean checkOnly) {
+        if (restricted(op, code.uid(), code.packageName, tag, checkOnly)) return MODE_IGNORED;
+        int switchOp = switchOp(op);
+        int mode = raw(mStore.state(), switchOp, code.uid(), code.packageName);
+        if (mode != MODE_FOREGROUND) return mode;
+        if (foreground) {
+            return evaluateForeground(switchOp, new UidState(UID_STATE_TOP, 0));
+        }
+        refreshUidStates();
+        synchronized (mLock) {
+            return evaluate(op, code.uid(), mode);
+        }
+    }
+
+    /** Note a transfer against the native lease's package and UID, even before installation. */
+    boolean noteScopedClipboard(PermissionPolicy.ScopedOwner owner, int op, boolean foreground,
+            String tag) {
+        if (!owner.isCurrent() || (op != OP_READ_CLIPBOARD && op != OP_WRITE_CLIPBOARD)) {
+            return false;
+        }
+        ApkPackage code = owner.code();
+        OpKey key = new OpKey(op, code.uid(), code.packageName, attribution(code, tag), 0);
+        int mode = scopedClipboardMode(code, op, foreground, key.tag, false);
+        if (!owner.isCurrent()) return false;
+        synchronized (mLock) {
+            long state = foreground ? AppOpsManager.makeKey(UID_STATE_TOP, OP_FLAG_SELF)
+                    : eventKey(key.uid, OP_FLAG_SELF);
+            recordAtState(key, mode == MODE_ALLOWED, state, null);
+            notifyNoted(key, OP_FLAG_SELF, mode);
+        }
+        return mode == MODE_ALLOWED;
+    }
+
     @Override public int checkOperationRaw(int code, int uid, String name, String tag) {
         return checkOperationRawForDevice(code, uid, name, tag, 0);
     }
@@ -573,16 +618,22 @@ public final class AppOpsService extends IAppOpsService.Default {
         return AppOpsManager.makeKey(mUidStates.getOrDefault(uid, UidState.absent()).state, flags);
     }
     private void record(OpKey key, boolean allowed, int flags, AppOpsManager.OpEventProxyInfo proxy) {
+        recordAtState(key, allowed, eventKey(key.uid, flags), proxy);
+    }
+    private void recordAtState(OpKey key, boolean allowed, long state, AppOpsManager.OpEventProxyInfo proxy) {
         History history = mHistory.computeIfAbsent(key, ignored -> new History());
-        (allowed ? history.access : history.reject).put(eventKey(key.uid, flags),
+        (allowed ? history.access : history.reject).put(state,
                 new AppOpsManager.NoteOpEvent(System.currentTimeMillis(), -1, proxy));
     }
     private void startRunning(Started started) {
+        startRunning(started, eventKey(started.key.uid, started.operationFlags));
+    }
+    private void startRunning(Started started, long stateKey) {
         if (started.running) return;
         started.running = true; started.startTime = SystemClock.elapsedRealtime(); started.wallTime = System.currentTimeMillis();
         History history = mHistory.computeIfAbsent(started.key, ignored -> new History());
         if (history.active++ == 0) notifyActive(started, true);
-        started.stateKey = eventKey(started.key.uid, started.operationFlags);
+        started.stateKey = stateKey;
         history.access.put(started.stateKey, new AppOpsManager.NoteOpEvent(started.wallTime, -1, started.proxy));
         if (started.everStarted) notifyStarted(started.key, MODE_ALLOWED, started.operationFlags,
                 started.attributionFlags, started.chain, START_TYPE_RESUMED);
@@ -612,6 +663,63 @@ public final class AppOpsService extends IAppOpsService.Default {
     }
     private static boolean shouldStart(int mode, boolean startDefault) {
         return mode == MODE_ALLOWED || mode == MODE_DEFAULT && startDefault;
+    }
+
+    // These sessions originate in the trusted Windows camera broker. They also
+    // cover a transient scoped APK which is not published as an installed app.
+    private final Set<Started> mCameraDeliveries = new HashSet<>();
+
+    final class CameraDelivery implements AutoCloseable {
+        private final Started mStarted;
+        private final java.util.function.IntSupplier mPolicy;
+
+        CameraDelivery(Started started, java.util.function.IntSupplier policy) {
+            mStarted = started;
+            mPolicy = policy;
+        }
+
+        boolean check() {
+            int foregroundState = mPolicy.getAsInt();
+            synchronized (mLock) {
+                if (foregroundState >= 0 && mCameraDeliveries.contains(mStarted)) {
+                    if (!restricted(OP_CAMERA, mStarted.key.uid, mStarted.key.name,
+                            mStarted.key.tag, false)) return true;
+                }
+                close();
+                return false;
+            }
+        }
+
+        @Override public void close() {
+            synchronized (mLock) {
+                if (mCameraDeliveries.remove(mStarted)) stopRunning(mStarted);
+            }
+        }
+    }
+
+    CameraDelivery startCameraDelivery(ApkPackage owner, String tag, java.util.function.IntSupplier policy) {
+        int state = policy.getAsInt();
+        OpKey key = new OpKey(OP_CAMERA, owner.uid(), owner.packageName, attribution(owner, tag), 0);
+        synchronized (mLock) {
+            if (state < 0 || restricted(OP_CAMERA, key.uid, key.name, key.tag, false)) {
+                record(key, false, OP_FLAG_SELF, null);
+                notifyStarted(key, MODE_IGNORED, OP_FLAG_SELF, 0, -1, START_TYPE_FAILED);
+                return null;
+            }
+            Started started = new Started(key, false, 0, -1, OP_FLAG_SELF, null);
+            mCameraDeliveries.add(started);
+            startRunning(started, AppOpsManager.makeKey(state, OP_FLAG_SELF));
+            notifyStarted(key, MODE_ALLOWED, OP_FLAG_SELF, 0, -1, START_TYPE_STARTED);
+            return new CameraDelivery(started, policy);
+        }
+    }
+
+    private void stopCameraDeliveries(String name) {
+        mCameraDeliveries.removeIf(started -> {
+            if (!started.key.name.equals(name)) return false;
+            stopRunning(started);
+            return true;
+        });
     }
     private void refreshRunningOperations() {
         synchronized (mLock) {
@@ -917,6 +1025,7 @@ public final class AppOpsService extends IAppOpsService.Default {
                 });
                 if (client.starts.isEmpty()) empty.add(client);
             }
+            stopCameraDeliveries(name);
             mHistory.keySet().removeIf(key -> key.name.equals(name));
         }
         for (Client client : empty) releaseEmpty(client);
@@ -931,6 +1040,7 @@ public final class AppOpsService extends IAppOpsService.Default {
         // identity's mode, and an obsolete process cannot keep attributed starts alive.
         List<Client> empty = new ArrayList<>();
         synchronized (mLock) {
+            stopCameraDeliveries(pkg.packageName);
             for (Client client : mClients.values()) {
                 client.starts.entrySet().removeIf(entry -> {
                     Started started = entry.getValue();

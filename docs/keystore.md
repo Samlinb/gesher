@@ -3,9 +3,10 @@
 Gesher installs an `AndroidKeyStore` JCA provider in each app process
 (`app/java/com/gesher/app/AndroidKeyStore.java`). Android's provider talks to the
 keystore2 service and KeyMint; Gesher has neither, so the keys are software keys
-kept in the app's data directory (`.gesher-keystore`). They have no hardware,
-encryption or user-authentication binding. The provider is not an OS isolation
-boundary between processes of the same Windows user.
+kept in the app's data directory (`.gesher-keystore`). They have no hardware or
+user-authentication binding. Their persisted store is encrypted with Windows
+user-scoped DPAPI under the runtime's Windows identity. The provider is not an OS
+isolation boundary between processes of the same Windows user.
 
 ## What apps get
 
@@ -87,30 +88,32 @@ RSA details, as Android's provider:
 
 ## Keys from earlier Gesher versions
 
-Stores written before authorizations existed (format GKS1) are rewritten once in
-the current format when first read, under the store lock:
+The trusted host archives original bytes whose historical authentication
+requirements were not persisted, before application startup. This includes GKS1
+and nontrusted entries without authorizations in the intermediate formats.
+`GKA1` is the host-sanitized metadata format: aliases, dates and public certificates
+remain visible, but unknown-authorized key material is absent. Accessing such a
+key throws `UnrecoverableKeyException` / `UnrecoverableEntryException`.
 
-- **Symmetric keys are restricted like Android's** (maintainer decision): they
-  become opaque, non-exportable handles (`getEncoded()` and `getFormat()` return
-  null) with a legacy authorization that keeps the operations the raw key was
-  usable for, so ciphertext they protect stays readable through the keystore with
-  the same transformation. AES keys encrypt and decrypt with every block mode
-  (ECB, CBC, CTR, GCM) and padding (none, PKCS7), and a caller-provided IV is
-  allowed (randomized encryption is not required). JCA's names for the PKCS7 rule,
-  `AES/ECB/PKCS5Padding`, `AES/CBC/PKCS5Padding` and `AES`, reach the keystore
-  cipher. HMAC keys sign and verify with their digest. A legacy secret key of
-  another algorithm is hidden and kept, as an unsupported private key (below).
-  Symmetric keys without an authorization in the formats between GKS1 and the
-  current one are treated the same way.
-- RSA and EC keys get Android's legacy authorization (above) and become opaque
-  handles, with an identity derived from the alias and creation time so a handle
-  stays valid across the rewrite.
+Main's explicit persisted authorizations remain intact, including purpose, digest,
+mode, padding, validity and remaining uses. They are never replaced with a broader
+legacy authorization merely because a historical record omitted its policy.
+Modern non-authenticated entries written by the earlier PR format are recognized
+by a complete structural parse. An ambiguous nonempty old format fails closed,
+retaining its original bytes. The collision between draft PR GKS3 encryption and
+main's GKS3 revision format cannot establish a safe interpretation; unknown data
+is preserved instead of being granted fabricated authorizations.
 
 ## The store
 
-- One file per app, shared by its processes. It is written in format GKS4, or GKS5 (each
-  authorization with its uses left) while a key has a usage count, so a store without one
-  stays readable by versions that know only GKS4. Writers hold a lock file
+- One file per app, shared by its processes. `GKP1` is the DPAPI envelope, which
+  deliberately has a separate namespace from main's GKS1 through GKS5 plaintext formats.
+  Its inner records use GKS4, GKS5 for usage counts, or GKS6 when archived metadata
+  is retained (an archived flag before each key encoding, and usage-count fields
+  in every authorization). Valid unencrypted stores are sealed on first access,
+  including read-only application requests. Older runtimes cannot read GKP1.
+  Serialization and DPAPI protection finish before a temporary file exists;
+  no plaintext write fallback is available. Writers hold a bounded lock file
   (`.gesher-keystore.lock`), reload the file, and publish a new version by writing
   a temporary file and renaming it over the store. A temporary file present while
   the lock is held was left by a writer that died before publishing; the next
@@ -145,3 +148,38 @@ quarantine of an unreadable file, abandoned temporary files, and two writer
 processes sharing one store. `tests/apps/keystore` is a signed fixture app using the
 same API; the package job runs it on the installed Gesher runtime
 (`run-windows.ps1`). No CI job runs it on Android.
+
+## Threat model and validation limits
+
+The installed launcher requests the private service runtime for ordinary device
+commands. It uses `NT SERVICE\GesherProtectedRuntime` and restrictive
+service/package ACLs, so the desktop user cannot read another isolated package's
+files or invoke DPAPI as the private identity. This remains a software keystore:
+key operations execute in the admitted application's process, and keys are not
+claimed to be hardware backed or resistant to compromise of that application,
+the trusted service, an administrator or the Windows kernel.
+
+Existing desktop-user data is imported only through the elevated migration
+transaction. It preserves a private recovery copy, rewraps known DPAPI records
+under the destination identity, verifies the new tree and retires the original
+readable bytes before allowing startup. Retained read handles, unsupported
+directory streams and ambiguous recovery state cause migration to fail. Changing
+an individual application's isolation setting rotates that package's CE/DE data
+under a stopped-installation fence; approval exposes only the selected package's
+current data to the desktop identity. The setting intentionally removes that
+package's protection from same-user malware.
+
+Portable and explicitly retained legacy desktop-identity execution have the
+desktop user's DPAPI protection. Same-user malware can invoke DPAPI as that
+user; those routes do not establish the separate-identity protection above.
+The new installed default and its migration, update, clear-data, backup, recovery
+and opt-out paths still require complete installed-runtime qualification before
+issue #783 can be considered closed.
+
+The framework workflow retains the full opaque-key/authorization operation
+contracts and adds Windows 2022/2025 host JVM persistence tests using the real
+production DPAPI JNI implementation. Linux uses an explicitly isolated AES-GCM
+serialization fixture, providing no Windows protection evidence. Known-policy
+historical compatibility fixtures supply explicit authorizations; independent
+unknown-policy fixtures verify refusal and byte preservation. Neither host JVM
+nor a lowbox DPAPI primitive test establishes full service-identity ART execution.

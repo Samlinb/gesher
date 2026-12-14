@@ -112,7 +112,9 @@ jint Gesher_FileDispatcherImpl_lock0(JNIEnv* env, jclass, jobject fdo, jboolean 
     if (ret == 0) {
       return 0;  // sun.nio.ch.FileDispatcher.LOCKED
     }
-    if (errno != EAGAIN && errno != EACCES) {
+    // Gesher's record-lock engine uses EAGAIN for a conflicting owner.
+    // EACCES is an authentication/metadata access failure, not contention.
+    if (errno != EAGAIN) {
       break;
     }
     if (block == JNI_TRUE) {
@@ -121,13 +123,17 @@ jint Gesher_FileDispatcherImpl_lock0(JNIEnv* env, jclass, jobject fdo, jboolean 
   }
 
   if (ret != 0) {
-    if (errno == EAGAIN || errno == EACCES) {
+    const int error = errno;
+    if (error == EAGAIN && block != JNI_TRUE) {
       return -1;  // sun.nio.ch.FileDispatcher.NO_LOCK
     }
-    if (errno == EINTR) {
+    if (error == EINTR) {
       return 2;  // sun.nio.ch.FileDispatcher.INTERRUPTED
     }
-    ThrowIoException(env, "Lock failed");
+    // FileChannel.lock assumes a non-interrupted return acquired the lock;
+    // NO_LOCK is meaningful only to FileChannel.tryLock.
+    const std::string message = "Lock failed (errno " + std::to_string(error) + ")";
+    ThrowIoException(env, message.c_str());
     return -1;
   }
   return 0;
@@ -152,7 +158,9 @@ void Gesher_FileDispatcherImpl_release0(JNIEnv* env, jclass, jobject fdo, jlong 
   fl.l_type = F_UNLCK;
 
   if (fcntl(fd, F_SETLK, &fl) < 0) {
-    ThrowIoException(env, "Release failed");
+    const int error = errno;
+    const std::string message = "Release failed (errno " + std::to_string(error) + ")";
+    ThrowIoException(env, message.c_str());
   }
 }
 

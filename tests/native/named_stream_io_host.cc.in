@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -108,6 +109,12 @@ ptrdiff_t SendUnixSeqpacket(Socket, const Buffer*, size_t, int,
                            std::shared_ptr<SocketDescription>&, bool, const RightsToken*) { return -1; }
 ptrdiff_t SendUnixDatagram(Socket, const Buffer*, size_t, int, const Address*,
                          std::shared_ptr<SocketDescription>&, bool, const RightsToken*) { return -1; }
+// The protected runtime's datagram and loopback relays (winsock_datagram.inc,
+// RelayIo): these named stream ends have none, so reaching one is a fixture error.
+bool Datagram(const std::shared_ptr<SocketDescription>&) { return false; }
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>&) { return false; }
+template <typename... Args> ptrdiff_t DatagramIoOwned(Args&&...) { std::abort(); }
+template <typename... Args> ptrdiff_t RelayIo(Args&&...) { std::abort(); }
 
 @STREAM_RECEIVED@
 @FIRST_BYTES@

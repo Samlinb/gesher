@@ -5,6 +5,12 @@ Status: proposed, 2026-11-23. Milestone M1 (proof of concept) implemented behind
 implementation map and the proof of concept's results are in
 [docs/sandbox.md](../sandbox.md).
 
+The original M1 design below is historical. The current implementation extends
+it with authenticated service-owned installed execution, a separate Windows
+identity (issue #783), WTS desktop helpers and native WFP network enforcement.
+See [the current launch and qualification status](../sandbox.md). Standalone
+execution retains its contained desktop-identity supervisor.
+
 ## Context
 
 Android isolates every application in a kernel sandbox: its own Linux UID,

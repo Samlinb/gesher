@@ -11,12 +11,14 @@
 // There is no /system/bin/linker: Gesher runs no 32-bit code.
 
 #include "system_linker.h"
+#include "../../elf/system_linker_image.h"
 
 #include <errno.h>
 #include <windows.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -27,110 +29,28 @@
 #include <vector>
 
 #include "internal.h"
+#include "../../usb_storage/protected_runtime_client.h"
 
 namespace gesher::system_linker {
 namespace {
 
-constexpr char kNoteName[] = "Gesher";
-constexpr char kNoteText[] =
-    "Gesher ELF loader: the dynamic linker of this process, part of Gesher's runtime. "
-    "It loads x86-64 ELF natively. Not a program: exec of /system/bin/linker64 runs the "
-    "program named after it.";
-constexpr char kComment[] = "Gesher ELF loader";
-constexpr uint32_t kNoteType = 1;
-
-void Put16(std::string* out, size_t offset, uint16_t v) {
-  for (int i = 0; i < 2; ++i) (*out)[offset + i] = static_cast<char>(v >> (8 * i));
-}
-void Put32(std::string* out, size_t offset, uint32_t v) {
-  for (int i = 0; i < 4; ++i) (*out)[offset + i] = static_cast<char>(v >> (8 * i));
-}
-void Put64(std::string* out, size_t offset, uint64_t v) {
-  for (int i = 0; i < 8; ++i) (*out)[offset + i] = static_cast<char>(v >> (8 * i));
-}
-size_t Align(std::string* out, size_t align) {
-  while (out->size() % align != 0) out->push_back('\0');
-  return out->size();
+// Bounded failure-only receipts in the protected runtime, as path.cc's
+// ProtectedOpenFailure: the step and its code (Win32 error or PathKind), never a path.
+void Unavailable(const char* phase, DWORD win32) {
+  const int saved_errno = errno;
+  const DWORD saved_error = GetLastError();
+  if (usb_storage::ProtectedRuntimeEnabled()) {
+    static std::atomic<unsigned> receipts{0};
+    if (receipts.fetch_add(1, std::memory_order_relaxed) < 8) {
+      std::fprintf(stderr, "gesher-linker: system linker unavailable phase=%s code=%lu\n", phase,
+                   static_cast<unsigned long>(win32));
+    }
+  }
+  errno = saved_errno;
+  SetLastError(saved_error);
 }
 
-std::string BuildImage() {
-  constexpr size_t kEhdr = 64, kPhdr = 56, kShdr = 64;
-  constexpr int kPhnum = 3, kShnum = 4;
-  std::string out(kEhdr + kPhnum * kPhdr, '\0');
-
-  // .note.gesher: namesz, descsz, type, name and text, each padded to 4.
-  const size_t note = Align(&out, 4);
-  out.append(12, '\0');
-  Put32(&out, note, sizeof(kNoteName));
-  Put32(&out, note + 4, sizeof(kNoteText));
-  Put32(&out, note + 8, kNoteType);
-  out.append(kNoteName, sizeof(kNoteName));
-  Align(&out, 4);
-  out.append(kNoteText, sizeof(kNoteText));
-  Align(&out, 4);
-  const size_t note_size = out.size() - note;
-
-  const size_t comment = out.size();
-  out.append(kComment, sizeof(kComment));
-
-  constexpr char kShstr[] = "\0.note.gesher\0.comment\0.shstrtab";
-  const size_t shstrtab = out.size();
-  out.append(kShstr, sizeof(kShstr));
-  const size_t shoff = Align(&out, 8);
-  out.append(kShnum * kShdr, '\0');
-  const size_t size = out.size();
-
-  // ELF header: ELF64, little-endian, ET_DYN, EM_X86_64, no entry point.
-  std::memcpy(out.data(), "\x7f" "ELF", 4);
-  out[4] = 2;  // ELFCLASS64
-  out[5] = 1;  // ELFDATA2LSB
-  out[6] = 1;  // EV_CURRENT
-  Put16(&out, 16, 3);   // ET_DYN
-  Put16(&out, 18, 62);  // EM_X86_64
-  Put32(&out, 20, 1);   // EV_CURRENT
-  Put64(&out, 24, 0);   // e_entry
-  Put64(&out, 32, kEhdr);
-  Put64(&out, 40, shoff);
-  Put16(&out, 52, kEhdr);
-  Put16(&out, 54, kPhdr);
-  Put16(&out, 56, kPhnum);
-  Put16(&out, 58, kShdr);
-  Put16(&out, 60, kShnum);
-  Put16(&out, 62, 3);  // .shstrtab
-
-  auto phdr = [&](int i, uint32_t type, uint32_t flags, uint64_t offset, uint64_t filesz,
-                  uint64_t align) {
-    const size_t p = kEhdr + i * kPhdr;
-    Put32(&out, p, type);
-    Put32(&out, p + 4, flags);
-    Put64(&out, p + 8, offset);
-    Put64(&out, p + 16, offset);  // p_vaddr: loaded at its file offset
-    Put64(&out, p + 24, offset);
-    Put64(&out, p + 32, filesz);
-    Put64(&out, p + 40, filesz);
-    Put64(&out, p + 48, align);
-  };
-  phdr(0, 1, 4, 0, size, 4096);              // PT_LOAD, R: the whole file, no code
-  phdr(1, 4, 4, note, note_size, 4);         // PT_NOTE
-  phdr(2, 0x6474e551, 6, 0, 0, 16);          // PT_GNU_STACK, RW
-
-  auto shdr = [&](int i, uint32_t name, uint32_t type, uint64_t flags, uint64_t offset,
-                  uint64_t sh_size, uint64_t align, uint64_t entsize) {
-    const size_t s = shoff + i * kShdr;
-    Put32(&out, s, name);
-    Put32(&out, s + 4, type);
-    Put64(&out, s + 8, flags);
-    Put64(&out, s + 16, (flags & 2) != 0 ? offset : 0);
-    Put64(&out, s + 24, offset);
-    Put64(&out, s + 32, sh_size);
-    Put64(&out, s + 48, align);
-    Put64(&out, s + 56, entsize);
-  };
-  shdr(1, 1, 7, 2, note, note_size, 4, 0);                    // .note.gesher: SHT_NOTE, ALLOC
-  shdr(2, 14, 1, 0x30, comment, sizeof(kComment), 1, 1);      // .comment: MERGE|STRINGS
-  shdr(3, 23, 3, 0, shstrtab, sizeof(kShstr), 1, 0);          // .shstrtab
-  return out;
-}
+using image::BuildImage;
 
 std::wstring StripPrefix(const std::wstring& path) {
   if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) return L"\\\\" + path.substr(8);
@@ -146,6 +66,16 @@ std::wstring Environment(const wchar_t* name) {
   if (n == 0 || n >= size) return std::wstring();
   value.resize(n);
   return value;
+}
+
+bool CanPublish() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  DWORD contained = 0, size = 0;
+  const bool queried = GetTokenInformation(token, TokenIsAppContainer, &contained,
+                                           sizeof(contained), &size) != FALSE;
+  CloseHandle(token);
+  return queried && contained == 0;
 }
 
 // $ANDROID_DATA (a Windows or a Linux path), else %LOCALAPPDATA%\Gesher\data
@@ -348,6 +278,7 @@ std::wstring HashName() {
 struct Identity {
   bool known = false;
   std::wstring path;
+  std::wstring nt_path;
   FILE_ID_INFO id = {};
 };
 
@@ -398,6 +329,13 @@ void LearnLocked(const std::wstring& path) {
       final.resize(n);
       g_identity.path = StripPrefix(final);
     }
+    final.resize(32768);
+    n = GetFinalPathNameByHandleW(h, final.data(), static_cast<DWORD>(final.size()),
+                                  FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    if (n != 0 && n < final.size()) {
+      final.resize(n);
+      g_identity.nt_path = std::move(final);
+    }
   }
   CloseHandle(h);
 }
@@ -435,6 +373,56 @@ const std::wstring& File() {
   std::lock_guard<std::mutex> once(g_file_mutex);
   if (g_file_ready.load(std::memory_order_relaxed)) return g_file;
   [] {
+    // The protected native authority publishes this exact image before any
+    // contained SystemServer or app starts. Guests only verify and pin it;
+    // they never need write access to private system data to provide linker64.
+    const auto root = Environment(L"ANDROID_ROOT");
+    std::wstring system;
+    const PathKind root_kind = root.empty() ? PathKind::kMissing
+        : MapPath(Narrow(root.c_str()).c_str(), &system);
+    if (root.empty()) Unavailable("android-root-unset", 0);
+    else if (root_kind != PathKind::kFile) Unavailable("android-root-map", static_cast<DWORD>(root_kind));
+    if (root_kind == PathKind::kFile) {
+      auto path = system + L"\\" + image::kRuntimeLeaf;
+      if (path.rfind(L"\\\\?\\", 0) != 0) {
+        // $ANDROID_ROOT is a guest path ("/ProgramData/..." on the runtime's
+        // drive). MapPath leaves it as it is while it fits MAX_PATH, and the
+        // leaf can take it past: resolve it to its full extended-length name.
+        DWORD n = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        std::wstring full(n, L'\0');
+        if (n != 0) n = GetFullPathNameW(path.c_str(), n, full.data(), nullptr);
+        if (n == 0 || n >= full.size()) {
+          Unavailable("view-path", GetLastError());
+          return;
+        }
+        full.resize(n);
+        path = full.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + full.substr(2) : L"\\\\?\\" + full;
+      }
+      HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+        const auto image = Image();
+        LARGE_INTEGER size{};
+        std::string actual(image.size(), '\0');
+        DWORD got = 0;
+        if (GetFileSizeEx(file, &size) && size.QuadPart == static_cast<LONGLONG>(image.size()) &&
+            ReadFile(file, actual.data(), static_cast<DWORD>(actual.size()), &got, nullptr) &&
+            got == actual.size() && actual == image) {
+          g_file = path;
+          // Retain the same verified, non-writer-sharing object for life.
+          std::lock_guard<std::mutex> lock(g_identity_mutex);
+          g_identity_probed = true;
+          LearnLocked(path);
+          return;
+        }
+        Unavailable("view-verify", GetLastError());
+        CloseHandle(file);
+        return;  // A present invalid system image must not select another file.
+      }
+      const auto error = GetLastError();
+      Unavailable("view-open", error);
+      if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return;
+    }
     const std::wstring data = DataDirectory();
     if (!data.empty()) {
       const std::string image = Image();
@@ -443,9 +431,23 @@ const std::wstring& File() {
       const std::wstring name = HashName();
       const std::wstring root = data + L"\\system\\gesher-linker";
       const std::wstring dir = root + L"\\" + name;
+      const std::wstring path = dir + L"\\linker64";
+      if (!CanPublish()) {
+        // The desktop supervisor prepares this exact image and grants only
+        // read access. Never place, touch or prune files from a guest.
+        std::string existing;
+        if (ReadAll(path, &existing) && existing == image) {
+          g_file = path;
+          std::lock_guard<std::mutex> lock(g_identity_mutex);
+          g_identity_probed = true;
+          LearnLocked(path);
+        } else {
+          Unavailable("data-read", GetLastError());
+        }
+        return;
+      }
       MakeDirectories(dir);
       MarkUsed(dir);
-      const std::wstring path = dir + L"\\linker64";
       if (Place(path, image)) {
         g_file = FinalPath(path);
         // Held for the process's life without sharing write access: while a
@@ -459,10 +461,17 @@ const std::wstring& File() {
         if (!g_file.empty()) LearnLocked(g_file);
       }
       Prune(root, name);
+    } else {
+      Unavailable("data-directory", GetLastError());
     }
   }();
   g_file_ready.store(true, std::memory_order_release);
   return g_file;
+}
+
+const std::wstring& Publish() {
+  static const std::wstring unavailable;
+  return CanPublish() ? File() : unavailable;
 }
 
 bool IsName(const char* path) {
@@ -503,6 +512,12 @@ bool IsFile(const std::wstring& windows) {
   const std::wstring path = StripPrefix(windows);
   return WithIdentity([&](const Identity& id) {
     return !id.path.empty() && _wcsicmp(path.c_str(), id.path.c_str()) == 0;
+  });
+}
+
+bool IsMappedNtName(const std::wstring& name) {
+  return WithIdentity([&](const Identity& id) {
+    return !id.nt_path.empty() && id.nt_path == name;
   });
 }
 

@@ -51,6 +51,10 @@ public final class GesherService extends Binder {
     static final int LIST_ACCOUNTS = IBinder.FIRST_CALL_TRANSACTION + 17;
     static final int REMOVE_ACCOUNT = IBinder.FIRST_CALL_TRANSACTION + 18;
     static final int DEVICE_ADMIN = IBinder.FIRST_CALL_TRANSACTION + 19;
+    static final int APP_ISOLATION = IBinder.FIRST_CALL_TRANSACTION + 20;
+    static final int PRIVATE_DATA = IBinder.FIRST_CALL_TRANSACTION + 21;
+    static final int NETWORK_ACCESS = IBinder.FIRST_CALL_TRANSACTION + 22;
+    static final int PUBLIC_SHELL = IBinder.FIRST_CALL_TRANSACTION + 23;
 
     static final String EXIT_DESCRIPTOR = "com.gesher.ILaunchExit";
     static final int EXIT_STATUS = IBinder.FIRST_CALL_TRANSACTION;
@@ -91,6 +95,15 @@ public final class GesherService extends Binder {
 
     /** What the service does; the system server implements it. */
     interface Device {
+        default String privateData(String operation, String value) throws Exception {
+            throw new UnsupportedOperationException("Private data maintenance unavailable");
+        }
+        default String networkAccess(String packageName, String operation) throws Exception {
+            throw new UnsupportedOperationException("Network policy unavailable");
+        }
+        default String publicShell(String packageName) throws Exception {
+            throw new UnsupportedOperationException("Public shell metadata is unavailable");
+        }
         /** Host Settings may query/revoke, never silently activate an administrator. */
         default boolean deviceAdmin(String packageName, boolean revoke) {
             throw new UnsupportedOperationException("Device administrator controls unavailable");
@@ -104,6 +117,9 @@ public final class GesherService extends Binder {
         default String[] installConfirmed(String apk, String pkg, long version, String digest)
                 throws Exception {
             throw new UnsupportedOperationException("Confirmed host installation unavailable");
+        }
+        default String appIsolation(String packageName, String operation) throws Exception {
+            throw new UnsupportedOperationException("App isolation settings unavailable");
         }
         boolean uninstall(String packageName) throws Exception;
         String status();
@@ -168,7 +184,7 @@ public final class GesherService extends Binder {
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
-        if (code < INSTALL || code > DEVICE_ADMIN) {
+        if (code < INSTALL || code > PUBLIC_SHELL) {
             return super.onTransact(code, data, reply, flags);
         }
         data.enforceInterface(DESCRIPTOR);
@@ -179,6 +195,24 @@ public final class GesherService extends Binder {
         mDevice.touch();
         try {
             switch (code) {
+                case PRIVATE_DATA: {
+                    String operation = data.readString(), value = data.readString();
+                    data.enforceNoDataAvail();
+                    String result = mDevice.privateData(operation, value);
+                    reply.writeNoException(); reply.writeString(result); return true;
+                }
+                case PUBLIC_SHELL: {
+                    String packageName = data.readString();
+                    data.enforceNoDataAvail();
+                    String result = mDevice.publicShell(packageName);
+                    reply.writeNoException(); reply.writeString(result); return true;
+                }
+                case NETWORK_ACCESS: {
+                    String packageName = data.readString(), operation = data.readString();
+                    data.enforceNoDataAvail();
+                    String result = mDevice.networkAccess(packageName, operation);
+                    reply.writeNoException(); reply.writeString(result); return true;
+                }
                 case INSTALL: {
                     String apk = data.readString();
                     // Older launchers send only the path. Absence must preserve the
@@ -213,6 +247,15 @@ public final class GesherService extends Binder {
                     String[] result = mDevice.installConfirmed(apk, pkg, version, digest);
                     reply.writeNoException();
                     reply.writeStringArray(result);
+                    return true;
+                }
+                case APP_ISOLATION: {
+                    String pkg = data.readString();
+                    String operation = data.readString();
+                    data.enforceNoDataAvail();
+                    String result = mDevice.appIsolation(pkg, operation);
+                    reply.writeNoException();
+                    reply.writeString(result);
                     return true;
                 }
                 case UNINSTALL: {
@@ -379,6 +422,29 @@ public final class GesherService extends Binder {
             return b == null ? null : new Client(b);
         }
 
+        public String privateData(String operation, String value) throws RemoteException {
+            return twoStrings(PRIVATE_DATA, operation, value);
+        }
+        public String networkAccess(String packageName, String operation) throws RemoteException {
+            return twoStrings(NETWORK_ACCESS, packageName, operation);
+        }
+        public String publicShell(String packageName) throws RemoteException {
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR); data.writeString(packageName);
+                if (!mBinder.transact(PUBLIC_SHELL, data, reply, 0)) throw new RemoteException("Public shell metadata failed");
+                reply.readException(); String result = reply.readString(); reply.enforceNoDataAvail(); return result;
+            } finally { data.recycle(); reply.recycle(); }
+        }
+        private String twoStrings(int code, String first, String second) throws RemoteException {
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR); data.writeString(first); data.writeString(second);
+                if (!mBinder.transact(code, data, reply, 0)) throw new RemoteException("Private service operation unavailable");
+                reply.readException(); String result = reply.readString(); reply.enforceNoDataAvail(); return result;
+            } finally { data.recycle(); reply.recycle(); }
+        }
+
         private Parcel call(int code, String arg) throws RemoteException {
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -458,6 +524,24 @@ public final class GesherService extends Binder {
             try {
                 return reply.readBoolean();
             } finally {
+                reply.recycle();
+            }
+        }
+
+        public String appIsolation(String packageName, String operation) throws RemoteException {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeString(packageName);
+                data.writeString(operation);
+                if (!mBinder.transact(APP_ISOLATION, data, reply, 0)) {
+                    throw new UnsupportedOperationException("App isolation settings unavailable");
+                }
+                reply.readException();
+                return reply.readString();
+            } finally {
+                data.recycle();
                 reply.recycle();
             }
         }

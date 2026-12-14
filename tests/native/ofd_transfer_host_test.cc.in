@@ -21,6 +21,7 @@
 #include <set>
 #include <spawn.h>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -48,6 +49,7 @@ void* operator new(size_t count, const std::nothrow_t&) noexcept {
 [[gnu::noinline]] void operator delete(void* value, const std::nothrow_t&) noexcept { std::free(value); }
 
 #define WINAPI
+#define NTAPI
 #define CALLBACK
 #define __declspec(x)
 using BOOL = int;
@@ -55,6 +57,7 @@ using BYTE = unsigned char;
 using WORD = uint16_t;
 using DWORD = uint32_t;
 using ULONG = uint32_t;
+using USHORT = uint16_t;
 using LONG = int32_t;
 using SIZE_T = size_t;
 using HANDLE = void*;
@@ -65,7 +68,7 @@ constexpr BOOL TRUE = 1, FALSE = 0;
 #define INVALID_HANDLE_VALUE reinterpret_cast<HANDLE>(static_cast<intptr_t>(-1))
 constexpr DWORD ERROR_SUCCESS = 0, ERROR_NOT_ENOUGH_MEMORY = 8, ERROR_INVALID_HANDLE = 6,
     ERROR_INVALID_PARAMETER = 87, ERROR_ACCESS_DENIED = 5, ERROR_NOT_SUPPORTED = 50,
-    ERROR_GEN_FAILURE = 31, ERROR_NO_UNICODE_TRANSLATION = 1113;
+    ERROR_GEN_FAILURE = 31, ERROR_INVALID_DATA = 13, ERROR_NO_UNICODE_TRANSLATION = 1113;
 constexpr DWORD ERROR_ALREADY_EXISTS = 183, WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 128,
     WAIT_TIMEOUT = 258, WAIT_FAILED = 0xffffffffu, SYNCHRONIZE = 0x100000, MUTEX_MODIFY_STATE = 1;
 constexpr DWORD BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2;
@@ -83,13 +86,16 @@ constexpr DWORD GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000,
     FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_EXISTING = 3;
 constexpr DWORD PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002, STARTF_USESTDHANDLES = 0x100;
 constexpr DWORD CREATE_UNICODE_ENVIRONMENT = 0x400, EXTENDED_STARTUPINFO_PRESENT = 0x80000,
-    CREATE_NO_WINDOW = 0x8000000, DETACHED_PROCESS = 0x8, CREATE_NEW_CONSOLE = 0x10;
+    CREATE_NO_WINDOW = 0x8000000, DETACHED_PROCESS = 0x8, CREATE_NEW_CONSOLE = 0x10,
+    CREATE_SUSPENDED = 0x4, CREATE_BREAKAWAY_FROM_JOB = 0x1000000;
 constexpr int _O_BINARY = 0x8000;
 constexpr int _O_NOINHERIT = 0x0080;
 struct SECURITY_ATTRIBUTES { DWORD length; void* security; BOOL inherit; };
 struct IO_STATUS_BLOCK { uintptr_t unused[2]; };
 using PIO_STATUS_BLOCK = IO_STATUS_BLOCK*;
 struct FILE_MODE_INFORMATION { ULONG Mode; };
+struct UNICODE_STRING { USHORT Length, MaximumLength; wchar_t* Buffer; };
+struct PUBLIC_OBJECT_BASIC_INFORMATION { ULONG Attributes, GrantedAccess, HandleCount, PointerCount; ULONG Reserved[10]; };
 enum FILE_INFORMATION_CLASS { FileModeInformation = 16 };
 struct INIT_ONCE { std::once_flag flag; BOOL result = FALSE; };
 using PINIT_ONCE = INIT_ONCE*;
@@ -111,6 +117,8 @@ static std::array<int, 8192> crt = [] { std::array<int, 8192> out{}; out.fill(-1
 static std::set<int> owned;
 static std::map<const void*, size_t> views;
 static std::map<int, pthread_mutex_t*> mutexes;
+struct MutexMetadata { std::wstring name; DWORD access; };
+static std::map<int, MutexMetadata> mutex_metadata;
 static std::set<std::string> mutex_names;
 static std::map<int, uint64_t> identities;
 static std::recursive_mutex descriptors;
@@ -121,6 +129,7 @@ static int create_process_error;
 static int allocation_after_duplicate = -1;
 static bool allocation_after_attributes;
 static size_t attribute_lists, create_process_calls;
+static size_t invalid_closes;
 static int pipe_mode_sets;
 static bool image_transport = true;
 static size_t last_inherited_handles;
@@ -176,7 +185,8 @@ static BOOL CloseHandle(HANDLE handle) {
   }
   host::owned.erase(fd);
   host::identities.erase(fd);
-  if (close(fd) < 0) { SetLastError(errno); return FALSE; }
+  host::mutex_metadata.erase(fd);
+  if (close(fd) < 0) { ++host::invalid_closes; SetLastError(errno); return FALSE; }
   return TRUE;
 }
 // Declared kernel boundary: named, process-shared, robust recursive mutexes.
@@ -186,7 +196,7 @@ static std::string MutexName(const wchar_t* name) {
   std::replace(result.begin(), result.end(), '\\', '_');
   return result;
 }
-static HANDLE MapMutex(int fd, bool initialize) {
+static HANDLE MapMutex(int fd, bool initialize, const wchar_t* name, DWORD access) {
   if (fd < 0) { SetLastError(errno); return nullptr; }
   fd = host::Own(fd);
   if (fd < 0) return nullptr;
@@ -208,6 +218,7 @@ static HANDLE MapMutex(int fd, bool initialize) {
     pthread_mutexattr_destroy(&attributes);
   }
   host::mutexes.emplace(fd, value);
+  host::mutex_metadata.emplace(fd, host::MutexMetadata{L"\\BaseNamedObjects\\" + std::wstring(name), access});
   SetLastError(ERROR_SUCCESS);
   return host::Handle(fd);
 }
@@ -217,11 +228,11 @@ static HANDLE CreateMutexW(void*, BOOL owned, const wchar_t* name) {
   int fd = shm_open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) { SetLastError(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno); return nullptr; }
   host::mutex_names.insert(path);
-  return MapMutex(fd, true);
+  return MapMutex(fd, true, name, 0x1f0001);
 }
 static HANDLE OpenMutexW(DWORD access, BOOL inherit, const wchar_t* name) {
   host::Require(access == (SYNCHRONIZE | MUTEX_MODIFY_STATE) && !inherit);
-  return MapMutex(shm_open(MutexName(name).c_str(), O_RDWR | O_CLOEXEC, 0), false);
+  return MapMutex(shm_open(MutexName(name).c_str(), O_RDWR | O_CLOEXEC, 0), false, name, access);
 }
 static HANDLE CreateMutexExW(void* attributes, const wchar_t* name, DWORD flags, DWORD access) {
   host::Require(!attributes && !flags && access == (SYNCHRONIZE | MUTEX_MODIFY_STATE));
@@ -230,7 +241,7 @@ static HANDLE CreateMutexExW(void* attributes, const wchar_t* name, DWORD flags,
   const bool created = fd >= 0;
   if (created) host::mutex_names.insert(path);
   else if (errno == EEXIST) fd = shm_open(path.c_str(), O_RDWR | O_CLOEXEC, 0);
-  HANDLE result = MapMutex(fd, created);
+  HANDLE result = MapMutex(fd, created, name, access);
   if (result && !created) SetLastError(ERROR_ALREADY_EXISTS);
   return result;
 }
@@ -271,14 +282,26 @@ static BOOL GetHandleInformation(HANDLE handle, DWORD* flags) {
 }
 static BOOL DuplicateHandle(HANDLE, HANDLE source, HANDLE, HANDLE* result, DWORD access,
                             BOOL inherit, DWORD options) {
-  host::Require(access == 0 && options == DUPLICATE_SAME_ACCESS);
+  host::Require(options == 0 || (access == 0 && options == DUPLICATE_SAME_ACCESS));
   if (host::duplicate_fail_after == 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
   if (host::duplicate_fail_after > 0) --host::duplicate_fail_after;
   int original = host::Native(source);
+  auto mutex = host::mutex_metadata.find(original);
+  if (options == 0 && (mutex == host::mutex_metadata.end() || (access & ~mutex->second.access))) {
+    SetLastError(ERROR_ACCESS_DENIED); return FALSE;
+  }
   int fd = fcntl(original, inherit ? F_DUPFD : F_DUPFD_CLOEXEC, host::kFirstNative);
   if (fd < 0) { SetLastError(errno); return FALSE; }
   host::owned.insert(fd);
   host::identities[fd] = host::identities[original];
+  if (mutex != host::mutex_metadata.end()) {
+    auto* view = static_cast<pthread_mutex_t*>(mmap(nullptr, sizeof(pthread_mutex_t),
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (view == MAP_FAILED) { const DWORD error = errno; CloseHandle(host::Handle(fd)); SetLastError(error); return FALSE; }
+    host::mutexes.emplace(fd, view);
+    host::mutex_metadata.emplace(fd, host::MutexMetadata{mutex->second.name,
+        options == DUPLICATE_SAME_ACCESS ? mutex->second.access : access});
+  }
   *result = host::Handle(fd);
   // Inject only after the OS boundary has acquired its real handle. The next
   // throwing allocation belongs to the production launch builder.
@@ -313,6 +336,46 @@ static BOOL UnmapViewOfFile(const void* view) {
   munmap(const_cast<void*>(view), found->second);
   host::views.erase(found);
   return TRUE;
+}
+static BOOL ReadProcessMemory(HANDLE process, const void* source, void* target, SIZE_T bytes, SIZE_T* copied) {
+  host::Require(process == GetCurrentProcess());
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(source);
+  for (const auto& [view, size] : host::views) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(view);
+    if (begin >= base && begin - base <= size && bytes <= size - (begin - base)) {
+      std::memcpy(target, source, bytes); *copied = bytes; return TRUE;
+    }
+  }
+  *copied = 0; SetLastError(ERROR_INVALID_DATA); return FALSE;
+}
+// NtQueryObject is an explicit Windows metadata boundary. The admission code
+// below remains production code; its verdict depends on the real retained fd,
+// mmap-backed pthread mutex and the rights/name carried by that fd's duplicate.
+static LONG QueryObject(HANDLE handle, ULONG kind, void* output, ULONG capacity, ULONG* returned) {
+  const int fd = host::Native(handle);
+  struct stat info{};
+  if (fstat(fd, &info) < 0) return -1;
+  const auto mutex = host::mutex_metadata.find(fd);
+  if (kind == 0) {
+    if (capacity < sizeof(PUBLIC_OBJECT_BASIC_INFORMATION)) return -1;
+    *static_cast<PUBLIC_OBJECT_BASIC_INFORMATION*>(output) = {};
+    static_cast<PUBLIC_OBJECT_BASIC_INFORMATION*>(output)->GrantedAccess =
+        mutex == host::mutex_metadata.end() ? 0 : mutex->second.access;
+    if (returned) *returned = sizeof(PUBLIC_OBJECT_BASIC_INFORMATION);
+    return 0;
+  }
+  if (kind != 1 && kind != 2) return -1;
+  const std::wstring value = kind == 2 ? (mutex == host::mutex_metadata.end() ? L"File" : L"Mutant") :
+      (mutex == host::mutex_metadata.end() ? L"" : mutex->second.name);
+  const size_t bytes = value.size() * sizeof(wchar_t);
+  const size_t needed = sizeof(UNICODE_STRING) + bytes;
+  if (returned) *returned = static_cast<ULONG>(needed);
+  if (capacity < needed || bytes > UINT16_MAX) return -1;
+  auto* text = static_cast<UNICODE_STRING*>(output);
+  text->Length = text->MaximumLength = static_cast<USHORT>(bytes);
+  text->Buffer = reinterpret_cast<wchar_t*>(text + 1);
+  std::memcpy(text->Buffer, value.data(), bytes);
+  return 0;
 }
 static std::function<void()> file_type_interleave;
 static DWORD GetFileType(HANDLE handle) {
@@ -378,6 +441,31 @@ static void GetStartupInfoW(STARTUPINFOW* startup) {
       host::Require(pread(fd, host::startup.data(), host::startup.size(), 0) == info.st_size);
       close(fd);
       unsetenv("GESHER_TEST_STARTUP_FD");
+      // Linux exec discards the process-local handle table. Carry only the
+      // declared Object Manager metadata for mutex fds in the actual inherited
+      // handle list; each entry still maps the real retained shared object.
+      if (const char* metadata = std::getenv("GESHER_TEST_MUTEX_HANDLES")) {
+        std::string records(metadata);
+        for (size_t at = 0; at < records.size();) {
+          const size_t first = records.find(':', at), second = records.find(':', first + 1), end = records.find(';', second + 1);
+          host::Require(first != std::string::npos && second != std::string::npos && end != std::string::npos);
+          const int inherited = std::stoi(records.substr(at, first - at));
+          const DWORD access = static_cast<DWORD>(std::stoul(records.substr(first + 1, second - first - 1)));
+          const std::string name = records.substr(second + 1, end - second - 1);
+          struct stat info{};
+          host::Require(inherited >= host::kFirstNative && fstat(inherited, &info) == 0 &&
+              info.st_size == sizeof(pthread_mutex_t));
+          auto* view = static_cast<pthread_mutex_t*>(mmap(nullptr, sizeof(pthread_mutex_t),
+              PROT_READ | PROT_WRITE, MAP_SHARED, inherited, 0));
+          host::Require(view != MAP_FAILED);
+          host::owned.insert(inherited);
+          host::identities[inherited] = host::next_identity++;
+          host::mutexes.emplace(inherited, view);
+          host::mutex_metadata.emplace(inherited, host::MutexMetadata{std::wstring(name.begin(), name.end()), access});
+          at = end + 1;
+        }
+        unsetenv("GESHER_TEST_MUTEX_HANDLES");
+      }
       int count = 0;
       std::memcpy(&count, host::startup.data(), sizeof(count));
       host::Require(count >= 0 && count <= 8192);
@@ -442,7 +530,46 @@ static void DeleteProcThreadAttributeList(AttributeList*) {
 static BOOL CreateProcessW(const wchar_t*, wchar_t*, void*, void*, BOOL, DWORD, void*, const wchar_t*,
                            STARTUPINFOW*, PROCESS_INFORMATION*);
 
+@BINDER_STARTUP_RECORD@
+
+// The Linux fixture exercises ordinary OFD transport. A real AppContainer
+// child is covered by the Windows admission and descriptor fixtures.
+static BOOL TerminateProcess(HANDLE, DWORD) { std::abort(); }
+static DWORD ResumeThread(HANDLE) { std::abort(); }
+
+namespace gesher::binder_bootstrap {
+static uint32_t GuestUid() { std::abort(); }
+}
+namespace gesher::binder_endpoint {
+struct FixtureEndpoint {
+  bool IsGuest() const { return false; }
+  bool IsStandalone() const { std::abort(); }
+  bool DuplicateToGuestChild(HANDLE*) const { std::abort(); }
+};
+static const FixtureEndpoint& Current() {
+  static const FixtureEndpoint endpoint;
+  return endpoint;
+}
+static bool EnrollChild(HANDLE) { std::abort(); }
+}
+namespace gesher::cohost_bootstrap {
+struct FixtureScope {
+  explicit operator bool() const { std::abort(); }
+  bool DuplicateForChild(HANDLE*, HANDLE*) const { std::abort(); }
+};
+static const FixtureScope& Current() {
+  static const FixtureScope scope;
+  return scope;
+}
+}
+
 namespace gesher {
+static HANDLE OpenDescriptorPlaceholder(bool inherit) {
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, inherit ? TRUE : FALSE};
+  return CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &attributes, OPEN_EXISTING, 0, nullptr);
+}
+static HANDLE OpenNullDevice(DWORD, bool) { std::abort(); }
 // This corpus uses ordinary files; the memfd-seal corpus exercises the EA
 // boundary separately. No ordinary descriptor may be registered as a memfd.
 static bool FileHasMemfdSeals(HANDLE) { return false; }
@@ -500,6 +627,7 @@ static FARPROC GetProcAddress(HMODULE module, const char* name) {
   if (module == GetModuleHandleW(nullptr) && std::strcmp(name, "gesher_ofd_owner_v1") == 0)
     return reinterpret_cast<FARPROC>(gesher::gesher_ofd_owner_v1);
   if (std::strcmp(name, "NtQueryInformationFile") == 0) return reinterpret_cast<FARPROC>(QueryMode);
+  if (std::strcmp(name, "NtQueryObject") == 0) return reinterpret_cast<FARPROC>(QueryObject);
   if (std::strcmp(name, "RtlNtStatusToDosError") == 0) return reinterpret_cast<FARPROC>(StatusError);
   return nullptr;
 }
@@ -528,6 +656,12 @@ DWORD BrokeredCreateProcess(const wchar_t*, const wchar_t*, const wchar_t*, cons
   std::abort();  // only a forked child asks its root
 }
 }
+namespace gesher::usb_storage {
+// The ordinary OFD corpus has no protected authority. A single routing check
+// enables this explicit boundary and verifies the service refusal is final.
+static bool protected_runtime = false;
+static bool ProtectedRuntimeEnabled() { return protected_runtime; }
+}
 namespace gesher::exec {
 static wchar_t* GetEnvironmentStringsW() {
   // Only the native-only entries survive; the owner's live assignment wins.
@@ -552,6 +686,22 @@ static int CompareStringOrdinal(const wchar_t* left, int left_size, const wchar_
 @ENVIRONMENT_BLOCK@
 struct Launch { std::wstring application, command_line; };
 struct ChildFd { int fd; HANDLE handle; gesher::DescriptorSnapshotPtr snapshot{}; };
+static unsigned protected_calls;
+static const Launch* protected_launch;
+static const wchar_t* protected_environment;
+static const std::vector<ChildFd>* protected_fds;
+static PROCESS_INFORMATION* protected_info;
+static DWORD SpawnProtectedCommand(const Launch& launch, const wchar_t* environment,
+                                   const std::wstring& cwd, const std::vector<ChildFd>& fds,
+                                   PROCESS_INFORMATION* info, DWORD flags) {
+  ++protected_calls;
+  host::Require(gesher::usb_storage::protected_runtime && &launch == protected_launch &&
+      environment == protected_environment && &fds == protected_fds && info == protected_info &&
+      cwd == L"protected-fixture" && flags == DETACHED_PROCESS);
+  // No capability or child is invented by this fixture. Exact production
+  // authority identity/admission is covered by the separate Windows tests.
+  return ERROR_ACCESS_DENIED;
+}
 static DWORD DescriptorTransportSupport(const std::wstring& path, bool* supported, HANDLE* image) {
   int fd = host::Own(open(host::Narrow(path.c_str()).c_str(), O_RDONLY | O_CLOEXEC));
   if (fd < 0) return GetLastError();
@@ -614,7 +764,16 @@ static BOOL CreateProcessW(const wchar_t* app, wchar_t* command, void*, void*, B
   std::vector<char*> child_environment;
   for (char** item = environ; *item; ++item) child_environment.push_back(*item);
   std::string bootstrap = "GESHER_TEST_STARTUP_FD=" + std::to_string(transport);
-  child_environment.push_back(bootstrap.data()); child_environment.push_back(nullptr);
+  std::string mutex_metadata = "GESHER_TEST_MUTEX_HANDLES=";
+  for (const int fd : child_handles) {
+    const auto metadata = host::mutex_metadata.find(fd);
+    if (metadata == host::mutex_metadata.end()) continue;
+    host::Require(metadata->second.name.find_first_of(L":;") == std::wstring::npos);
+    mutex_metadata += std::to_string(fd) + ':' + std::to_string(metadata->second.access) + ':' +
+        host::Narrow(metadata->second.name.c_str()) + ';';
+  }
+  child_environment.push_back(bootstrap.data());
+  child_environment.push_back(mutex_metadata.data()); child_environment.push_back(nullptr);
   pid_t pid = 0;
   int result = posix_spawn(&pid, strings[0].c_str(), &actions, nullptr, argv.data(), child_environment.data());
   posix_spawn_file_actions_destroy(&actions);
@@ -645,6 +804,61 @@ static bool Byte(int slot, bool writing, char value = 0) {
   ssize_t result = writing ? write(NativeFd(slot), &actual, 1) : read(NativeFd(slot), &actual, 1);
   return result == 1 && (writing || actual == value);
 }
+static void MalformedGateAlias(const gesher::DescriptorSnapshotPtr& source) {
+  const size_t handles_before = host::owned.size(), views_before = host::views.size();
+  const size_t invalid_before = host::invalid_closes;
+  host::Require(host::crt[60] < 0 && host::crt[61] < 0);
+  HANDLE files[2]{}, mappings[2]{}, gate = nullptr;
+  for (unsigned i = 0; i < 2; ++i) {
+    host::Require(DuplicateHandle(GetCurrentProcess(), source->handle, GetCurrentProcess(), &files[i],
+        0, FALSE, DUPLICATE_SAME_ACCESS));
+    host::Require(DuplicateHandle(GetCurrentProcess(), gesher::ShareFileDescription(source), GetCurrentProcess(),
+        &mappings[i], 0, FALSE, DUPLICATE_SAME_ACCESS));
+    host::crt[60 + i] = host::Native(files[i]);
+  }
+  host::Require(DuplicateHandle(GetCurrentProcess(), source->description->pipe_mutex, GetCurrentProcess(),
+      &gate, SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, 0));
+  using namespace gesher::ofd_transfer;
+  const size_t manifest_bytes = sizeof(Header) + 2 * sizeof(Entry);
+  HANDLE manifest = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+      static_cast<DWORD>(manifest_bytes), nullptr);
+  auto* mapped = static_cast<BYTE*>(MapViewOfFile(manifest, FILE_MAP_WRITE, 0, 0, manifest_bytes));
+  host::Require(mapped != nullptr);
+  const Header header{kMagic, kVersion, 2, 0, 0};
+  std::memcpy(mapped, &header, sizeof(header));
+  for (unsigned i = 0; i < 2; ++i) {
+    const Entry entry{60 + static_cast<int32_t>(i), 0, reinterpret_cast<uintptr_t>(mappings[i]),
+        reinterpret_cast<uintptr_t>(files[i]), reinterpret_cast<uintptr_t>(gate)};
+    std::memcpy(mapped + sizeof(header) + i * sizeof(entry), &entry, sizeof(entry));
+  }
+  UnmapViewOfFile(mapped);
+  auto saved_startup = std::move(host::startup);
+  constexpr int slots = 62;
+  const size_t crt_bytes = sizeof(int) + slots * (1 + sizeof(intptr_t));
+  host::startup.assign(crt_bytes + sizeof(Startup), 0);
+  std::memcpy(host::startup.data(), &slots, sizeof(slots));
+  for (unsigned i = 0; i < 2; ++i) {
+    const size_t fd = 60 + i;
+    host::startup[sizeof(int) + fd] = 1;
+    const intptr_t value = reinterpret_cast<intptr_t>(files[i]);
+    std::memcpy(host::startup.data() + sizeof(int) + slots + fd * sizeof(value), &value, sizeof(value));
+  }
+  const Startup extension{kMagic, reinterpret_cast<uintptr_t>(manifest), manifest_bytes};
+  std::memcpy(host::startup.data() + crt_bytes, &extension, sizeof(extension));
+  {
+    gesher::Table imported{};
+    Check("startup rejects one numeric gate owned by two distinct mapping handles",
+        gesher::ImportStartup(&imported) == EINVAL && imported.entries[60] && !imported.entries[61]);
+  }
+  host::startup = std::move(saved_startup);
+  Check("malformed startup closes its one adopted gate exactly once",
+      !host::owned.contains(host::Native(gate)) && host::invalid_closes == invalid_before);
+  CloseHandle(mappings[1]);
+  _close(60); _close(61);
+  Check("malformed gate alias releases every retained test capability",
+      host::owned.size() == handles_before && host::views.size() == views_before && host::invalid_closes == invalid_before);
+}
+
 static bool Child(int mode) {
   if (mode == 2 || mode == 3) {
     if (_get_osfhandle(0) != -1 || _get_osfhandle(1) != -1 || _get_osfhandle(2) != -1) return false;
@@ -695,9 +909,38 @@ static void PeCapabilities() {
   Check("PE with no exports has no importer", !gesher::exec::HasFileDescriptionImporter(image.data(), image.size()));
 }
 
+static void ProtectedRouting() {
+  gesher::exec::Launch launch{L"not-an-installed-image.exe", L"arbitrary guest command"};
+  // A high raw descriptor must never reach ordinary handle inheritance after
+  // a protected authority denial, even when the ordinary builder could reject
+  // it independently. The exact production SpawnWithFds chooses this route.
+  const std::vector<gesher::exec::ChildFd> fds{{7100, INVALID_HANDLE_VALUE, {}}};
+  static constexpr wchar_t environment[] = L"GESHER_OFD_TRANSFER_ENV=protected-route\0";
+  PROCESS_INFORMATION info{};
+  info.dwProcessId = 123;
+  gesher::exec::protected_launch = &launch;
+  gesher::exec::protected_environment = environment;
+  gesher::exec::protected_fds = &fds;
+  gesher::exec::protected_info = &info;
+  const auto processes = host::create_process_calls;
+  const auto handles = host::owned.size();
+  gesher::usb_storage::protected_runtime = true;
+  Check("protected launch routes once to authority and retains its refusal",
+      gesher::exec::SpawnWithFds(launch, environment, L"protected-fixture", fds, &info, DETACHED_PROCESS) ==
+          ERROR_ACCESS_DENIED && gesher::exec::protected_calls == 1);
+  Check("protected refusal never falls back to ordinary CreateProcess or exports handles",
+      host::create_process_calls == processes && host::owned.size() == handles && info.dwProcessId == 123);
+  gesher::usb_storage::protected_runtime = false;
+  gesher::exec::protected_launch = nullptr;
+  gesher::exec::protected_environment = nullptr;
+  gesher::exec::protected_fds = nullptr;
+  gesher::exec::protected_info = nullptr;
+}
+
 int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--child") == 0) return Child(std::atoi(argv[2])) ? 0 : 29;
   PeCapabilities();
+  ProtectedRouting();
   Check("open source fixture", OpenFixture("source", 37) == 37);
   Check("ordinary source bytes and offset", write(NativeFd(37), "seed", 4) == 4 && lseek(NativeFd(37), 2, SEEK_SET) == 2);
   Check("open independent description", OpenFixture("source", 39, O_RDWR) == 39);
@@ -768,17 +1011,33 @@ int main(int argc, char** argv) {
   {
     const size_t before = host::owned.size();
     auto parent = gesher::CaptureDescriptor(40);
-    HANDLE inherited = nullptr, inherited_file = nullptr;
+    HANDLE inherited = nullptr, inherited_file = nullptr, inherited_gate = nullptr;
     Check("duplicate shared pipe state and endpoint for a separate aware process",
         DuplicateHandle(GetCurrentProcess(), gesher::ShareFileDescription(parent),
             GetCurrentProcess(), &inherited, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
         DuplicateHandle(GetCurrentProcess(), parent->handle, GetCurrentProcess(),
-            &inherited_file, 0, FALSE, DUPLICATE_SAME_ACCESS));
+            &inherited_file, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+        gesher::pipe_gate::Capture(GetCurrentProcess(), parent->handle, inherited, 0,
+            reinterpret_cast<uintptr_t>(parent->description->pipe_mutex), &inherited_gate) == ERROR_SUCCESS);
     auto child = std::make_shared<gesher::DescriptorSnapshot>();
     child->handle = inherited_file;
     child->description = std::make_shared<gesher::OpenFileDescription>();
     Check("aware processes have distinct local mutexes and one shared pipe state",
-        child->description->Adopt(inherited) && child->description != parent->description);
+        child->description->Adopt(inherited, inherited_gate) && child->description != parent->description);
+    const auto& marker = parent->description->shared.load()->pipe_gate;
+    HANDLE insufficient = nullptr, missing = nullptr;
+    Check("retain an actually reduced gate capability", DuplicateHandle(GetCurrentProcess(),
+        parent->description->pipe_mutex, GetCurrentProcess(), &insufficient, SYNCHRONIZE, FALSE, 0));
+    Check("production gate validation rejects insufficient native rights", !gesher::pipe_gate::Valid(insufficient, marker));
+    CloseHandle(insufficient);
+    std::wstring wrong_name = L"Local\\gesher-pipe-";
+    for (size_t i = 0; i < 32; ++i) wrong_name += static_cast<wchar_t>(i ? marker[i] : marker[i] == 'a' ? 'b' : 'a');
+    HANDLE wrong = CreateMutexExW(nullptr, wrong_name.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
+    Check("production gate validation rejects another actual mutex", wrong && !gesher::pipe_gate::Valid(wrong, marker));
+    CloseHandle(wrong);
+    Check("production capture requires the explicit gate capability", gesher::pipe_gate::Capture(GetCurrentProcess(),
+        parent->handle, inherited, 0, 0, &missing) == ERROR_INVALID_DATA && !missing);
+    MalformedGateAlias(parent);
     for (int initial : {0, O_NONBLOCK}) {
       for (int metadata : {0, O_APPEND}) {
         Check("prepare shared endpoint interleaving", gesher::SetFileDescriptionFlags(parent, initial) == 0);
@@ -815,16 +1074,21 @@ int main(int argc, char** argv) {
     });
     while (!holding.load()) std::this_thread::yield();
     {
-      HANDLE late_mapping = nullptr;
+      HANDLE late_mapping = nullptr, late_gate = nullptr;
       Check("retain shared state for adoption while another process owns the gate",
           DuplicateHandle(GetCurrentProcess(), gesher::ShareFileDescription(parent),
-              GetCurrentProcess(), &late_mapping, 0, FALSE, DUPLICATE_SAME_ACCESS));
+              GetCurrentProcess(), &late_mapping, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+          DuplicateHandle(GetCurrentProcess(), parent->description->pipe_mutex,
+              GetCurrentProcess(), &late_gate, SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, 0));
       gesher::OpenFileDescription late;
-      const bool late_adopted = late_mapping && late.Adopt(late_mapping);
+      const bool late_adopted = late_mapping && late.Adopt(late_mapping, late_gate);
       const DWORD admission = late_adopted ? WaitForSingleObject(late.pipe_mutex, 0) : WAIT_FAILED;
-      Check("adoption opens the existing gate without resetting active ownership", admission == WAIT_TIMEOUT);
+      if (admission != WAIT_TIMEOUT) std::fprintf(stderr, "late gate: adopted=%d admission=%u error=%u\n",
+          late_adopted, admission, GetLastError());
+      Check("adoption retains the transferred gate without resetting active ownership", admission == WAIT_TIMEOUT);
       if (admission == WAIT_OBJECT_0 || admission == WAIT_ABANDONED) ReleaseMutex(late.pipe_mutex);
       if (!late_adopted && late_mapping) CloseHandle(late_mapping);
+      if (!late_adopted && late_gate) CloseHandle(late_gate);
     }
     Check("unchanged and metadata-only flags remain usable during endpoint I/O",
         gesher::SetFileDescriptionFlags(parent, 0) == 0 &&
@@ -849,22 +1113,26 @@ int main(int argc, char** argv) {
     for (char digit : original->description->shared.load()->pipe_gate) {
       if (digit) gate_name += static_cast<wchar_t>(digit);
     }
-    HANDLE inherited = nullptr, inherited_file = nullptr;
+    HANDLE inherited = nullptr, inherited_file = nullptr, inherited_gate = nullptr;
     host::Require(DuplicateHandle(GetCurrentProcess(), gesher::ShareFileDescription(original),
         GetCurrentProcess(), &inherited, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
         DuplicateHandle(GetCurrentProcess(), original->handle, GetCurrentProcess(),
-            &inherited_file, 0, FALSE, DUPLICATE_SAME_ACCESS));
+            &inherited_file, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+        gesher::pipe_gate::Capture(GetCurrentProcess(), original->handle, inherited, 0,
+            reinterpret_cast<uintptr_t>(original->description->pipe_mutex), &inherited_gate) == ERROR_SUCCESS);
     original.reset(); CloseHandle(original_file);
-    // POSIX shared-memory names survive their last close. Explicitly model
-    // Windows destroying this now-unowned mutex before the child imports.
-    Check("sender retired every pipe gate handle before child adoption", host::owned.size() == before + 2);
+    // Remove name discovery while a transferred fd retains the actual kernel
+    // mutex. The importer must use that exact capability, never recreate it.
+    Check("sender retired its pipe handles while the transferred gate stays alive", host::owned.size() == before + 3);
     host::Require(shm_unlink(MutexName(gate_name.c_str()).c_str()) == 0);
     auto child = std::make_shared<gesher::DescriptorSnapshot>();
     child->handle = inherited_file;
     child->description = std::make_shared<gesher::OpenFileDescription>();
-    const bool adopted = child->description->Adopt(inherited);
-    Check("child imports a pipe after the sender's last description retired", adopted);
+    Check("pipe adoption fails without an actual transferred gate", !child->description->Adopt(inherited) && errno == EINVAL);
+    const bool adopted = child->description->Adopt(inherited, inherited_gate);
+    Check("child imports the actual pipe gate after sender close and namespace removal", adopted);
     if (!adopted) CloseHandle(inherited);
+    if (!adopted) CloseHandle(inherited_gate);
     Check("retired-owner adoption preserves real access and permits a mode change",
         adopted && gesher::FileDescriptionFlags(child) == O_RDONLY &&
         gesher::SetFileDescriptionFlags(child, O_NONBLOCK) == 0 &&
@@ -991,8 +1259,8 @@ int main(int argc, char** argv) {
   Check("native spawn paths release temporary handles", host::owned.size() == before_failure);
   host::image_transport = true;
   Check("launch real child through production transport", gesher::exec::SpawnWithFds(launch, nullptr, L"", fds, &info, 0) == 0);
-  // 7 file handles + 5 descriptions + 3 closed stdio placeholders + manifest.
-  Check("alias mapping handles are deduplicated", host::last_inherited_handles == 16);
+  // 7 file handles + 5 descriptions + 2 pipe gates + 3 closed stdio placeholders + manifest.
+  Check("alias mapping and gate handles are deduplicated", host::last_inherited_handles == 18);
   fds.clear();
   CloseFixture(40); CloseFixture(41);
   char value = 0;
@@ -1018,7 +1286,7 @@ int main(int argc, char** argv) {
   for (int fd : {37, 38, 39, 42, 50, 7100}) CloseFixture(fd);
   snapshot.reset(); alias.reset();
   Check("last alias releases mappings and native snapshots", host::owned.empty() && host::views.empty() &&
-      host::mutexes.empty() && host::attribute_lists == 0);
+      host::mutexes.empty() && host::mutex_metadata.empty() && host::attribute_lists == 0);
   for (const auto& name : host::mutex_names) shm_unlink(name.c_str());
   std::printf("Production OFD/exec transfer: %d assertions, %d failures\n", checks, failures);
   return failures ? 1 : 0;

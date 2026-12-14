@@ -23,6 +23,7 @@ $profile = Join-Path $work 'profile'
 $logs = Join-Path $profile 'logs'
 $log = Join-Path $logs "$package.log"
 $serverLog = Join-Path $logs 'system_server.log'
+. (Join-Path $PSScriptRoot '../../windows/shell/PrivateRuntimeLogs.ps1')
 $environment = @{
     GESHER_PROFILE = $profile
     GESHER_LOGS = $null
@@ -74,6 +75,8 @@ function Wait-ProbeEvents([string] $Pattern) {
 
 try {
     Invoke-Launcher ('install "' + $fixture + '"') 'install'
+    $log = Get-GesherPrivateAppLogForTest $package $profile
+    $serverLog = Join-Path (Get-GesherPrivateRealmForTest $profile) 'logs\system_server.log'
     $open = "launch $package --headless --keep-task --detach"
     Invoke-Launcher $open 'main-open'
     $events = Wait-ProbeEvents 'CHILD_RESUME'
@@ -96,13 +99,12 @@ try {
     $events
     'Windows launcher reset and explicit component and URI launches verified'
 } catch {
+    Write-GesherPrivateOperatorFailureForTest $profile
     if (Test-Path -LiteralPath $serverLog) { Get-Content -LiteralPath $serverLog -Tail 60 | Write-Host }
     throw
 } finally {
     try {
-        if (Test-Path -LiteralPath (Join-Path $profile 'data\system\gesher-device')) {
-            Invoke-Launcher 'shutdown' 'shutdown' 45
-        }
+        Invoke-Launcher 'shutdown' 'shutdown' 45
     } finally {
         foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
         Pop-Location

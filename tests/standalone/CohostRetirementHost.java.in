@@ -1,0 +1,144 @@
+/* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
+package com.gesher.server;
+
+import android.os.Binder;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ServiceManager;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+// Only application execution and its external resources are substituted. The
+// full service owns admission, active lifetimes, replies and synchronization.
+class PackageManagerService {}
+class PermissionRequests {}
+class Zygote {
+    static int[] captureCohostStreams(){return new int[]{0,1,2};}
+    static void finishScopedStandardStreams(){}
+}
+class CohostPermissionHost implements AutoCloseable {
+    static CountDownLatch entered, release;
+    static final AtomicInteger calls=new AtomicInteger(), closed=new AtomicInteger();
+    static boolean fail;
+    static void reset(boolean block,boolean failure){
+        entered=new CountDownLatch(1); release=new CountDownLatch(block?1:0);
+        calls.set(0); closed.set(0); fail=failure;
+    }
+    CohostPermissionHost(PackageManagerService pm,PermissionRequests permissions,String apk){}
+    int runApplication(String vm,String data,List<String> options,int[] streams)throws Exception{
+        calls.incrementAndGet(); entered.countDown();
+        if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("fixture application blocked");
+        if(fail)throw new IllegalStateException("application execution failed");
+        return 17;
+    }
+    void cancel(){}
+    public void close(){closed.incrementAndGet();}
+}
+
+public final class CohostRetirementHost {
+    interface Action {void run()throws Exception;}
+    static int checks;
+    static void check(boolean value,String message){
+        if(!value)throw new AssertionError(message); checks++;
+    }
+    static void await(CountDownLatch latch,String message)throws Exception{
+        check(latch.await(3,TimeUnit.SECONDS),message);
+    }
+    static void rejects(Class<? extends Throwable> type,Action action,String message)throws Exception{
+        try{action.run();}catch(Throwable failure){
+            if(type.isInstance(failure)){checks++;return;}
+            throw new AssertionError(message+": "+failure,failure);
+        }
+        throw new AssertionError(message);
+    }
+    static CohostOwnerService owner(){
+        CohostOwnerService owner=new CohostOwnerService(null,null,"fixture-vm");
+        owner.publish(); return owner;
+    }
+    static int run()throws Exception{return CohostOwnerService.launch("fixture.apk",null,List.of());}
+    static void rawRetire(CohostOwnerService owner,String descriptor,boolean trailing)throws Exception{
+        Parcel in=Parcel.obtain(),out=Parcel.obtain();
+        try{
+            in.writeInterfaceToken(descriptor);
+            if(trailing)in.writeInt(7);
+            check(owner.transact(IBinder.FIRST_CALL_TRANSACTION+2,in,out,0),"retirement transaction handled");
+            out.readException();
+        }finally{in.recycle();out.recycle();}
+    }
+    static void authorization()throws Exception{
+        CohostOwnerService owner=owner(); AtomicInteger promoted=new AtomicInteger();
+        owner.setRepublish(promoted::incrementAndGet);
+        Binder.setCallingUid(10001);
+        try{
+            rejects(SecurityException.class,CohostOwnerService::retire,"guest cannot retire owner");
+        }finally{Binder.setCallingUid(2000);}
+        rejects(SecurityException.class,()->rawRetire(owner,"wrong.interface",false),"wrong descriptor rejected");
+        rejects(IllegalArgumentException.class,()->rawRetire(owner,"com.gesher.ICohostOwner",true),"trailing retirement data rejected");
+        CohostOwnerService.promote();
+        check(promoted.get()==1&&!owner.retirementRequested(),"rejected requests leave owner available");
+        ServiceManager.service=new Binder();
+        rejects(IllegalStateException.class,CohostOwnerService::retire,"old owner cannot claim retirement support");
+        ServiceManager.service=null;
+        rejects(IllegalStateException.class,CohostOwnerService::retire,"missing owner cannot be created by retirement");
+    }
+    static void activeAndClosing()throws Exception{
+        CohostOwnerService owner=owner(); CountDownLatch retired=new CountDownLatch(1);
+        AtomicInteger callbacks=new AtomicInteger(),promotions=new AtomicInteger();
+        owner.setRetire(()->{callbacks.incrementAndGet();retired.countDown();});
+        owner.setRepublish(promotions::incrementAndGet);
+        CohostPermissionHost.reset(true,false);
+        FutureTask<Integer> application=new FutureTask<>(CohostRetirementHost::run);
+        Thread thread=new Thread(application,"fixture-active-app");thread.setDaemon(true);thread.start();
+        try{
+            await(CohostPermissionHost.entered,"production RUN reached application boundary");
+            rejects(IllegalStateException.class,CohostOwnerService::retire,"active independent app blocks retirement");
+            check(!owner.retirementRequested()&&callbacks.get()==0,"busy retirement has no close callback");
+            CohostOwnerService.promote();
+            check(promotions.get()==1,"busy refusal leaves promotion available");
+        }finally{CohostPermissionHost.release.countDown();}
+        check(application.get(3,TimeUnit.SECONDS)==17&&CohostPermissionHost.closed.get()==1,"RUN completes and closes its real service scope");
+        CohostOwnerService.retire();
+        rejects(IllegalStateException.class,()->run(),"accepted retirement rejects a later RUN");
+        rejects(IllegalStateException.class,CohostOwnerService::promote,"accepted retirement rejects a later PROMOTE");
+        CohostOwnerService.retire();
+        await(retired,"accepted retirement reaches owner callback");
+        check(callbacks.get()==1&&owner.retirementRequested(),"repeated retirement is idempotent");
+        check(CohostPermissionHost.calls.get()==1&&promotions.get()==1,"closed admission never reaches app or republish boundary");
+    }
+    static void promotionInFlight()throws Exception{
+        CohostOwnerService owner=owner(); CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
+        CountDownLatch retired=new CountDownLatch(1); owner.setRetire(retired::countDown);
+        owner.setRepublish(()->{
+            entered.countDown();
+            try{if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("republish blocked");}
+            catch(InterruptedException e){throw new AssertionError(e);}
+        });
+        FutureTask<Void> promotion=new FutureTask<>(()->{CohostOwnerService.promote();return null;});
+        Thread thread=new Thread(promotion,"fixture-promotion");thread.setDaemon(true);thread.start();
+        try{
+            await(entered,"PROMOTE reached republish outside the service monitor");
+            rejects(IllegalStateException.class,CohostOwnerService::retire,"in-flight promotion blocks idle retirement");
+        }finally{release.countDown();}
+        promotion.get(3,TimeUnit.SECONDS);
+        CohostOwnerService.retire();await(retired,"retirement succeeds after promotion completes");
+        rejects(IllegalStateException.class,CohostOwnerService::promote,"retired owner cannot republish");
+    }
+    static void failedRunAndLateCallback()throws Exception{
+        CohostOwnerService owner=owner(); CohostPermissionHost.reset(false,true);
+        rejects(IllegalStateException.class,()->run(),"application failure propagates");
+        check(CohostPermissionHost.closed.get()==1,"failed application closes its scope");
+        CohostOwnerService.retire();
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+        while(!owner.retirementRequested()&&System.nanoTime()<end)Thread.sleep(10);
+        check(owner.retirementRequested(),"failed RUN released its active admission");
+        AtomicInteger callbacks=new AtomicInteger();owner.setRetire(callbacks::incrementAndGet);
+        check(callbacks.get()==1,"late published control consumes pending owner retirement");
+    }
+    public static void main(String[] args)throws Exception{
+        authorization();activeAndClosing();promotionInFlight();failedRunAndLateCallback();
+        System.out.println("Cohost retirement production contracts: "+checks+" passed");
+    }
+}

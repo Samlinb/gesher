@@ -113,7 +113,8 @@ class GitHubReadTest(unittest.TestCase):
         self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
 
     def test_transient_failure_without_retry_raises_at_once_for_a_caller_fallback(self):
-        for stderr in ('gh: Server Error (HTTP 502)', 'gh: Server Error (HTTP 504)',
+        for stderr in ('gh: Server Error (HTTP 500)', 'gh: HTTP 500\r\n',
+                       'gh: Server Error (HTTP 502)', 'gh: Server Error (HTTP 504)',
                        DIAL_TIMEOUT, GH_JSON_EOF):
             with self.subTest(stderr=stderr):
                 self.run.reset_mock(); self.sleep.reset_mock()

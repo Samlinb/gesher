@@ -71,6 +71,26 @@ if (-not (Test-Path "$app\gesher-app.cmd")) { throw "Gesher is not installed in 
 Set-E2eRuntime $app
 if ($RequireRuntimeProvenance) { Set-E2eRuntimeProvenance $app $setupExe }
 Report "INFO  e2e: Gesher installed in $app"
+. (Join-Path $root 'tests\windows\shell\PrivateRuntimeLogs.ps1')
+$script:PrivateRuntimeAppLogReader = { param($package) Get-GesherPrivateAppLogForTest $package -AllowMissing }
+$script:PrivateRuntimeLauncherLogs = @{}
+
+function Save-PrivateRuntimeFailure([string]$Name) {
+  # The elevated CI host observes only lifecycle logs of its own fixture realm.
+  # Capture before shutdown/retry can replace the native failure phase.
+  try {
+    $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+    $installation = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-installation.log'
+    $server = Join-Path (Get-GesherPrivateRealmForTest) 'logs\system_server.log'
+    foreach ($item in @(@('native', $native), @('installation', $installation), @('system-server', $server))) {
+      if (Test-Path -LiteralPath $item[1] -PathType Leaf) {
+        $tail = Get-Content -LiteralPath $item[1] -Tail 240 -ErrorAction Stop
+        $tail | Set-Content -LiteralPath (Join-Path $OutDir "$Name.$($item[0]).log")
+        $tail | Select-Object -Last 35 | ForEach-Object { Report "INFO  e2e private lifecycle ${Name}: $_" }
+      }
+    }
+  } catch { Report "INFO  e2e private lifecycle capture failed: $($_.Exception.GetType().Name)" }
+}
 
 $apks = Join-Path $env:TEMP 'gesher-e2e'  # on Gesher's drive
 New-Item -ItemType Directory -Force $apks | Out-Null
@@ -163,6 +183,7 @@ foreach ($a in $manifestData.apps) {
     try {
       $ranWindow = $true
       $r = RunWindow $a "`"$app\gesher-app.cmd`" `"$apk`" --hidden-window" 'launch'
+      if ($r.Problems.Count) { Save-PrivateRuntimeFailure "$pkg.launch" }
     } finally {
       if ($ownDevice) {
         & "$app\gesher-app.cmd" shutdown 2>&1 | Out-Null
@@ -180,7 +201,7 @@ foreach ($a in $manifestData.apps) {
   foreach ($l in $info) { Report "INFO  e2e: ${pkg}: $l" }
   $log = ReadText (Join-Path $OutDir "$pkg.launch.log")
   $appLog = AppLogPath $pkg
-  if (Test-Path $appLog) { Copy-Item $appLog (Join-Path $OutDir "$pkg.app.log") -Force }
+  if ($appLog -and (Test-Path $appLog)) { Copy-Item $appLog (Join-Path $OutDir "$pkg.app.log") -Force }
   # "expectLog": lines the launch's or the app's log must contain (e.g. that its WebView
   # got a WebView2, docs/webview.md).
   foreach ($want in @($a.expectLog | Where-Object { $_ })) {
@@ -223,6 +244,7 @@ foreach ($a in $manifestData.apps) {
     $env:GESHER_DISPLAY = [string]$a.display
     try {
       $traced = RunWindow $a "`"$app\gesher-app.cmd`" `"$apk`" --hidden-window" 'surface-trace'
+      if ($traced.Problems.Count) { Save-PrivateRuntimeFailure "$pkg.surface-trace" }
     } finally {
       & "$app\gesher-app.cmd" shutdown 2>&1 | Out-Null
       $env:GESHER_SURFACE_TRACE_INVALIDATION = $surfaceTraceBefore
@@ -231,7 +253,7 @@ foreach ($a in $manifestData.apps) {
     }
     $tracedLog = ReadText (Join-Path $OutDir "$pkg.surface-trace.log")
     $tracedApp = ReadText $appLog
-    if (Test-Path $appLog) { Copy-Item $appLog (Join-Path $OutDir "$pkg.surface-trace.app.log") -Force }
+    if ($appLog -and (Test-Path $appLog)) { Copy-Item $appLog (Join-Path $OutDir "$pkg.surface-trace.app.log") -Force }
     foreach ($line in $traced.Info) { Report "INFO  e2e surface trace: ${pkg}: $line" }
     (($tracedApp + "`n" + $tracedLog) -split "`n") |
       Where-Object { $_ -match 'GesherSurface invalidation|Win32Surface:|EGL child' } |

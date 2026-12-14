@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 namespace gesher::devices::camera {
@@ -52,7 +53,6 @@ constexpr DWORD kFirstVideoStream = 0xFFFFFFFC;  // MF_SOURCE_READER_FIRST_VIDEO
 constexpr ULONG kMfVersion = 0x00020070;         // MF_VERSION
 constexpr DWORD kStartupLite = 1;                // MFSTARTUP_LITE
 
-constexpr char kTestId[] = "gesher-test";
 
 // IAMCameraControl (strmif.h), which Media Foundation's video capture source
 // answers to QueryInterface: the driver's camera controls (usbvideo.sys maps
@@ -151,11 +151,20 @@ const Api& GetApi() {
 
 // COM on this thread (multithreaded), once.
 void EnsureCom() {
+#ifdef GESHER_CAMERA_BROKER_HOST
+  struct ComApartment {
+    HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ~ComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
+  };
+  static thread_local ComApartment com;
+  (void)com;
+#else
   thread_local bool done = [] {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     return true;
   }();
   (void)done;
+#endif
 }
 
 template <typename T>
@@ -203,12 +212,18 @@ void FreeDevices(IMFActivate** devices, UINT32 count) {
 
 // A source reader over a media source, with video processing (NV12 out); on
 // failure the source is shut down and released.
-HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader) {
+HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader,
+                     IMFSourceReaderCallback* callback = nullptr) {
   const Api& api = GetApi();
   *reader = nullptr;
   IMFAttributes* attributes = nullptr;
-  HRESULT hr = api.MFCreateAttributes(&attributes, 1);
+  HRESULT hr = api.MFCreateAttributes(&attributes, callback == nullptr ? 1 : 2);
   if (SUCCEEDED(hr)) hr = attributes->SetUINT32(kReaderVideoProcessing, TRUE);
+#ifdef GESHER_CAMERA_BROKER_HOST
+  if (SUCCEEDED(hr) && callback != nullptr) {
+    hr = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback);
+  }
+#endif
   if (SUCCEEDED(hr)) hr = api.MFCreateSourceReaderFromMediaSource(*source, attributes, reader);
   SafeRelease(attributes);
   if (FAILED(hr)) {
@@ -219,12 +234,13 @@ HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader) {
 }
 
 // A source reader over a device's media source.
-HRESULT NewReader(IMFActivate* device, IMFMediaSource** source, IMFSourceReader** reader) {
+HRESULT NewReader(IMFActivate* device, IMFMediaSource** source, IMFSourceReader** reader,
+                  IMFSourceReaderCallback* callback = nullptr) {
   *source = nullptr;
   *reader = nullptr;
   HRESULT hr = device->ActivateObject(__uuidof(IMFMediaSource), reinterpret_cast<void**>(source));
   if (FAILED(hr)) return hr;
-  return NewReaderFor(source, reader);
+  return NewReaderFor(source, reader, callback);
 }
 
 // One frame size the device offers and the fastest frame rate it offers at that
@@ -816,7 +832,7 @@ HRESULT NewTestReader(IMFMediaSource** source, IMFSourceReader** reader) {
   return NewReaderFor(source, reader);
 }
 
-std::vector<Device> FindDevices(std::string* status) {
+std::vector<Device> FindDevices(std::string* status, bool include_test) {
   std::vector<Device> list;
   IMFActivate** devices = nullptr;
   UINT32 count = 0;
@@ -857,9 +873,9 @@ std::vector<Device> FindDevices(std::string* status) {
     }
     FreeDevices(devices, count);
   }
-  if (TestCameraWanted()) {
+  if (include_test) {
     Device t;
-    t.id = kTestId;
+    t.id = kTestDeviceId;
     t.name = "Gesher Test Camera";
     t.test = true;
     IMFMediaSource* source = nullptr;
@@ -894,6 +910,70 @@ void Pace(ULONGLONG* next) {
   *next = std::max<ULONGLONG>(now, *next) + 33;
 }
 
+#ifdef GESHER_CAMERA_BROKER_HOST
+class ReadCompletion final : public IMFSourceReaderCallback {
+ public:
+  ReadCompletion() : ready_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+  bool valid() const { return ready_ != nullptr; }
+
+  STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+    if (out == nullptr) return E_POINTER;
+    *out = nullptr;
+    if (iid != __uuidof(IUnknown) && iid != __uuidof(IMFSourceReaderCallback)) return E_NOINTERFACE;
+    *out = static_cast<IMFSourceReaderCallback*>(this);
+    AddRef();
+    return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() override {
+    const ULONG refs = --refs_;
+    if (refs == 0) delete this;
+    return refs;
+  }
+  STDMETHODIMP OnReadSample(HRESULT result, DWORD, DWORD flags, LONGLONG,
+                             IMFSample* sample) override {
+    std::lock_guard lock(lock_);
+    SafeRelease(sample_);
+    sample_ = sample;
+    if (sample_ != nullptr) sample_->AddRef();
+    result_ = result;
+    flags_ = flags;
+    SetEvent(ready_);
+    return S_OK;
+  }
+  STDMETHODIMP OnEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
+  STDMETHODIMP OnFlush(DWORD) override { return S_OK; }
+
+  HRESULT Wait(ULONGLONG deadline, const std::function<bool()>& admitted,
+               DWORD* flags, IMFSample** sample) {
+    while (GetTickCount64() < deadline) {
+      const DWORD wait = WaitForSingleObject(ready_, 50);
+      if (wait == WAIT_OBJECT_0) {
+        std::lock_guard lock(lock_);
+        *flags = flags_;
+        *sample = std::exchange(sample_, nullptr);
+        return result_;
+      }
+      if (wait != WAIT_TIMEOUT) return HRESULT_FROM_WIN32(GetLastError());
+      if (!admitted()) return E_ACCESSDENIED;
+    }
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  }
+
+ private:
+  ~ReadCompletion() {
+    SafeRelease(sample_);
+    if (ready_ != nullptr) CloseHandle(ready_);
+  }
+  std::atomic<ULONG> refs_{1};
+  HANDLE ready_;
+  std::mutex lock_;
+  IMFSample* sample_ = nullptr;
+  HRESULT result_ = E_UNEXPECTED;
+  DWORD flags_ = 0;
+};
+#endif
+
 class MfCapture : public Capture {
  public:
   ~MfCapture() override {
@@ -903,11 +983,19 @@ class MfCapture : public Capture {
     SafeRelease(reader_);
     if (source_ != nullptr) source_->Shutdown();
     SafeRelease(source_);
+#ifdef GESHER_CAMERA_BROKER_HOST
+    SafeRelease(completion_);
+#endif
   }
 
   HRESULT Init(IMFActivate* device, int w, int h) {
     HRESULT hr = NewReader(device, &source_, &reader_);
     if (FAILED(hr)) return hr;
+    InitFocus();
+    return Configure(w, h);
+  }
+
+  void InitFocus() {
     camera_control_ = CameraControlOf(source_);
     if (camera_control_ != nullptr) {
       // The focus as the device had it: restored on close, so Gesher's AF does not leave
@@ -916,7 +1004,6 @@ class MfCapture : public Capture {
       initial_focus_saved_ = SUCCEEDED(camera_control_->Get(
           kCameraControlFocus, &initial_focus_, &initial_focus_flags_));
     }
-    return Configure(w, h);
   }
 
   void RestoreFocus() {
@@ -960,6 +1047,18 @@ class MfCapture : public Capture {
     }
     return hr;
   }
+#ifdef GESHER_CAMERA_BROKER_HOST
+  HRESULT InitRevocable(IMFActivate* device, int w, int h, std::function<bool()> admitted) {
+    completion_ = new ReadCompletion;
+    if (!completion_->valid()) return HRESULT_FROM_WIN32(GetLastError());
+    admitted_ = std::move(admitted);
+    HRESULT hr = NewReader(device, &source_, &reader_, completion_);
+    if (FAILED(hr)) return hr;
+    if (!admitted_()) return E_ACCESSDENIED;
+    InitFocus();
+    return Configure(w, h);
+  }
+#endif
 
   // The test camera's media source (TestSource).
   HRESULT InitTest(int w, int h) {
@@ -1133,13 +1232,33 @@ class MfCapture : public Capture {
     TraceSample trace(read_trace_);
     if (paced_) Pace(&next_);
     trace.Step(0);
+#ifdef GESHER_CAMERA_BROKER_HOST
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+#endif
     for (;;) {
       DWORD stream = 0, flags = 0;
       LONGLONG timestamp = 0;
       IMFSample* sample = nullptr;
-      HRESULT hr = reader_->ReadSample(kFirstVideoStream, 0, &stream, &flags, &timestamp, &sample);
+      HRESULT hr;
+#ifdef GESHER_CAMERA_BROKER_HOST
+      if (completion_) {
+        if (!admitted_()) return E_ACCESSDENIED;
+        hr = reader_->ReadSample(kFirstVideoStream, 0, nullptr, nullptr, nullptr, nullptr);
+        if (SUCCEEDED(hr)) hr = completion_->Wait(deadline, admitted_, &flags, &sample);
+      } else
+#endif
+      {
+        hr = reader_->ReadSample(kFirstVideoStream, 0, &stream, &flags, &timestamp, &sample);
+      }
       trace.Step(1);
-      if (FAILED(hr)) return hr;
+      if (FAILED(hr)) {
+        SafeRelease(sample);
+        return hr;
+      }
+      if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+        SafeRelease(sample);
+        return static_cast<HRESULT>(0xC00D36B4);  // MF_E_INVALIDMEDIATYPE
+      }
       if (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) {
         SafeRelease(sample);
         return static_cast<HRESULT>(0xC00D3E84);  // MF_E_END_OF_STREAM
@@ -1193,6 +1312,10 @@ class MfCapture : public Capture {
   LONG initial_focus_ = 0;
   LONG initial_focus_flags_ = 0;
   std::mutex focus_mutex_;
+#ifdef GESHER_CAMERA_BROKER_HOST
+  ReadCompletion* completion_ = nullptr;
+  std::function<bool()> admitted_;
+#endif
   int64_t type_index_ = -1;  // the selected native type, -1 when the reader chose one
   bool paced_ = false;  // the test camera's source makes frames at once: 30 a second here
   ULONGLONG next_ = 0;
@@ -1216,21 +1339,43 @@ class TestCapture : public Capture {
 
 }  // namespace
 
+const char* DescribeCaptureBackend(CaptureBackend backend) {
+  switch (backend) {
+    case CaptureBackend::kMfDevice:
+      return "Media Foundation (IMFSourceReader over the device)";
+    case CaptureBackend::kMfTestSource:
+      return "Media Foundation (IMFSourceReader over the test media source, YUY2 to NV12)";
+    case CaptureBackend::kSoftwareTestSource:
+      return "frames made without Media Foundation";
+    case CaptureBackend::kUnreported:
+      return "a camera broker that did not report its capture backend";
+  }
+  return "an unknown capture backend";
+}
+
 const std::vector<Device>& List(std::string* status) {
   static std::string found;
-  static const std::vector<Device>* list = new std::vector<Device>(FindDevices(&found));
+  static const std::vector<Device>* list = new std::vector<Device>(FindDevices(&found, TestCameraWanted()));
   if (status != nullptr) *status = found;
   return *list;
 }
 
-std::unique_ptr<Capture> Open(const std::string& id, int width, int height, HRESULT* hr) {
-  if (id == kTestId && TestCameraWanted()) {
+namespace {
+
+std::unique_ptr<Capture> OpenWithPolicy(const std::string& id, int width, int height,
+                                       HRESULT* hr, const std::function<bool()>& admitted,
+                                       bool include_test) {
+  if (id == kTestDeviceId && include_test) {
+    if (admitted && !admitted()) {
+      *hr = E_ACCESSDENIED;
+      return nullptr;
+    }
     if (GetApi().missing.empty()) {
       // Through Media Foundation: its source reader over TestSource.
       auto capture = std::make_unique<MfCapture>();
       *hr = capture->InitTest(width, height);
       if (FAILED(*hr)) return nullptr;
-      capture->via = "Media Foundation (IMFSourceReader over the test media source, YUY2 to NV12)";
+      capture->backend = CaptureBackend::kMfTestSource;
       return capture;
     }
     auto capture = std::make_unique<TestCapture>();
@@ -1238,8 +1383,8 @@ std::unique_ptr<Capture> Open(const std::string& id, int width, int height, HRES
     bool small = width * height <= 320 * 240;
     capture->width = small ? 320 : 640;
     capture->height = small ? 240 : 480;
+    capture->backend = CaptureBackend::kSoftwareTestSource;
     capture->frame_duration_ns = kTestFrameDurationNs;
-    capture->via = "frames made without Media Foundation";
     *hr = S_OK;
     return capture;
   }
@@ -1257,12 +1402,45 @@ std::unique_ptr<Capture> Open(const std::string& id, int width, int height, HRES
     CoTaskMemFree(value);
     if (!match) continue;
     auto capture = std::make_unique<MfCapture>();
+#ifdef GESHER_CAMERA_BROKER_HOST
+    *hr = admitted ? (admitted() ? capture->InitRevocable(devices[i], width, height, admitted)
+                                 : E_ACCESSDENIED)
+                   : capture->Init(devices[i], width, height);
+#else
     *hr = capture->Init(devices[i], width, height);
-    capture->via = "Media Foundation (IMFSourceReader over the device)";
-    if (SUCCEEDED(*hr)) result = std::move(capture);
+#endif
+    if (SUCCEEDED(*hr)) {
+      capture->backend = CaptureBackend::kMfDevice;
+      result = std::move(capture);
+    }
   }
   FreeDevices(devices, count);
   return result;
 }
+
+}  // namespace
+
+std::unique_ptr<Capture> Open(const std::string& id, int width, int height, HRESULT* hr) {
+  return OpenWithPolicy(id, width, height, hr, {}, TestCameraWanted());
+}
+
+#ifdef GESHER_CAMERA_BROKER_HOST
+bool BrokerTestCameraEnabled() {
+  static const bool enabled = [] {
+    const char* fixture = getenv("GESHER_CAMERA_TEST");
+    return fixture != nullptr && strcmp(fixture, "1") == 0;
+  }();
+  return enabled;
+}
+
+std::vector<Device> EnumerateBrokerDevices(std::string* status) {
+  return FindDevices(status, BrokerTestCameraEnabled());
+}
+
+std::unique_ptr<Capture> OpenRevocable(const std::string& id, int width, int height, HRESULT* hr,
+                                       std::function<bool()> admitted) {
+  return OpenWithPolicy(id, width, height, hr, admitted, BrokerTestCameraEnabled());
+}
+#endif
 
 }  // namespace gesher::devices::camera

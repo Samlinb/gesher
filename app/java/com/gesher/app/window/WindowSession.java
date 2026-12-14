@@ -46,6 +46,7 @@ import android.window.ClientWindowFrames;
 import android.window.InputTransferToken;
 import android.window.OnBackInvokedCallbackInfo;
 
+import com.android.internal.view.IDragAndDropPermissions;
 import com.gesher.app.DeviceProfile;
 import com.gesher.app.input.VirtualKeyboard;
 import com.gesher.app.input.WindowInput;
@@ -58,6 +59,8 @@ import com.android.internal.app.IAppOpsService;
 import java.io.FileDescriptor;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -65,6 +68,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * The window session of an app process on Windows (docs/graphics.md, "An app's window"):
@@ -269,6 +273,8 @@ public final class WindowSession extends IWindowSession.Stub {
         /** The last size WM_SIZE reported, not yet applied (guarded by this). */
         int pendingWidth;
         int pendingHeight;
+        final ArrayDeque<HostedDropDelivery> pendingHostedDrops = new ArrayDeque<>();
+        HostedDropDelivery currentHostedDrop;
         boolean resizePending;
         boolean focused;
         /** A WM_CHAR high surrogate waiting for its low half. */
@@ -311,6 +317,7 @@ public final class WindowSession extends IWindowSession.Stub {
         boolean minimized;
         /** The tasks of its window menu's list, by item (-1: close this task; ADR 0088). */
         volatile int[] taskMenu;
+        String taskMenuTrace;
         /**
          * Hidden as another task of the app took the app's window, before its Activity
          * stopped (ADR 0088): shown again if its Activity resumes without stopping.
@@ -756,8 +763,8 @@ public final class WindowSession extends IWindowSession.Stub {
         syncSurfaceInsets(w);
         Looper looper = Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper();
         w.handler = new Handler(looper);
-        String icon = appIcon(w.attrs.packageName);
-        boolean iconSet = icon != null && nw.setIcon(icon);
+        String icon = applyAppIcon(nw, w.attrs.packageName);
+        boolean iconSet = icon != null;
         attachInput(w);
         String id = nw.getAppUserModelId();
         log("window \"" + w.title() + "\": Win32 window 0x" + Long.toHexString(nw.getHwnd())
@@ -780,6 +787,38 @@ public final class WindowSession extends IWindowSession.Stub {
         Rect in = w.attrs.surfaceInsets;
         w.nativeWindow.setSurfaceInsets(w.popup ? 0 : in.left, w.popup ? 0 : in.top,
                 w.popup ? 0 : in.right, w.popup ? 0 : in.bottom);
+    }
+
+    /** An app window keeps its real icon even when host shortcut integration is disabled. */
+    private static String applyAppIcon(NativeWindow window, String packageName) {
+        String recorded = appIcon(packageName);
+        if (recorded != null && window.setIcon(recorded)) return recorded;
+        android.app.Application app = ActivityThread.currentApplication();
+        if (app == null) return null;
+        if (packageName == null) packageName = app.getPackageName();
+        // Only this application's own resources and cache are used. The private
+        // runtime does not read the desktop account's public-shell cache.
+        if (!packageName.equals(app.getPackageName())) return null;
+        java.io.File temporary = null;
+        try {
+            android.content.pm.PackageManager pm = app.getPackageManager();
+            android.content.Intent launch = pm.getLaunchIntentForPackage(packageName);
+            android.content.pm.ActivityInfo launcher = launch == null ? null : launch.resolveActivityInfo(pm, 0);
+            android.content.pm.ApplicationInfo info = app.getApplicationInfo();
+            com.gesher.app.shell.AppIcon icon = com.gesher.app.shell.AppIcon.load(info.sourceDir, info, launcher);
+            if (!icon.hasImages()) return null;
+            temporary = java.io.File.createTempFile("gesher-window-", ".ico", app.getCacheDir());
+            icon.writeIco(temporary);
+            // LoadImage copies both HICONs synchronously; no disk cache is needed
+            // once NativeWindow owns those handles for the window's lifetime.
+            return window.setIcon(com.gesher.server.Zygote.windowsPath(temporary.getPath()))
+                    ? "application resources" : null;
+        } catch (Exception | LinkageError failure) {
+            log("window icon from application resources failed: " + failure);
+            return null;
+        } finally {
+            if (temporary != null && !temporary.delete()) log("window icon temporary cleanup failed");
+        }
     }
 
     /**
@@ -1164,6 +1203,10 @@ public final class WindowSession extends IWindowSession.Stub {
                     || !w.focusable() || !shownOnDesktop(w)) return;
             android.app.Activity a = activity(activityToken);
             if (a == null || !a.isResumed() || a.isFinishing() || a.isDestroyed()) return;
+            // The first presented frame can precede ActivityThread's activity
+            // association. Refresh after resume even if the HWND already owns
+            // focus, so a skipped initial menu query is not permanent.
+            updateTaskMenu(w);
             if (w.minimized) {
                 w.minimized = false;
                 nativeWindow.restore();
@@ -1469,6 +1512,7 @@ public final class WindowSession extends IWindowSession.Stub {
     }
 
     private void closeNativeWindow(AppWindow w) {
+        retireHostedDrops(w);
         traceTeardown(w, "begin");
         WindowsInputMethod ime = WindowsInputMethod.get();
         if (ime != null) ime.removeWindow(w.client.asBinder());
@@ -2426,31 +2470,57 @@ public final class WindowSession extends IWindowSession.Stub {
      * checked, then "Close this task"; nothing with fewer than two tasks or with a window
      * for each task. The tasks are asked for off the window's thread (getAppTasks).
      */
+    private void traceTaskMenu(AppWindow w, String state) {
+        if (!"1".equals(System.getenv("GESHER_TASK_MENU_TRACE"))) return;
+        synchronized (w) {
+            if (state.equals(w.taskMenuTrace)) return;
+            w.taskMenuTrace = state;
+        }
+        log("task-menu task=" + w.taskId + " " + state);
+    }
+
     private void updateTaskMenu(AppWindow w) {
         if (!mOneWindow || w.popup || w.taskId < 0 || w.nativeWindow == null
-                || w.attrs.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION) return;
+                || w.attrs.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION) {
+            traceTaskMenu(w, "ineligible shared=" + mOneWindow + " popup=" + w.popup
+                    + " native=" + (w.nativeWindow != null) + " type=" + w.attrs.type);
+            return;
+        }
         final android.app.Activity a = activity(w.attrs.token);
-        if (a == null) return;
+        // Task enumeration belongs to this package, not to a particular Activity
+        // record's publication timing. Its real Application is already attached
+        // when a ViewRoot creates its first HWND. Never borrow another package's
+        // Application in the explicit single-process developer host.
+        android.app.Application app = ActivityThread.currentApplication();
+        final Context context = a != null ? a : app != null && app.getPackageName().equals(w.attrs.packageName) ? app : null;
+        if (context == null) { traceTaskMenu(w, "context-pending"); return; }
+        traceTaskMenu(w, "query-submitted activity=" + (a != null));
         sTaskMenus.execute(() -> {
+            traceTaskMenu(w, "query-begin");
             List<Integer> ids = new ArrayList<>();
             List<String> labels = new ArrayList<>();
             try {
                 android.app.ActivityManager am =
-                        a.getSystemService(android.app.ActivityManager.class);
+                        context.getSystemService(android.app.ActivityManager.class);
                 List<android.app.ActivityManager.RecentTaskInfo> infos = new ArrayList<>();
-                for (android.app.ActivityManager.AppTask task : am.getAppTasks()) {
+                List<android.app.ActivityManager.AppTask> tasks = am.getAppTasks();
+                int stale = 0;
+                for (android.app.ActivityManager.AppTask task : tasks) {
                     try {
-                        infos.add(task.getTaskInfo());
-                    } catch (RuntimeException e) {
+                        android.app.ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                        if (info != null) infos.add(info);
+                    } catch (IllegalArgumentException e) {
                         // The task went meanwhile.
+                        stale++;
                     }
                 }
                 // By when they were made, so the items keep their places.
                 infos.sort((x, y) -> Integer.compare(x.taskId, y.taskId));
                 for (android.app.ActivityManager.RecentTaskInfo info : infos) {
                     ids.add(info.taskId);
-                    labels.add(taskLabel(info, a.getPackageManager()));
+                    labels.add(taskLabel(info, context.getPackageManager()));
                 }
+                traceTaskMenu(w, "query-complete handles=" + tasks.size() + " live=" + ids.size() + " stale=" + stale);
             } catch (RuntimeException e) {
                 log("window \"" + w.title() + "\": no task list: " + e);
                 return;
@@ -2494,6 +2564,7 @@ public final class WindowSession extends IWindowSession.Stub {
             w.taskMenu = menu;
             try {
                 nw.setTaskMenu(labels, checked);
+                traceTaskMenu(w, "native-submitted items=" + labels.length + " checked=" + checked);
             } catch (RuntimeException e) {
                 log("window \"" + w.title() + "\": task list: " + e);
             }
@@ -3089,15 +3160,127 @@ public final class WindowSession extends IWindowSession.Stub {
      * into android.view.DragEvent dispatched to the focused Android window session.
      */
     public static void onNativeDragEvent(long hwnd, int action, float x, float y,
-            String[] files, String text) {
+            String[] files, String text, boolean fileDrag, boolean hosted) {
         WindowSession session = get();
         if (session != null) {
-            session.handleNativeDrag(hwnd, action, x, y, files, text);
+            session.handleNativeDrag(hwnd, action, x, y, files, text, fileDrag, hosted);
+        }
+    }
+
+    private static final class HostedDropGrant extends IDragAndDropPermissions.Stub
+            implements android.app.Application.ActivityLifecycleCallbacks {
+        private final String path;
+        private final IBinder owner;
+        private android.app.Activity activity;
+        private boolean taken;
+        private boolean finished;
+        private boolean released;
+
+        HostedDropGrant(String path, IBinder owner) {
+            this.path = path;
+            this.owner = owner;
+        }
+
+        @Override
+        public synchronized void take(IBinder token) {
+            if (owner == null || !owner.equals(token)) {
+                throw new SecurityException("Drop belongs to a different activity");
+            }
+            if (activity != null) return;
+            android.app.Activity local = activity(token);
+            if (local == null || local.isDestroyed()) {
+                throw new SecurityException("Drop activity is no longer attached");
+            }
+            takeTransient();
+            activity = local;
+            local.registerActivityLifecycleCallbacks(this);
+            if (local.isDestroyed()) release();
+        }
+
+        @Override
+        public synchronized void takeTransient() {
+            if (released || (finished && !taken)) {
+                throw new SecurityException("Drop grant expired");
+            }
+            if (!taken && !NativeWindow.keepHostedDrop(path)) {
+                throw new SecurityException("Drop files are no longer available");
+            }
+            taken = true;
+        }
+
+        void finish(boolean consumed) {
+            boolean retire;
+            synchronized (this) {
+                finished = true;
+                retire = !consumed || !taken;
+            }
+            if (retire) release();
+        }
+
+        void retireIfUntaken() {
+            synchronized (this) {
+                finished = true;
+                if (taken) return;
+            }
+            release();
+        }
+
+        @Override
+        public void release() {
+            android.app.Activity local;
+            synchronized (this) {
+                if (released) return;
+                released = true;
+                local = activity;
+                activity = null;
+            }
+            if (local != null) local.unregisterActivityLifecycleCallbacks(this);
+            NativeWindow.releaseHostedDrop(path);
+        }
+
+        @Override public void onActivityDestroyed(android.app.Activity a) {
+            if (a.getActivityToken() == owner) release();
+        }
+        @Override public void onActivityCreated(android.app.Activity a, Bundle b) {}
+        @Override public void onActivityStarted(android.app.Activity a) {}
+        @Override public void onActivityResumed(android.app.Activity a) {}
+        @Override public void onActivityPaused(android.app.Activity a) {}
+        @Override public void onActivityStopped(android.app.Activity a) {}
+        @Override public void onActivitySaveInstanceState(android.app.Activity a, Bundle b) {}
+    }
+
+    private static final class HostedDropDelivery {
+        final HostedDropGrant grant;
+        boolean reported;
+        boolean consumed;
+        Consumer<Boolean> end;
+
+        HostedDropDelivery(HostedDropGrant grant) { this.grant = grant; }
+    }
+
+    private static IBinder receivingActivityToken(AppWindow w) {
+        AppWindow owner = w;
+        for (int i = 0; isSubWindow(owner.attrs.type) && i < 32; i++) {
+            if (owner.parent == null || owner.attrs.token != owner.parent.client.asBinder()) return null;
+            owner = owner.parent;
+        }
+        return isApplicationWindow(owner.attrs.type) ? owner.attrs.token : null;
+    }
+
+    private static void retireHostedDrops(AppWindow w) {
+        List<HostedDropDelivery> pending;
+        synchronized (w) {
+            pending = new ArrayList<>(w.pendingHostedDrops);
+            w.pendingHostedDrops.clear();
+            w.currentHostedDrop = null;
+        }
+        for (HostedDropDelivery drop : pending) {
+            if (drop.grant != null) drop.grant.retireIfUntaken();
         }
     }
 
     private void handleNativeDrag(long hwnd, int action, float x, float y,
-            String[] files, String text) {
+            String[] files, String text, boolean fileDrag, boolean hosted) {
         AppWindow target = null;
         synchronized (mWindows) {
             for (int i = 0; i < mWindows.size(); i++) {
@@ -3107,9 +3290,13 @@ public final class WindowSession extends IWindowSession.Stub {
                     break;
                 }
             }
-            if (target == null) target = activeRoot();
+            if (target == null && !hosted) target = activeRoot();
         }
-        if (target == null || !alertVisible(target)) return;
+        String offeredPath = hosted && files != null && files.length > 0 ? files[0] : null;
+        if (target == null || !alertVisible(target)) {
+            NativeWindow.releaseHostedDrop(offeredPath);
+            return;
+        }
 
         ClipData data = null;
         ClipDescription desc = null;
@@ -3119,106 +3306,133 @@ public final class WindowSession extends IWindowSession.Stub {
                 "application/octet-stream"
             };
             desc = new ClipDescription("Files", mimeTypes);
-            android.net.Uri firstUri = android.net.Uri.fromFile(new java.io.File(files[0]));
+            android.net.Uri firstUri = dragFileUri(files[0]);
             data = new ClipData(desc, new ClipData.Item(firstUri));
             for (int i = 1; i < files.length; i++) {
-                data.addItem(new ClipData.Item(android.net.Uri.fromFile(new java.io.File(files[i]))));
+                data.addItem(new ClipData.Item(dragFileUri(files[i])));
             }
         } else if (text != null && !text.isEmpty()) {
             data = ClipData.newPlainText("text/plain", text);
             desc = data.getDescription();
+        } else if (fileDrag) {
+            desc = new ClipDescription("Files", new String[] {
+                    ClipDescription.MIMETYPE_TEXT_URILIST, "application/octet-stream"});
         } else {
             desc = new ClipDescription("text/plain", new String[] {"text/plain"});
         }
 
-        android.view.DragEvent event = createDragEvent(action, x, y, data, desc);
-        if (event == null) return;
-
         final AppWindow w = target;
-        final android.view.DragEvent dragEvent = event;
+        final ClipDescription description = desc;
+        final HostedDropGrant grant = offeredPath == null ? null
+                : new HostedDropGrant(offeredPath, receivingActivityToken(w));
+        final HostedDropDelivery drop = hosted && action == android.view.DragEvent.ACTION_DROP
+                ? new HostedDropDelivery(grant) : null;
+        final android.view.DragEvent dragEvent =
+                hosted && action == android.view.DragEvent.ACTION_DRAG_ENDED ? null
+                : dragEvent(action, x, y, data, description, grant, !hosted
+                        && (action == android.view.DragEvent.ACTION_DROP
+                                || action == android.view.DragEvent.ACTION_DRAG_ENDED));
         Runnable dispatch = () -> {
             if (!present(w.client.asBinder(), w) || !alertVisible(w)) {
-                dragEvent.recycle();
+                if (dragEvent != null) dragEvent.recycle();
+                if (grant != null) grant.release();
                 return;
             }
-            ViewRootImpl root = viewRoot(w);
-            if (root != null) {
-                try {
-                    root.dispatchDragEvent(dragEvent);
-                } catch (Throwable t) {
-                    log("root.dispatchDragEvent: " + t);
+            if (dragEvent == null) {
+                finishHostedDrag(w, consumed -> {
+                    if (!present(w.client.asBinder(), w) || !alertVisible(w)) return;
+                    android.view.DragEvent ended = dragEvent(
+                            action, x, y, null, description, null, consumed);
+                    if (!dispatchDrag(w, ended)) ended.recycle();
+                });
+                return;
+            }
+            synchronized (w) {
+                if (hosted && action == android.view.DragEvent.ACTION_DRAG_STARTED) {
+                    w.currentHostedDrop = null;
                 }
-            } else if (w.client != null) {
-                try {
-                    w.client.dispatchDragEvent(dragEvent);
-                } catch (RemoteException e) {
-                    log("client.dispatchDragEvent: " + e);
+                if (drop != null) {
+                    w.currentHostedDrop = drop;
+                    w.pendingHostedDrops.addLast(drop);
+                }
+            }
+            if (!dispatchDrag(w, dragEvent)) {
+                dragEvent.recycle();
+                if (drop != null) {
+                    synchronized (w) { w.pendingHostedDrops.remove(drop); }
+                    completeHostedDrop(w, drop, false);
                 }
             }
         };
 
         if (w.handler != null) {
-            w.handler.post(dispatch);
+            if (!w.handler.post(dispatch)) {
+                if (dragEvent != null) dragEvent.recycle();
+                if (grant != null) grant.release();
+            }
         } else {
             dispatch.run();
         }
     }
 
-    private static android.view.DragEvent createDragEvent(int action, float x, float y,
-            ClipData data, ClipDescription desc) {
-        for (java.lang.reflect.Method m : android.view.DragEvent.class.getDeclaredMethods()) {
-            if ("obtain".equals(m.getName())) {
-                m.setAccessible(true);
-                Class<?>[] types = m.getParameterTypes();
-                Object[] args = new Object[types.length];
-                for (int i = 0; i < types.length; i++) {
-                    if (types[i] == int.class) {
-                        args[i] = (i == 0) ? action : 0;
-                    } else if (types[i] == float.class) {
-                        if (i == 1) args[i] = x;
-                        else if (i == 2) args[i] = y;
-                        else args[i] = 0f;
-                    } else if (types[i] == boolean.class) {
-                        args[i] = (action == android.view.DragEvent.ACTION_DROP
-                                || action == android.view.DragEvent.ACTION_DRAG_ENDED);
-                    } else if (ClipData.class.isAssignableFrom(types[i])) {
-                        args[i] = data;
-                    } else if (ClipDescription.class.isAssignableFrom(types[i])) {
-                        args[i] = desc != null ? desc : (data != null ? data.getDescription() : null);
-                    } else {
-                        args[i] = null;
-                    }
-                }
-                try {
-                    return (android.view.DragEvent) m.invoke(null, args);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        try {
-            java.lang.reflect.Constructor<?> c =
-                    android.view.DragEvent.class.getDeclaredConstructor();
-            c.setAccessible(true);
-            android.view.DragEvent event = (android.view.DragEvent) c.newInstance();
-            setDragField(event, "mAction", action);
-            setDragField(event, "mX", x);
-            setDragField(event, "mY", y);
-            setDragField(event, "mClipData", data);
-            setDragField(event, "mClipDescription",
-                    desc != null ? desc : (data != null ? data.getDescription() : null));
-            return event;
-        } catch (Throwable t) {
-            return null;
-        }
+    private static android.view.DragEvent dragEvent(int action, float x, float y, ClipData data,
+            ClipDescription desc, HostedDropGrant grant, boolean result) {
+        return android.view.DragEvent.obtain(action, x, y, 0f, 0f, 0,
+                grant == null ? 0 : View.DRAG_FLAG_GLOBAL | View.DRAG_FLAG_GLOBAL_URI_READ,
+                null, desc, data, null, grant, result);
     }
 
-    private static void setDragField(Object obj, String fieldName, Object val) {
-        try {
-            Field f = obj.getClass().getDeclaredField(fieldName);
-            f.setAccessible(true);
-            f.set(obj, val);
-        } catch (Throwable ignored) {
+    private boolean dispatchDrag(AppWindow w, android.view.DragEvent event) {
+        ViewRootImpl root = viewRoot(w);
+        if (root != null) {
+            try {
+                root.dispatchDragEvent(event);
+                return true;
+            } catch (Throwable t) {
+                log("root.dispatchDragEvent: " + t);
+            }
+        } else if (w.client != null) {
+            try {
+                w.client.dispatchDragEvent(event);
+                return true;
+            } catch (RemoteException e) {
+                log("client.dispatchDragEvent: " + e);
+            }
         }
+        return false;
+    }
+
+    private static void finishHostedDrag(AppWindow w, Consumer<Boolean> end) {
+        boolean consumed;
+        synchronized (w) {
+            HostedDropDelivery drop = w.currentHostedDrop;
+            w.currentHostedDrop = null;
+            if (drop != null && !drop.reported) {
+                drop.end = end;
+                return;
+            }
+            consumed = drop != null && drop.consumed;
+        }
+        end.accept(consumed);
+    }
+
+    private static void completeHostedDrop(AppWindow w, HostedDropDelivery drop, boolean consumed) {
+        Consumer<Boolean> end;
+        synchronized (w) {
+            drop.reported = true;
+            drop.consumed = consumed;
+            end = drop.end;
+            drop.end = null;
+        }
+        if (drop.grant != null) drop.grant.finish(consumed);
+        if (end != null) end.accept(consumed);
+    }
+
+    private static android.net.Uri dragFileUri(String path) {
+        if (!path.startsWith("/mnt/gesher/drop/")) {
+            path = com.gesher.server.Zygote.fromWindowsPath(path);
+        }
+        return android.net.Uri.fromFile(new java.io.File(path));
     }
 
     @Override
@@ -3228,6 +3442,13 @@ public final class WindowSession extends IWindowSession.Stub {
 
     @Override
     public void reportDropResult(IWindow window, boolean consumed) {
+        if (window == null) return;
+        AppWindow target;
+        synchronized (mWindows) { target = mWindows.get(window.asBinder()); }
+        if (target == null) return;
+        HostedDropDelivery delivery;
+        synchronized (target) { delivery = target.pendingHostedDrops.pollFirst(); }
+        if (delivery != null) completeHostedDrop(target, delivery, consumed);
     }
 
     @Override

@@ -13,6 +13,7 @@ param(
     [string] $ServicesDex,
     [string] $DevsvcApk,
     [string] $ProbeApk,
+    [string] $NativeProbeApk,
     [string] $SigningFixtures,
     [string] $ShellIconFixtures,
     [string] $WebViewApk,
@@ -34,9 +35,11 @@ if ($Dir -notmatch '^[A-Za-z]:\\') { throw 'Dir must be a local Windows runtime 
 if (-not $ServicesDex) { $ServicesDex = Join-Path $Dir 'services-tests.dex' }
 if (-not $DevsvcApk) { $DevsvcApk = Join-Path $Dir 'devsvc.apk' }
 if (-not $ProbeApk) { $ProbeApk = Join-Path $Dir 'microgprobe.apk' }
+if (-not $NativeProbeApk) { $NativeProbeApk = Join-Path $Dir 'microgprobe-native-security.apk' }
 $ServicesDex = ExistingPath $ServicesDex
 $DevsvcApk = ExistingPath $DevsvcApk
 $ProbeApk = ExistingPath $ProbeApk
+$NativeProbeApk = ExistingPath $NativeProbeApk
 $SigningFixtures = ExistingPath $SigningFixtures
 if ($GmsCoreApk) { $GmsCoreApk = ExistingPath $GmsCoreApk }
 if ($RequireMetadataSuites -and -not $GmsCoreApk) {
@@ -90,6 +93,7 @@ $script:checks = 0
 $script:knownProcesses = @{}
 $script:deviceRoot = $null
 $script:deviceLogs = $null
+$script:fixtureDeviceState = $null
 $script:failed = $false
 $script:vm = @()
 
@@ -125,13 +129,20 @@ function ReadLog([string] $Path) {
     }
 }
 
-function InvokeVm([string] $Label, [string[]] $Arguments, [int] $TimeoutSeconds = 120) {
+function InvokeVm([string] $Label, [string[]] $Arguments, [int] $TimeoutSeconds = 120, [switch] $BootFixture) {
     $script:sequence++
     $base = Join-Path $run ('{0:D3}-{1}' -f $script:sequence, ($Label -replace '[^A-Za-z0-9.-]', '-'))
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = Join-Path $Dir 'dalvikvm.exe'
     $start.WorkingDirectory = $Dir
-    $start.Arguments = (($script:vm + $Arguments | ForEach-Object { QuoteArgument $_ }) -join ' ')
+    $options = @($script:vm)
+    if ($BootFixture) {
+        # Same runtime package/loader as SystemServer and Zygote, only in this
+        # isolated test device. Ordinary application command lines are unchanged.
+        if ($options.Count -eq 0 -or $options[0] -notlike '-Xbootclasspath:*') { throw 'Missing fixture boot class path.' }
+        $options[0] += ':' + (AndroidPath $ServicesDex)
+    }
+    $start.Arguments = (($options + $Arguments | ForEach-Object { QuoteArgument $_ }) -join ' ')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -264,11 +275,37 @@ function UseDevice {
 }
 
 function Launcher([string] $Label, [string[]] $Arguments) {
-    InvokeVm $Label (@('com.gesher.app.Launcher') + $Arguments)
+    $result = InvokeVm $Label (@('com.gesher.app.Launcher') + $Arguments)
+    if ($script:fixtureDeviceState -and $Arguments -and $Arguments[0] -ne 'shutdown') {
+        $current = DeviceState
+        foreach ($key in 'device', 'protected_binder', 'binderd', 'binderd.start', 'system_server', 'system_server.start') {
+            if ($current[$key] -cne $script:fixtureDeviceState[$key]) {
+                throw "$Label replaced the genuine security fixture device ($key); inspect its uniquely named startup logs."
+            }
+        }
+    }
+    return $result
+}
+
+function StartSecurityDevice([string] $Label, [string] $Check) {
+    $text = InvokeVm $Label @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
+    RequireOutput $Check $text @('UnattachedSecurityDevice: genuine protected device ready')
+    $state = RememberDevice
+    if ($state['protected_binder'] -cne 'true') {
+        throw 'The account security fixture did not retain native protected Binder admission.'
+    }
+    $script:fixtureDeviceState = $state.Clone()
+    return $state
 }
 
 function Tool([string] $Label, [string[]] $Arguments) {
-    InvokeVm $Label (@('com.gesher.server.RuntimeCommands') + $Arguments)
+    $toolArguments = @('com.gesher.server.RuntimeCommands')
+    $state = DeviceState
+    if ($state['protected_binder'] -ceq 'true') {
+        # Use the production operator bootstrap before this new VM opens Binder.
+        $toolArguments += '--device-operator'
+    }
+    InvokeVm $Label ($toolArguments + $Arguments)
 }
 
 function WaitLog([string] $Label, [string] $Path, [int] $Offset, [string[]] $Expected,
@@ -320,7 +357,7 @@ try {
     # Separate empty device; actual Binder descriptor transfer and cancellation.
     # The CI client never commits, so no native installation dialog can appear.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/run-package-installer.ps1" `
-        -Dir $Dir -ServicesDex $ServicesDex -SigningFixtures $SigningFixtures -EvidenceDir (Join-Path $EvidenceDir 'installer') -RequireBootImages
+        -Dir $Dir -ServicesDex $ServicesDex -ProbeApk $ProbeApk -SigningFixtures $SigningFixtures -EvidenceDir (Join-Path $EvidenceDir 'installer') -RequireBootImages
     if ($LASTEXITCODE -ne 0) { throw 'Actual Binder package-installer regression failed.' }
     Passed 'package installer actual Binder transport and cancellation'
     foreach ($chooserLocale in 'en-US', 'he-IL') {
@@ -456,9 +493,12 @@ try {
         Get-ChildItem -LiteralPath "$Dir/fonts" -Filter '*.ttf' -File |
             Copy-Item -Destination "$script:deviceRoot/system/fonts"
     }
+    $null = StartSecurityDevice 'start-unattached-security-device' 'genuine protected security fixture device'
     $null = Launcher 'install-owner' @('install', (AndroidPath $DevsvcApk))
     $firstState = RememberDevice
-    $null = Launcher 'install-probe' @('install', (AndroidPath $ProbeApk))
+    # This fresh real device uses the signed native-enrollment fixture. The
+    # earlier metadata replacement tests keep their unsigned fixture intact.
+    $null = Launcher 'install-probe' @('install', (AndroidPath $NativeProbeApk))
     UseDevice
     $packageText = Tool 'installed-fixtures' @('pm', 'list', 'packages')
     # pm can expose legacy synthetic packages; check the actual installed-code registry.
@@ -492,14 +532,16 @@ try {
         'account: prepared hidden and visible-but-ungranted attached-probe fixtures'
     ) 'prepared hidden and visible-but-ungranted'
 
-    # Unknown Binder PID is deliberately not an attached application, despite a claimed UID.
-    $env:GESHER_UID = '12345'
-    $env:GESHER_BINDER_UID = '12345'
-    $text = InvokeVm 'unattached-account-denied' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'remote-denied')
-    RequireOutput 'unattached Binder account access denied' $text @('AccountSecurityTest all passed')
-    $text = InvokeVm 'unattached-identity-denied' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.IdentitySecurityTest',
-        'remote-denied', $probe, 'android.permission.POST_NOTIFICATIONS')
-    RequireOutput 'real Binder forged attach and permission mutation denied' $text @('IdentitySecurityTest all passed')
+    # The real SystemServer enrolls an ordinary installed-package AppContainer,
+    # without recording an Android start or attachment. The owner-shell control
+    # process never serves as the negative caller, and no UID environment claim
+    # substitutes for native enrollment or the actual service SecurityExceptions.
+    $text = InvokeVm 'unattached-account-denied' @('com.gesher.server.UnattachedSecurityDevice', 'account') -BootFixture
+    RequireOutput 'unattached Binder account access denied' $text @('UnattachedSecurityDevice: native-enrolled',
+        'javaAttached=false', 'AccountSecurityTest all passed')
+    $text = InvokeVm 'unattached-identity-denied' @('com.gesher.server.UnattachedSecurityDevice', 'identity') -BootFixture
+    RequireOutput 'real Binder forged attach and permission mutation denied' $text @('UnattachedSecurityDevice: native-enrolled',
+        'javaAttached=false', 'IdentitySecurityTest all passed')
     $env:GESHER_UID = $null
     $env:GESHER_BINDER_UID = $null
 
@@ -520,8 +562,12 @@ try {
         'PASS private authenticator continuation denied across UIDs', 'all passed'
     ) 'all passed'
     $null = Tool 'stop-continuation-probe' @('am', 'force-stop', $probe)
+    $fixtureOperator = @()
+    if ((DeviceState)['protected_binder'] -ceq 'true') {
+        $fixtureOperator = @('--device-operator')
+    }
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-grant' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true')
+    $text = InvokeVm 'explicit-account-grant' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true') + $fixtureOperator)
     RequireOutput 'explicit host credential grant' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-explicit-token-grant' $probe '.ProbeActivity' @('--ez', 'expect-token', 'true') @(
@@ -529,7 +575,7 @@ try {
     ) 'all passed'
     $null = Tool 'stop-granted-probe' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-revoke' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false')
+    $text = InvokeVm 'explicit-account-revoke' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false') + $fixtureOperator)
     RequireOutput 'explicit host credential revoke' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-probe-after-revoke' $probe '.ProbeActivity' @() $probeExpected 'all passed'
@@ -547,8 +593,8 @@ try {
     # in the same live process uses Android's test-only revoke that skips that kill.
     $env:GESHER_UID = '2000'
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'revoke-notifications-without-kill' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.IdentitySecurityTest', 'revoke-post-without-kill', $probe)
+    $text = InvokeVm 'revoke-notifications-without-kill' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.IdentitySecurityTest', 'revoke-post-without-kill', $probe) + $fixtureOperator)
     RequireOutput 'test-only POST revoke without kill' $text @('IdentitySecurityTest all passed')
     $env:GESHER_UID = $null
     $env:GESHER_BINDER_UID = $null
@@ -560,8 +606,8 @@ try {
     # fixture VM. Retire only the synthetic client, then reinstall identical code.
     $null = Tool 'stop-permission-probe-before-removal' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'prepare-client-removal-grants' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'prepare')
+    $text = InvokeVm 'prepare-client-removal-grants' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'prepare') + $fixtureOperator)
     RequireOutput 'real server client-removal grant preparation' $text @('AccountClientRemovalProbe READY_GRANTED uid=')
     if ($text -notmatch 'AccountClientRemovalProbe READY_GRANTED uid=(\d+)') { throw 'Missing original client UID.' }
     $removedClientUid = $Matches[1]
@@ -571,11 +617,11 @@ try {
     ) 'all passed'
     $null = Tool 'stop-probe-before-client-removal' @('am', 'force-stop', $probe)
     $null = Launcher 'uninstall-synthetic-account-client' @('uninstall', $probe)
-    $null = Launcher 'reinstall-identical-account-client' @('install', (AndroidPath $ProbeApk))
+    $null = Launcher 'reinstall-identical-account-client' @('install', (AndroidPath $NativeProbeApk))
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'client-removal-grants-persisted' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'after', $removedClientUid)
+    $text = InvokeVm 'client-removal-grants-persisted' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'after', $removedClientUid) + $fixtureOperator)
     RequireOutput 'real server client grants retired across identical reinstall' $text @(
         'AccountClientRemovalProbe PASS_AFTER uid-stable=true visibility-revoked=true enumeration-empty=true provider-intact=true')
     $env:GESHER_BINDER_UID = $null
@@ -591,16 +637,15 @@ try {
     $null = Launcher 'shutdown-first-system-server' @('shutdown')
     $script:deviceLogs = Join-Path $run 'device-second-boot'
     SetProfile $script:deviceRoot $script:deviceLogs
-    $null = Launcher 'restart-system-server' @('start')
-    $secondState = RememberDevice
+    $secondState = StartSecurityDevice 'restart-system-server' 'restarted genuine protected security fixture device'
     if ($firstState['system_server'] -eq $secondState['system_server'] -and
             $firstState['system_server.start'] -eq $secondState['system_server.start']) {
         throw 'The account restart test did not start a second SystemServer process.'
     }
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'client-removal-grants-after-server-restart' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'restart', $removedClientUid)
+    $text = InvokeVm 'client-removal-grants-after-server-restart' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'restart', $removedClientUid) + $fixtureOperator)
     RequireOutput 'native protected restart does not revive removed client grants' $text @(
         'AccountClientRemovalProbe PASS_RESTART uid-stable=true visibility-revoked=true enumeration-empty=true provider-intact=true')
     $env:GESHER_BINDER_UID = $null
@@ -610,28 +655,27 @@ try {
     # Actual Installer and protected storage: leave a live account, uninstall its
     # authenticator, then prove that an identical APK cannot reacquire the account.
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'prepare-authenticator-owner-removal' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-prepare')
+    $text = InvokeVm 'prepare-authenticator-owner-removal' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-prepare') + $fixtureOperator)
     RequireOutput 'real authenticator owns a live account' $text @('AccountClientRemovalProbe PASS_owner-prepare')
     $env:GESHER_BINDER_UID = $null
     $null = Launcher 'uninstall-active-authenticator' @('uninstall', $owner)
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'check-committed-authenticator-removal' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-after')
+    $text = InvokeVm 'check-committed-authenticator-removal' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-after') + $fixtureOperator)
     RequireOutput 'uninstall purges provider accounts and client access' $text @('AccountClientRemovalProbe PASS_owner-after')
     $env:GESHER_BINDER_UID = $null
     $null = RememberDevice
     $null = Launcher 'shutdown-after-authenticator-removal' @('shutdown')
     $script:deviceLogs = Join-Path $run 'device-third-boot'
     SetProfile $script:deviceRoot $script:deviceLogs
-    $null = Launcher 'restart-after-authenticator-removal' @('start')
-    $null = RememberDevice
+    $null = StartSecurityDevice 'restart-after-authenticator-removal' 'restarted protected device after authenticator removal'
     $null = Launcher 'reinstall-identical-authenticator' @('install', (AndroidPath $DevsvcApk))
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'check-reinstalled-authenticator-retirement' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-reinstall')
+    $text = InvokeVm 'check-reinstalled-authenticator-retirement' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-reinstall') + $fixtureOperator)
     RequireOutput 'same-signer reinstall after restart leaves accounts retired' $text @('AccountClientRemovalProbe PASS_owner-reinstall')
     $env:GESHER_BINDER_UID = $null
     Passed 'offline microG security integration complete'

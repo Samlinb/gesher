@@ -103,16 +103,38 @@ jobs:
           sdk_headers=(out-webview/webview2-sdk-*/build/native/include)
           test "${#sdk_headers[@]}" -eq 1
           "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
-            -std=c++20 -Wall -Werror -Wno-unused-parameter -UNDEBUG -static \
+            -std=c++20 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Wall -Werror -Wno-unused-parameter -UNDEBUG -static \
             -I compat/webview -isystem compat/webview/include -isystem "${sdk_headers[0]}" \
             tests/native/webview_document_script_test.cc compat/webview/webview2_loader.cc \
             -lole32 -loleaut32 -luuid -lshlwapi -lurlmon -luser32 -lgdi32 -ladvapi32 -lbcrypt \
             -o out-webview/webview_document_script_test.exe
 
+      - name: Build real authentication worker context recovery gate
+        run: |
+          sdk_headers=(out-webview/webview2-sdk-*/build/native/include)
+          sdk_loaders=(out-webview/webview2-sdk-*/build/native/x64/WebView2LoaderStatic.lib)
+          test "${#sdk_headers[@]}" -eq 1
+          test "${#sdk_loaders[@]}" -eq 1
+          mkdir -p out-webview/auth-context-fixture
+          # Match dalvikvm's production static loader, including its MSVC ABI shim.
+          "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
+            -std=c++20 -fno-emulated-tls -c compat/webview/msvc_shims.cc \
+            -o out-webview/auth-context-fixture/msvc-shims.o
+          "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
+            -std=c++20 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Wall -Werror -Wno-unused-parameter -static -DGESHER_WEBVIEW2_STATIC \
+            -I compat/webview -isystem compat/webview/include -isystem "${sdk_headers[0]}" \
+            tests/native/webview_auth_context_test.cc compat/webview/webview2_loader.cc \
+            out-webview/auth-context-fixture/msvc-shims.o "${sdk_loaders[0]}" \
+            -lole32 -loleaut32 -luuid -lshlwapi -lurlmon -luser32 -lgdi32 -ladvapi32 -lbcrypt \
+            -o out-webview/auth-context-fixture/webview_auth_context_test.exe
+          rm out-webview/auth-context-fixture/msvc-shims.o
+          cp -r assets/webview-auth-extension out-webview/auth-context-fixture/
+
       - name: Collect the probes
         run: |
           mkdir -p dist-webview
           cp out-webview/*.exe out-webview/WebView2Loader.dll dist-webview/
+          cp -r out-webview/auth-context-fixture dist-webview/
           if [[ "${{ inputs.apk }}" != "true" ]]; then
             cp -r out-webview/webview-auth-extension dist-webview/
           fi
@@ -247,3 +269,12 @@ jobs:
             if (-not $p.WaitForExit(60000)) { $p.Kill($true); $p.WaitForExit(); throw "$exe timed out" }
             if ($p.ExitCode -ne 0) { throw "$exe failed: $($p.ExitCode)" }
           }
+
+      - name: Real authentication worker context recovery
+        shell: pwsh
+        run: |
+          $exe = 'dist/auth-context-fixture/webview_auth_context_test.exe'
+          if (-not (Test-Path $exe)) { throw 'Authentication context fixture is missing' }
+          $p = Start-Process $exe -NoNewWindow -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill($true); $p.WaitForExit(); throw 'Authentication context fixture timed out' }
+          if ($p.ExitCode -ne 0) { throw "Authentication context fixture failed: $($p.ExitCode)" }

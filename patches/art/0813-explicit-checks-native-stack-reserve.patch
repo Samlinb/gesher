@@ -1,0 +1,24 @@
+diff --git a/runtime/thread.cc b/runtime/thread.cc
+--- a/runtime/thread.cc
++++ b/runtime/thread.cc
+@@ -1421,6 +1421,20 @@
+ bool Thread::InitStack(uint8_t* read_stack_base, size_t read_stack_size, size_t read_guard_size) {
+   ScopedTrace trace("InitStack");
+ 
++#if defined(GESHER)
++  // Windows includes its inaccessible bottom/exception reserve in the native
++  // stack limits. Implicit checks account for it below; explicit checks must
++  // also exclude it before computing ART's usable stack and overflow limit.
++  if constexpr (stack_type == kNativeStackType) {
++    Runtime* runtime = Runtime::Current();
++    if (!runtime->GetImplicitStackOverflowChecks() || runtime->IsAotCompiler()) {
++      if (read_guard_size >= read_stack_size) return false;
++      read_stack_base += read_guard_size;
++      read_stack_size -= read_guard_size;
++    }
++  }
++#endif
++
+   SetStackBegin<stack_type>(read_stack_base);
+   SetStackSize<stack_type>(read_stack_size);
+ 

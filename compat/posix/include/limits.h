@@ -6,9 +6,11 @@
 #ifndef PTHREAD_STACK_MIN
 #define PTHREAD_STACK_MIN 16384
 #endif
-#ifndef PATH_MAX
+// MinGW defines PATH_MAX as Win32's legacy 260-character limit. These are
+// Linux interfaces: realpath and its callers share the 4096-byte contract,
+// while MapPath opens longer Windows names through extended DOS syntax.
+#undef PATH_MAX
 #define PATH_MAX 4096
-#endif
 #ifndef NAME_MAX
 #define NAME_MAX 255
 #endif

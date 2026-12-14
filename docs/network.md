@@ -631,6 +631,15 @@ servers, waiting 5 seconds on the first and its scaled timeout (at least one
 second) on the others, so one lost or slow answer from a runner's single
 server is retried instead of failing with ETIMEDOUT. Only a completion byte uses its pollable socketpair;
 the full answer remains available until nresult consumes/closes the fd.
+Authenticated AppContainer callers submit raw DNS through a separate typed
+broker operation. The broker checks the retained caller's INTERNET grant and
+resolver quota before accepting the bounded query bytes. Only the selected
+adapter's actual configured DNS servers are eligible, including a LAN or local
+DNS server; the caller supplies no destination address or port. This grants no
+general LAN/localhost socket access and requires no native Windows network
+capability in the caller. UDP and truncated-answer TCP exchanges run under the
+broker with the requested interface binding. Cancellation closes the dedicated
+request lane, and the worker retains its quota until its sockets have retired.
 Cancellation shuts down the active query. Forced truncation/TCP fallback,
 cache transitions (including mixed Java/NDK binding) and IPv6-only default
 selection remain for net4; current assertions do not prove those cases.

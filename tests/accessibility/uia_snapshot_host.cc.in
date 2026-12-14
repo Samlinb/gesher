@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using HRESULT = int32_t;
@@ -24,6 +25,7 @@ using UINT = unsigned;
 using HWND = void*;
 using HANDLE = void*;
 using PROPERTYID = int;
+using VARTYPE = uint16_t;
 using BSTR = wchar_t*;
 using jchar = wchar_t;  // The host adapter observes text, not JNI's UTF-16 encoding.
 using jsize = int;
@@ -32,15 +34,25 @@ using jint = int;
 using jclass = void*;
 using jstring = std::wstring*;
 constexpr HRESULT S_OK = 0, E_FAIL = -1, E_UNEXPECTED = -2;
+constexpr HRESULT E_PENDING = static_cast<HRESULT>(0x8000000au);
 constexpr int COINIT_MULTITHREADED = 0, CLSCTX_INPROC_SERVER = 0;
-constexpr int VT_BOOL = 1, VT_I4 = 2, VT_BSTR = 3, ToggleState_On = 1;
+constexpr VARTYPE VT_EMPTY = 0, VT_I4 = 3, VT_BSTR = 8, VT_BOOL = 11;
+constexpr int ToggleState_On = 1, ROLE_SYSTEM_GROUPING = 0x14;
+constexpr int CHILDID_SELF = 0, UIA_PaneControlTypeId = 50033, UIA_GroupControlTypeId = 50026,
+              UIA_TextControlTypeId = 50020, UIA_HeaderControlTypeId = 50034;
 #define SUCCEEDED(value) ((value) >= 0)
 #define FAILED(value) ((value) < 0)
 #define WINAPI
+#ifdef __uuidof
+#undef __uuidof
+#endif
 #define __uuidof(...) 0
 struct CLSID { uint32_t a; uint16_t b, c; uint8_t d[8]; };
 struct RECT { int left, top, right, bottom; };
-struct VARIANT { int vt = 0; int boolVal = 0; int lVal = 0; BSTR bstrVal = nullptr; };
+struct VARIANT { VARTYPE vt = VT_EMPTY; int boolVal = 0; int lVal = 0; BSTR bstrVal = nullptr; };
+// Diagnostic receipt only: use the real host PID, with Windows' printf-facing
+// unsigned-long return spelling. No Windows process identity is simulated.
+unsigned long GetCurrentProcessId() { return static_cast<unsigned long>(::getpid()); }
 void VariantInit(VARIANT* v) { *v = {}; }
 void VariantClear(VARIANT* v) { if (v->vt == VT_BSTR) delete[] v->bstrVal; }
 unsigned SysStringLen(BSTR s) { return static_cast<unsigned>(std::wcslen(s)); }
@@ -101,7 +113,20 @@ void capture_pause() {
 struct IUIAutomationInvokePattern : Ref { HRESULT Invoke() { return E_FAIL; } };
 struct IUIAutomationTogglePattern : Ref { HRESULT Toggle() { return E_FAIL; } };
 struct IUIAutomationSelectionItemPattern : Ref { HRESULT Select() { return E_FAIL; } };
-struct IUIAutomationLegacyIAccessiblePattern : Ref { HRESULT DoDefaultAction() { return E_FAIL; } };
+// Explicit unavailable native-COM boundary. Actual cross-process semantics
+// and native provider interfaces are qualified by the unchanged Windows track.
+struct IRawElementProviderSimple : Ref { HRESULT GetPropertyValue(int, VARIANT*) { return E_FAIL; } };
+struct IServiceProvider : Ref { HRESULT QueryService(int, int, void**) { return E_FAIL; } };
+struct IDispatch : Ref { HRESULT QueryInterface(int, void**) { return E_FAIL; } };
+struct IAccessible : Ref {
+  HRESULT QueryInterface(int, void**) { return E_FAIL; }
+  HRESULT get_accChild(VARIANT, IDispatch**) { return E_FAIL; }
+};
+struct IUIAutomationLegacyIAccessiblePattern : Ref {
+  HRESULT DoDefaultAction() { return E_FAIL; }
+  HRESULT get_CurrentChildId(int*) { return E_FAIL; }
+  HRESULT GetIAccessible(IAccessible**) { return E_FAIL; }
+};
 struct IUIAutomationValuePattern : Ref { HRESULT SetValue(BSTR) { return E_FAIL; } };
 struct IUIAutomationScrollItemPattern : Ref { HRESULT ScrollIntoView() { return E_FAIL; } };
 struct IUIAutomationElement : Ref {
@@ -153,7 +178,7 @@ struct IUIAutomation : Ref {
     *out = failure == Failure::CacheNull ? nullptr : new IUIAutomationCacheRequest;
     return S_OK;
   }
-  HRESULT get_ControlViewWalker(IUIAutomationTreeWalker** out) {
+  HRESULT get_RawViewWalker(IUIAutomationTreeWalker** out) {
     *out = failure == Failure::WalkerNull ? nullptr : new IUIAutomationTreeWalker;
     return failure == Failure::Walker ? E_FAIL : S_OK;
   }

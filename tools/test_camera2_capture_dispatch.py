@@ -59,6 +59,7 @@ def main() -> None:
         exact += '\n    private boolean awaitOpenLocked(Thread capture, long waitMs) { throw new AssertionError(); }'
     fixture = fixture.replace('@PRODUCTION@', exact).replace('@SCAN_GATE@', str(not args.measure).lower())
     fixture = fixture.replace('@POST_CAPTURE_ERROR@', '4' if has_capture_failure else '3')
+    fixture = fixture.replace('@REQUIRE_ATTRIBUTION@', str(not args.source_ref).lower())
     fixture = fixture.replace('@OPEN_WAIT@', str(has_open_wait).lower())
     fixture = fixture.replace('@RATE@', str(has_rate).lower())
     fixture = fixture.replace('@ADMITTED_TARGETS@', str('f.request.targets' in exact).lower())

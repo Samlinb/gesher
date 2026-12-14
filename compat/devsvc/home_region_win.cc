@@ -3,6 +3,7 @@
 #include "home_region_win.h"
 
 #include <windows.h>
+#include "../locale/desktop_locale.h"
 
 namespace dev {
 namespace {
@@ -24,6 +25,15 @@ bool Alpha2(const wchar_t* name, char16_t out[3], unsigned long* last_error) {
 }  // namespace
 
 bool HomeRegion(char16_t out[3], unsigned long* last_error) {
+  std::wstring desktop;
+  const auto snapshot = gesher::locale::DesktopValue("homeRegion", &desktop);
+  if (snapshot != gesher::net::desktop_resources::Result::kAbsent) {
+    if (snapshot != gesher::net::desktop_resources::Result::kReady) {
+      if (last_error) *last_error = ERROR_NOT_READY;
+      return false;
+    }
+    return Alpha2(desktop.c_str(), out, last_error);
+  }
   using GetUserDefaultGeoNameFn = int(WINAPI*)(LPWSTR, int);
   static const auto get_name = reinterpret_cast<GetUserDefaultGeoNameFn>(reinterpret_cast<void*>(
       GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName")));

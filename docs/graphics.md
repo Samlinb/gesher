@@ -293,6 +293,10 @@ AOSP already builds Skia, hwui, minikin and libandroid_runtime for the host
     the Activity's label, AppUserModelID Gesher.App.com.gesher.uiapp, its
     icon); closing it ends the app` (the installed gesher-app.cmd
     `uiapp.apk --hidden-window`; the window's icon is the shortcut's .ico)
+    Protected app processes, and apps without host shortcut integration, can
+    render the same application/launcher resources into their own cache instead.
+    Win32 copies the real icons before the temporary file is removed; no access
+    to the desktop account's shell cache or extra capability is required.
   - Every services and installer check still passes with the device's
     lifecycle runs headless (`GESHER_APP_WINDOW=headless` in 50-services.ps1
     and the package job).

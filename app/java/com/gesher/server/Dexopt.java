@@ -254,7 +254,7 @@ final class Dexopt {
         args.add("--reference-profile-file=" + staged.getPath());
         args.add("--apk=" + apk);
         args.add("--dex-location=" + apk);
-        int code = run("profman", args);
+        int code = run("profman", args, packageName, codePath);
         try {
             // ProfmanResult::CopyAndUpdateResult: only 0 matches all profile dex files.
             if (code != 0 || !hasData(staged)) {
@@ -353,7 +353,7 @@ final class Dexopt {
         a.add("--no-watch-dog");
         a.add(attempt == null ? "-j4" : "-j1");
         long start = SystemClock.uptimeMillis();
-        int code = run("dex2oat", a);
+        int code = run("dex2oat", a, packageName, codePath);
         long ms = SystemClock.uptimeMillis() - start;
         if (code != 0) {
             SystemServer.log("dexopt: " + packageName + ": dex2oat failed (exit code " + code
@@ -521,7 +521,7 @@ final class Dexopt {
             args.add("--apk=" + apk);
             args.add("--dex-location=" + apk);
             args.add("--force-merge-and-analyze");
-            int code = run("profman", args);
+            int code = run("profman", args, packageName, codePath);
             SystemServer.log("dexopt: " + packageName + ": profman merged " + cur.length()
                     + " bytes of profile into staged reference (" + staged.length() + " bytes): "
                     + (code == 1 ? "compile" : code == 2 ? "small delta, no compile"
@@ -551,7 +551,7 @@ final class Dexopt {
     // --- tools --------------------------------------------------------------------------
 
     /** Runs {@code tool}.exe (next to dalvikvm.exe) and returns its exit code. */
-    private static int run(String tool, List<String> args) {
+    private static int run(String tool, List<String> args, String packageName, String codePath) {
         String exe = Zygote.exePath();
         String dir = exe.substring(0, exe.lastIndexOf('\\') + 1);
         StringBuilder cmd = new StringBuilder(Zygote.quote(dir + tool + ".exe"));
@@ -572,12 +572,30 @@ final class Dexopt {
             return -3;
         int pid;
         try {
-            pid = attempt == null ? Zygote.spawn(cmd.toString(), List.of(), log.getPath(), false)
-                    : Zygote.nativeSpawnCompiler(cmd.toString(), new String[0],
-                            new String[] {"GESHER_BINDER_UID"}, Zygote.windowsPath(log.getPath()),
-                            BACKGROUND_MEMORY_MIB, BACKGROUND_CPU_RATE);
+            if (ProtectedRuntime.enabled()) {
+                // DEX and profile contents are untrusted inputs. The authority
+                // pins the complete code generation and launches a distinct
+                // compiler AppContainer without app data or network grants.
+                ApkPackage code = ApkPackage.parseCodeDirectory(codePath);
+                if (!code.packageName.equals(packageName)) {
+                    throw new SecurityException("Compiler package does not match its code generation");
+                }
+                ApkEnrollmentVerifier.Identity identity = ProtectedRuntime.verify(code);
+                String baseDigest = identity.archives().stream()
+                        .filter(archive -> archive.splitName() == null).findFirst().orElseThrow().sha256();
+                pid = Zygote.nativeSpawnPrivateCompiler(packageName,
+                        Zygote.windowsPath(code.apkPath), baseDigest, ProtectedRuntime.signerDigest(identity),
+                        java.util.UUID.randomUUID().toString(), ProtectedRuntime.archiveIdentity(identity),
+                        tool, args.toArray(String[]::new), BACKGROUND_MEMORY_MIB,
+                        attempt == null ? 0 : BACKGROUND_CPU_RATE);
+            } else {
+                pid = attempt == null ? Zygote.spawn(cmd.toString(), List.of(), log.getPath(), false)
+                        : Zygote.nativeSpawnCompiler(cmd.toString(), new String[0],
+                                new String[] {"GESHER_BINDER_UID"}, Zygote.windowsPath(log.getPath()),
+                                BACKGROUND_MEMORY_MIB, BACKGROUND_CPU_RATE);
+            }
             if (pid <= 0) throw new IllegalStateException("compiler process creation failed: " + pid);
-        } catch (RuntimeException failure) {
+        } catch (Exception failure) {
             SystemServer.log("dexopt: " + failure.getMessage());
             return -1;
         }

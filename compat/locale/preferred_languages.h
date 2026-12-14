@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <wchar.h>
+#ifdef __cplusplus
+#include "desktop_locale.h"
+#endif
 
 struct GesherLanguageBuffer {
   wchar_t* names;
@@ -143,6 +146,18 @@ static inline void GesherAppendLanguages(wchar_t* output, size_t* used,
 // Profile languages for apps/websites first, then unseen Windows UI languages.
 // Returns an owned, double-NUL-terminated list or NULL. Release with HeapFree.
 static inline wchar_t* GesherPreferredLanguages(void) {
+#ifdef __cplusplus
+  std::wstring desktop;
+  const auto snapshot = gesher::locale::DesktopValue("uiLanguages", &desktop);
+  if (snapshot != gesher::net::desktop_resources::Result::kAbsent) {
+    if (snapshot != gesher::net::desktop_resources::Result::kReady || desktop.empty()) return NULL;
+    wchar_t* names = GesherLanguageBufferAllocate(desktop.size() + 1);
+    if (!names) return NULL;
+    for (size_t i = 0; i < desktop.size(); ++i) names[i] = desktop[i] == L',' ? L'\0' : desktop[i];
+    names[desktop.size()] = names[desktop.size() + 1] = L'\0';
+    return names;
+  }
+#endif
   struct GesherLanguageBuffer profile = GesherProfileLanguages();
   struct GesherLanguageBuffer display = GesherDisplayLanguages();
   wchar_t* names = NULL;

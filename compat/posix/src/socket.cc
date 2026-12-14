@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <gesher/inet.h>
+#include <gesher/binder_endpoint.h>
 
 #include <atomic>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include "socket_internal.h"
 #include "socket_shared.h"
 #include "record_lock_descriptors.h"
+#include "../../binder/brokered_network.h"
 
 namespace ws = gesher::ws;
 using gesher::SocketFd;
@@ -53,7 +55,8 @@ bool Lookup(int fd, SocketFd* state) {
 }
 
 int RegisterNew(ws::Socket s, bool nonblocking,
-                const std::shared_ptr<ws::SocketDescription>& description = {}) {
+                const std::shared_ptr<ws::SocketDescription>& description = {},
+                bool relay_eligible = true) {
   // A fresh accept does not inherit O_NONBLOCK on Linux. An imported canonical
   // endpoint already shares its native mode with every holder; replaying a
   // stale option snapshot here would overwrite a concurrent alias setter.
@@ -66,6 +69,7 @@ int RegisterNew(ws::Socket s, bool nonblocking,
   SocketFd state;
   state.socket = s;
   state.initial_nonblocking = nonblocking;
+  state.initial_relay_eligible = relay_eligible;
   state.description = description;
   const int fd = gesher::RegisterSocket(state);
   if (fd < 0 && description) {
@@ -89,6 +93,7 @@ int RegisterSeqpacket(ws::Socket s, bool nonblocking) {
   SocketFd state;
   state.socket = s;
   state.initial_nonblocking = nonblocking;
+  state.initial_relay_eligible = false;
   const int fd = gesher::RegisterSocket(state);
   SocketFd end;
   if (fd >= 0 && gesher::LookupSocket(fd, &end)) end.description->native_nonblocking_datagram = true;
@@ -234,6 +239,9 @@ bool RecordsLinger(const ws::SocketDescription& description) {
 
 // Android's INTERNET permission (<gesher/inet.h>): -1 until first asked, then 0 or 1.
 static std::atomic<int> g_inet_allowed{-1};
+// The kernel token is immutable for this process (including native fork).
+// A guest environment flag cannot add an absent Android INTERNET capability.
+static std::atomic<int> g_token_inet_allowed{-1};
 
 namespace gesher {
 int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserver observer, void* context) {
@@ -245,8 +253,55 @@ int ConnectWithObserver(int fd, const void* raw, uint32_t length, ConnectObserve
   ws::Address address;
   if (!ToAddress(static_cast<const sockaddr*>(raw), length, &address)) return -1;
   const bool managed_unix = state.description->shared && address.family == ws::Family::kUnix &&
-      address.data_len != 0 && address.data[0] != 0 && gesher::UnixRightsAvailable();
+      address.data_len != 0 && address.data[0] != 0 && gesher::ManagedUnixAvailable();
   if (!MapUnixPath(&address, false, managed_unix)) return -1;
+  if (ws::HasDatagramRelay(state.description)) {
+    int result, error;
+    std::shared_ptr<ws::ConnectOperation> unused;
+    ConnectCallerReferences references{&state, &unused};
+    pthread_cleanup_push(ReleaseCanceledConnectReferences, &references);
+    result = ws::DatagramConnect(address, state.description);
+    error = errno;
+    pthread_cleanup_pop(0);
+    if (observer) observer(state.socket, result, error, context);
+    errno = error; return result;
+  }
+  if (ws::HasLoopbackRelay(state.description)) {
+    record_locks::DescriptorGuard descriptor_guard;
+    SocketFd current;
+    if (!LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
+    if (address.family == ws::Family::kUnspec) return ws::DisconnectLoopbackRelay(state.socket, state.description);
+    const auto connection = state.description->state.load();
+    if (connection == ws::ConnectState::kConnecting) return errno = EALREADY, -1;
+    if (connection == ws::ConnectState::kConnected) return errno = EISCONN, -1;
+    if (ws::DisconnectLoopbackRelay(state.socket, state.description) < 0) return -1;
+  }
+  // Namespace IPC may wait for a bounded broker response. Do it without any
+  // descriptor/native-call lock, then revalidate the exact fd description.
+  if (!observer && state.description->relay_eligible && ws::IsLoopbackRelayTarget(address) &&
+      !binder_endpoint::LoopbackUsesNativeNamespace()) {
+    int admitted;
+    {
+      record_locks::DescriptorGuard descriptor_guard;
+      SocketFd current;
+      if (!LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
+      admitted = ws::StartLoopbackRelay(state.socket, address, state.description);
+    }
+    if (admitted < 0) return -1;
+    if (admitted > 0) {
+      int result, saved;
+      // Match native connect cancellation: the caller releases its snapshot;
+      // the descriptor retains the independently progressing real operation.
+      std::shared_ptr<ws::ConnectOperation> unused;
+      ConnectCallerReferences references{&state, &unused};
+      pthread_cleanup_push(ReleaseCanceledConnectReferences, &references);
+      result = ws::AwaitLoopbackRelay(state.description, state.description->nonblocking.load());
+      saved = errno;
+      pthread_cleanup_pop(0);
+      errno = saved;
+      return result;
+    }
+  }
   if (managed_unix) {
     if (observer != nullptr) return errno = EOPNOTSUPP, -1;
     bool managed = false;
@@ -340,13 +395,31 @@ int gesher_inet_allowed(void) {
     g_inet_allowed.compare_exchange_strong(expected, allowed);
     allowed = g_inet_allowed;
   }
-  return allowed;
+  if (!allowed) return 0;
+  int kernel = g_token_inet_allowed.load();
+  if (kernel < 0) {
+    HANDLE token = nullptr;
+    DWORD container = 0, bytes = 0;
+    bool inspected = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE;
+    if (inspected) {
+      inspected = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &bytes) != FALSE;
+      CloseHandle(token);
+    }
+    kernel = inspected && (!container || gesher::network_broker::HasInternetCapabilities(GetCurrentProcess())) ? 1 : 0;
+    int expected = -1;
+    g_token_inet_allowed.compare_exchange_strong(expected, kernel);
+    kernel = g_token_inet_allowed.load();
+  }
+  return kernel;
 }
 
 int gesher_bind_socket_interface(int fd, uint32_t if_index) {
   SocketFd state;
   if (!Lookup(fd, &state)) return errno;
   if (state.description->netlink) return EOPNOTSUPP;
+  if (ws::HasDatagramRelay(state.description))
+    return ws::DatagramInterface(true, &if_index, state.description) == 0 ? 0 : errno;
+  if (ws::HasLoopbackRelay(state.description)) return EOPNOTSUPP;
   return ws::BindInterface(state.socket, if_index) == 0 ? 0 : errno;
 }
 
@@ -355,6 +428,8 @@ int gesher_socket_interface(int fd, uint32_t* if_index) {
   SocketFd state;
   if (!Lookup(fd, &state)) return errno;
   if (state.description->netlink) return EOPNOTSUPP;
+  if (ws::HasDatagramRelay(state.description))
+    return ws::DatagramInterface(false, if_index, state.description) == 0 ? 0 : errno;
   return ws::BoundInterface(state.socket, if_index) == 0 ? 0 : errno;
 }
 
@@ -391,7 +466,17 @@ int socket(int domain, int type, int protocol) {
   // either way.
   ws::Socket s = ws::Open(family, ws_type, protocol);
   if (s == ws::kInvalidSocket) return -1;
-  return RegisterNew(s, (type & SOCK_NONBLOCK) != 0);
+  const int fd = RegisterNew(s, (type & SOCK_NONBLOCK) != 0);
+  if (fd >= 0 && (family == ws::Family::kInet || family == ws::Family::kInet6) &&
+      ((ws_type == ws::Type::kDgram && (protocol == 0 || protocol == IPPROTO_UDP)) ||
+       (ws_type == ws::Type::kStream && (protocol == 0 || protocol == IPPROTO_TCP)))) {
+    SocketFd state;
+    if (!gesher::LookupSocket(fd, &state) ||
+        ws::StartDatagramRelay(s, family, state.description, ws_type == ws::Type::kStream) < 0) {
+      const int error = errno; close(fd); return errno = error, -1;
+    }
+  }
+  return fd;
 }
 
 // Windows has no socketpair: this connects two loopback TCP (or UDP)
@@ -426,7 +511,14 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
     return -1;
   };
   ws::Address a_name, b_name;
-  if (ws_type == ws::Type::kStream) {
+  const bool protected_pair = domain == AF_UNIX && gesher::binder_endpoint::UsesProtectedIpc();
+  if (protected_pair) {
+    a = ws::Open(ws::Family::kInet, ws_type, 0, false);
+    b = ws::Open(ws::Family::kInet, ws_type, 0, false);
+    if (a == ws::kInvalidSocket || b == ws::kInvalidSocket ||
+        !gesher::binder_endpoint::CreateLocalPair(reinterpret_cast<HANDLE>(a), reinterpret_cast<HANDLE>(b),
+            seqpacket ? 3u : ws_type == ws::Type::kStream ? 1u : 2u)) { errno = EACCES; return fail(); }
+  } else if (ws_type == ws::Type::kStream) {
     listener = ws::Open(ws::Family::kInet, ws::Type::kStream, 0, false);
     ws::Address listen_name;
     if (listener == ws::kInvalidSocket ||
@@ -493,7 +585,11 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
       end.description->unix_datagram_pair.store(ws_type == ws::Type::kDgram || seqpacket);
       end.description->unix_stream_pair.store(ws_type == ws::Type::kStream && !seqpacket);
       end.description->unix_seqpacket_pair.store(seqpacket);
-      if (!ws::InitializeSharedSocket(end.socket, *end.description, true)) {
+      if (protected_pair) {
+        if (ws::AttachLocalRelay(end.socket, end.description, false) < 0) {
+          const int error = errno; close(fd_a); close(fd_b); return errno = error, -1;
+        }
+      } else if (!ws::InitializeSharedSocket(end.socket, *end.description, true)) {
         const int saved = errno;
         close(fd_a);
         close(fd_b);
@@ -501,7 +597,7 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
       }
     }
     SocketFd first, second;
-    if (gesher::UnixRightsAvailable() &&
+    if (!protected_pair && gesher::UnixRightsAvailable() &&
         (!gesher::LookupSocket(fd_a, &first) || !gesher::LookupSocket(fd_b, &second) ||
          gesher::RegisterSharedSocketPair(first, second) < 0)) {
       const int saved = errno;
@@ -526,7 +622,7 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
   const ws::Address public_name = address;
   const bool managed_unix = state.description->shared && address.family == ws::Family::kUnix &&
       state.description->shared->Data()->native_type == gesher::socket_shared::kNativeStream &&
-      address.data_len != 0 && address.data[0] != 0 && gesher::UnixRightsAvailable();
+      address.data_len != 0 && address.data[0] != 0 && gesher::ManagedUnixAvailable();
   if (!MapUnixPath(&address, true, managed_unix)) return -1;
   if (managed_unix) {
     int result;
@@ -535,6 +631,7 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
     pthread_cleanup_pop(0);
     return result;
   }
+  if (ws::HasDatagramRelay(state.description)) return ws::DatagramBind(address, state.description);
   if (state.description->provider == ws::Provider::kOther) return ws::Bind(state.socket, address);
   if (!BeginControl(fd, state)) return -1;
   return EndControl(state, ws::Bind(state.socket, address, state.description));
@@ -548,9 +645,10 @@ int listen(int fd, int backlog) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
+  if (ws::HasDatagramRelay(state.description)) return ws::RetainedListen(backlog, state.description);
   if (state.description->shared &&
       state.description->shared->Data()->native_family == gesher::socket_shared::kNativeUnix &&
-      gesher::UnixRightsAvailable()) {
+      gesher::ManagedUnixAvailable()) {
     int result;
     pthread_cleanup_push(ReleaseSocketControlCaller, &state);
     result = gesher::ManagedSocketListen(state, backlog);
@@ -612,7 +710,13 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
     return result;
   }
   ws::Address peer;
-  ws::Socket s = ws::Accept(state.socket, &peer);
+  const bool retained = ws::HasDatagramRelay(state.description);
+  ws::Socket s;
+  std::shared_ptr<ws::ConnectOperation> unused;
+  ConnectCallerReferences references{&state, &unused};
+  pthread_cleanup_push(ReleaseCanceledConnectReferences, &references);
+  s = retained ? ws::RetainedAccept(state.socket, &peer, state.description) : ws::Accept(state.socket, &peer);
+  pthread_cleanup_pop(0);
   if (s == ws::kInvalidSocket) return -1;
   // A connection taken off the listener, for edge-triggered epoll (epoll_progress.cc).
   state.description->edge_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -621,8 +725,20 @@ int accept4(int fd, struct sockaddr* addr, socklen_t* len, int flags) {
   const bool named = gesher::IsHiddenUnixName(peer);
   if (named) peer = {ws::Family::kUnix};
   FromAddress(peer, addr, len);
-  const int result = RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
-  return result;
+  const int accepted = RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
+  if (accepted >= 0 && retained) {
+    SocketFd child;
+    if (!gesher::LookupSocket(accepted, &child) || ws::AttachDatagramRelay(s, child.description) < 0) {
+      const int error = errno; close(accepted); return errno = error, -1;
+    }
+    if (flags & SOCK_NONBLOCK) {
+      bool on = true;
+      if (ws::RetainedNonblocking(true, &on, child.description) < 0) {
+        const int error = errno; close(accepted); return errno = error, -1;
+      }
+    }
+  }
+  return accepted;
 }
 
 int accept(int fd, struct sockaddr* addr, socklen_t* len) { return accept4(fd, addr, len, 0); }
@@ -660,7 +776,7 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   }
   ws::Address address;
   const int canonical = SharedUnixName(state.description->shared, false, &address);
-  if (canonical < 0 || (canonical == 0 && ws::GetSockName(state.socket, &address) < 0)) return -1;
+  if (canonical < 0 || (canonical == 0 && ws::GetSockName(state.socket, &address, state.description) < 0)) return -1;
   // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback
   // transport; a client's hidden name (BindHiddenName) is no name either.
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
@@ -677,7 +793,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   }
   ws::Address address;
   const int canonical = SharedUnixName(state.description->shared, true, &address);
-  if (canonical < 0 || (canonical == 0 && ws::GetPeerName(state.socket, &address) < 0)) return -1;
+  if (canonical < 0 || (canonical == 0 && ws::GetPeerName(state.socket, &address, state.description) < 0)) return -1;
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
   return WriteSocketName(address, addr, len);
 }
@@ -741,7 +857,7 @@ int shutdown(int fd, int how) {
   if (state.description->unix_seqpacket_pair.load()) {
     return ws::UnixSeqpacketShutdown(state.socket, *state.description, how != SHUT_WR, how != SHUT_RD);
   }
-  return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
+  return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD, state.description);
 }
 
 }  // extern "C"
@@ -821,7 +937,11 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   }
   if (WouldBlock(state, flags, ws::kPollIn)) return -1;
   if (pass_credentials != nullptr) {
-    *pass_credentials = state.description->unix_datagram_pair.load() &&
+    if (ws::HasDatagramRelay(state.description) && IsUnixPairEnd(*state.description)) {
+      bool on = false; if (ws::RetainedPassCredentials(false, &on, state.description) < 0) return -1;
+    }
+    *pass_credentials = (state.description->unix_datagram_pair.load() ||
+                        (ws::HasDatagramRelay(state.description) && state.description->unix_stream_pair.load())) &&
                         state.description->pass_credentials.load();
   }
   ws::Address from = {};
@@ -845,6 +965,8 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
+  if (n >= 0 && pass_credentials && credentials && credentials->pid <= 0 &&
+      ws::HasDatagramRelay(state.description) && IsUnixPairEnd(*state.description)) *pass_credentials = false;
   if (n >= 0 && rights != nullptr && token.count != 0) {
     const bool received = (flags & MSG_PEEK) != 0
         ? gesher::PeekRights(token, rights, (flags & MSG_CMSG_CLOEXEC) != 0)
@@ -986,12 +1108,31 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
   // once and preserves that exact ownership through readiness retries.
   struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
   if (!rights.empty()) getrlimit(RLIMIT_NOFILE, &files);
+  // A relay datagram carries its group's token; the broker binds that group to
+  // the receiving relay socket (its carrier). Every other send commits its
+  // descriptors with the native payload in the broker (above).
+  ws::RightsToken token;
+  if (!rights.empty()) {
+    SocketFd state;
+    if (!Lookup(fd, &state)) return -1;
+    if (ws::HasDatagramRelay(state.description)) {
+      size_t total = 0;
+      for (const ws::Buffer& b : buffers) total += b.len;
+      if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
+    }
+  }
   ssize_t result;
   pthread_cleanup_push(ReleaseCanceledBuffers, &buffers);
   result = SendBuffers(fd, buffers.data(), buffers.size(), flags,
                        static_cast<const sockaddr*>(local.msg_name), local.msg_namelen,
-                       nullptr, &rights, files.rlim_cur);
+                       token.count != 0 ? &token : nullptr, token.count != 0 ? nullptr : &rights,
+                       files.rlim_cur);
   pthread_cleanup_pop(0);
+  if (result < 0 && token.count != 0) {
+    const int saved = errno;
+    gesher::CancelRights(token);
+    errno = saved;
+  }
   return result;
 }
 
@@ -1253,7 +1394,15 @@ bool GroupAddress(const sockaddr_storage& ss, ws::Family* family, const uint8_t*
 
 // Multicast membership in any of the Linux forms. Returns 1 if `name` is not
 // a membership option.
-int SetMembership(ws::Socket s, int level, int name, const void* value, socklen_t len) {
+int SetMembership(const SocketFd& state, int level, int name, const void* value, socklen_t len) {
+  const bool membership =
+      (level == IPPROTO_IP && (name == IP_ADD_MEMBERSHIP || name == IP_DROP_MEMBERSHIP ||
+          name == IP_ADD_SOURCE_MEMBERSHIP || name == IP_DROP_SOURCE_MEMBERSHIP)) ||
+      (level == IPPROTO_IPV6 && (name == IPV6_JOIN_GROUP || name == IPV6_LEAVE_GROUP)) ||
+      ((level == IPPROTO_IP || level == IPPROTO_IPV6) &&
+          (name == MCAST_JOIN_GROUP || name == MCAST_LEAVE_GROUP ||
+           name == MCAST_JOIN_SOURCE_GROUP || name == MCAST_LEAVE_SOURCE_GROUP));
+  if (!membership) return 1;
   if (value == nullptr) return errno = EFAULT, -1;
   if (level == IPPROTO_IP && (name == IP_ADD_MEMBERSHIP || name == IP_DROP_MEMBERSHIP)) {
     ip_mreqn req = {};
@@ -1266,8 +1415,8 @@ int SetMembership(ws::Socket s, int level, int name, const void* value, socklen_
     }
     uint32_t index = static_cast<uint32_t>(req.imr_ifindex);
     if (index == 0 && !IndexForAddress(req.imr_address, &index)) return -1;
-    return ws::Membership(s, name == IP_ADD_MEMBERSHIP, ws::Family::kInet,
-                          reinterpret_cast<const uint8_t*>(&req.imr_multiaddr), index, nullptr);
+    return ws::Membership(state.socket, name == IP_ADD_MEMBERSHIP, ws::Family::kInet,
+                          reinterpret_cast<const uint8_t*>(&req.imr_multiaddr), index, nullptr, state.description);
   }
   if (level == IPPROTO_IP &&
       (name == IP_ADD_SOURCE_MEMBERSHIP || name == IP_DROP_SOURCE_MEMBERSHIP)) {
@@ -1276,17 +1425,17 @@ int SetMembership(ws::Socket s, int level, int name, const void* value, socklen_
     memcpy(&req, value, sizeof(req));
     uint32_t index;
     if (!IndexForAddress(req.imr_interface, &index)) return -1;
-    return ws::Membership(s, name == IP_ADD_SOURCE_MEMBERSHIP, ws::Family::kInet,
+    return ws::Membership(state.socket, name == IP_ADD_SOURCE_MEMBERSHIP, ws::Family::kInet,
                           reinterpret_cast<const uint8_t*>(&req.imr_multiaddr), index,
-                          reinterpret_cast<const uint8_t*>(&req.imr_sourceaddr));
+                          reinterpret_cast<const uint8_t*>(&req.imr_sourceaddr), state.description);
   }
   if (level == IPPROTO_IPV6 && (name == IPV6_JOIN_GROUP || name == IPV6_LEAVE_GROUP)) {
     if (len < sizeof(ipv6_mreq)) return errno = EINVAL, -1;
     ipv6_mreq req;
     memcpy(&req, value, sizeof(req));
-    return ws::Membership(s, name == IPV6_JOIN_GROUP, ws::Family::kInet6,
+    return ws::Membership(state.socket, name == IPV6_JOIN_GROUP, ws::Family::kInet6,
                           reinterpret_cast<const uint8_t*>(&req.ipv6mr_multiaddr),
-                          req.ipv6mr_interface, nullptr);
+                          req.ipv6mr_interface, nullptr, state.description);
   }
   if ((level == IPPROTO_IP || level == IPPROTO_IPV6) &&
       (name == MCAST_JOIN_GROUP || name == MCAST_LEAVE_GROUP)) {
@@ -1296,7 +1445,7 @@ int SetMembership(ws::Socket s, int level, int name, const void* value, socklen_
     ws::Family family;
     const uint8_t* group;
     if (!GroupAddress(req.gr_group, &family, &group)) return -1;
-    return ws::Membership(s, name == MCAST_JOIN_GROUP, family, group, req.gr_interface, nullptr);
+    return ws::Membership(state.socket, name == MCAST_JOIN_GROUP, family, group, req.gr_interface, nullptr, state.description);
   }
   if ((level == IPPROTO_IP || level == IPPROTO_IPV6) &&
       (name == MCAST_JOIN_SOURCE_GROUP || name == MCAST_LEAVE_SOURCE_GROUP)) {
@@ -1311,8 +1460,8 @@ int SetMembership(ws::Socket s, int level, int name, const void* value, socklen_
       return -1;
     }
     if (family != source_family) return errno = EINVAL, -1;
-    return ws::Membership(s, name == MCAST_JOIN_SOURCE_GROUP, family, group, req.gsr_interface,
-                          source);
+    return ws::Membership(state.socket, name == MCAST_JOIN_SOURCE_GROUP, family, group, req.gsr_interface,
+                          source, state.description);
   }
   return 1;
 }
@@ -1329,8 +1478,25 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     return gesher::NetlinkSetSockOpt(*state.description->netlink, level, name, value,
                                      static_cast<uint32_t>(len));
   }
+  if (ws::HasDatagramRelay(state.description)) {
+    const int membership = SetMembership(state, level, name, value, len);
+    if (membership != 1) return membership;
+  }
+  if (ws::HasLoopbackRelay(state.description) &&
+      !(level == SOL_SOCKET && (name == SO_RCVTIMEO || name == SO_SNDTIMEO || name == SO_REUSEADDR)) &&
+      !(ws::HasDatagramRelay(state.description) && level == SOL_SOCKET && name == SO_LINGER) &&
+      !(ws::HasDatagramRelay(state.description) && IsUnixPair(*state.description) && level == SOL_SOCKET && name == SO_PASSCRED) &&
+      !(ws::HasDatagramRelay(state.description) && level == IPPROTO_IP &&
+          (name == IP_PKTINFO || name == IP_MULTICAST_IF || name == IP_MULTICAST_ALL))) {
+    int relay_value = 0;
+    if (ToIntOption(level, name, &option)) {
+      if (!ReadInt(value, len, &relay_value)) return -1;
+      return ws::LoopbackRelayOption(state.description, option, true, &relay_value);
+    }
+    return errno = EOPNOTSUPP, -1;
+  }
   int v;
-  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
+  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load() && !ws::HasDatagramRelay(state.description)) {
     // A SOCK_SEQPACKET pair (N44) keeps a native buffer that holds a whole
     // record; the value is kept as Linux's sock_setsockopt keeps it: doubled,
     // within net.core.rmem_max (212992) and SOCK_MIN_RCVBUF.
@@ -1343,7 +1509,7 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     else state.description->seqpacket_rcvbuf.store(normalized);
     return 0;
   }
-  if (level == SOL_SOCKET && name == SO_SNDBUF && state.description->unix_seqpacket_pair.load()) {
+  if (level == SOL_SOCKET && name == SO_SNDBUF && state.description->unix_seqpacket_pair.load() && !ws::HasDatagramRelay(state.description)) {
     // The native send buffer bounds what the pair holds before the sender
     // blocks; it takes Linux's value: doubled, within wmem_max and SOCK_MIN_SNDBUF.
     if (!ReadInt(value, len, &v)) return -1;
@@ -1381,8 +1547,12 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     // ADR 0088: an AF_UNIX datagram pair carries its senders' credentials and
     // delivers them as SCM_CREDENTIALS. Other sockets cannot carry them yet,
     // so the option is not accepted there instead of being ignored.
-    if (!state.description->unix_datagram_pair.load()) return errno = ENOPROTOOPT, -1;
+    if (!state.description->unix_datagram_pair.load() &&
+        !(ws::HasDatagramRelay(state.description) && state.description->unix_stream_pair.load())) return errno = ENOPROTOOPT, -1;
     if (!ReadInt(value, len, &v)) return -1;
+    if (ws::HasDatagramRelay(state.description)) {
+      bool on = v != 0; return ws::RetainedPassCredentials(true, &on, state.description);
+    }
     state.description->pass_credentials.store(v != 0);
     return 0;
   }
@@ -1401,8 +1571,15 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     if (value == nullptr || len < sizeof(linger)) return errno = EINVAL, -1;
     linger l;
     memcpy(&l, value, sizeof(l));
-    // An AF_UNIX pair end or named stream end (N43): recorded only
-    // (RecordsLinger).
+    if (ws::HasDatagramRelay(state.description)) {
+      bool on = l.l_onoff != 0; int seconds = l.l_linger;
+      return ws::RetainedLinger(true, &on, &seconds, state.description);
+    }
+    // An AF_UNIX pair end or named stream end (N43): Linux records SO_LINGER,
+    // and an AF_UNIX close never lingers or resets on it (RecordsLinger). Kept
+    // in the description, not on the loopback socket: there it would make the
+    // close of any one handle of the end (another process's, the descriptor
+    // broker's) linger or reset the connection for every holder.
     if (RecordsLinger(*state.description)) {
       if (state.description->shared) {
         state.description->shared->SetLinger(l.l_onoff != 0, l.l_linger < 0 ? 0 : l.l_linger);
@@ -1431,8 +1608,10 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     } else {
       return errno = EINVAL, -1;
     }
-    return ws::SetOption(state.socket, ws::Option::kIpMulticastIf,
-                         static_cast<int>(address.s_addr));
+    int selected = static_cast<int>(address.s_addr);
+    if (ws::HasDatagramRelay(state.description))
+      return ws::LoopbackRelayOption(state.description, ws::Option::kIpMulticastIf, true, &selected);
+    return ws::SetOption(state.socket, ws::Option::kIpMulticastIf, selected);
   }
   if (level == IPPROTO_IP && name == IP_MULTICAST_ALL) {
     // Linux-only. Android's DatagramSocket turns it off (0): a socket then
@@ -1441,7 +1620,7 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     if (!ReadInt(value, len, &v)) return -1;
     return 0;
   }
-  int rc = SetMembership(state.socket, level, name, value, len);
+  int rc = SetMembership(state, level, name, value, len);
   if (rc != 1) return rc;
   return errno = ENOPROTOOPT, -1;
 }
@@ -1463,7 +1642,8 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return 0;
   }
   int v;
-  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
+  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load() &&
+      !ws::HasDatagramRelay(state.description)) {
     const int size = state.description->shared
         ? static_cast<int>(gesher::socket_shared::Read(&state.description->shared->Data()->seqpacket_rcvbuf))
         : state.description->seqpacket_rcvbuf.load();
@@ -1471,6 +1651,11 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
   }
   if (ToIntOption(level, name, &option)) {
     if (option == ws::Option::kError) {
+      if (ws::HasDatagramRelay(state.description)) {
+        v = 0;
+        if (ws::LoopbackRelayOption(state.description, option, false, &v) < 0) return -1;
+        return WriteInt(v, value, len) ? 0 : -1;
+      }
       if (state.description->shared) {
         auto& description = *state.description;
         gesher::socket_shared::Gate gate(description.shared);
@@ -1505,12 +1690,17 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
       std::lock_guard<std::mutex> lock(state.description->error_mutex);
       // ConnectEx reports its failure on the owned completion channel. Always
       // read native SO_ERROR as well, including identical later native codes.
-      if (ws::GetOption(state.socket, option, &v) < 0) return -1;
+      v = 0;
+      if (!state.description->relay && ws::GetOption(state.socket, option, &v) < 0) return -1;
       if (!WriteInt(v != 0 ? v : state.description->connect_error, value, len)) return -1;
       if (v == 0) state.description->connect_error = 0;
       return 0;
     }
-    if (ws::GetOption(state.socket, option, &v) < 0) return -1;
+    v = 0;
+    if (ws::HasLoopbackRelay(state.description) && option != ws::Option::kType &&
+        (option != ws::Option::kAcceptConn || ws::HasDatagramRelay(state.description))) {
+      if (ws::LoopbackRelayOption(state.description, option, false, &v) < 0) return -1;
+    } else if (ws::GetOption(state.socket, option, &v) < 0) return -1;
     return WriteInt(v, value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_REUSEADDR) {
@@ -1520,7 +1710,11 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (IsUnixPair(*state.description)) return errno = EOPNOTSUPP, -1;
     return WriteInt(state.description->recv_pktinfo.load() ? 1 : 0, value, len) ? 0 : -1;
   }
-  if (level == SOL_SOCKET && name == SO_PASSCRED && state.description->unix_datagram_pair.load()) {
+  if (level == SOL_SOCKET && name == SO_PASSCRED && (state.description->unix_datagram_pair.load() ||
+      (ws::HasDatagramRelay(state.description) && state.description->unix_stream_pair.load()))) {
+    if (ws::HasDatagramRelay(state.description)) {
+      bool on = false; if (ws::RetainedPassCredentials(false, &on, state.description) < 0) return -1;
+    }
     return WriteInt(state.description->pass_credentials.load() ? 1 : 0, value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_PEERCRED && state.description->has_peer_credentials) {
@@ -1539,6 +1733,8 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
   }
   if (level == SOL_SOCKET && name == SO_TYPE) {
     if (state.description->unix_seqpacket_pair.load()) return WriteInt(SOCK_SEQPACKET, value, len) ? 0 : -1;
+    if (ws::HasDatagramRelay(state.description) && IsUnixPairEnd(*state.description))
+      return WriteInt(state.description->unix_stream_pair.load() ? SOCK_STREAM : SOCK_DGRAM, value, len) ? 0 : -1;
     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
     return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
   }
@@ -1574,7 +1770,9 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (*len < sizeof(linger)) return errno = EINVAL, -1;
     bool on;
     int seconds;
-    if (RecordsLinger(*state.description)) {
+    if (ws::HasDatagramRelay(state.description)) {
+      if (ws::RetainedLinger(false, &on, &seconds, state.description) < 0) return -1;
+    } else if (RecordsLinger(*state.description)) {
       if (state.description->shared) {
         const auto stored = state.description->shared->GetLinger();
         on = stored.enabled;
@@ -1594,7 +1792,9 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
   }
   if (level == IPPROTO_IP && name == IP_MULTICAST_IF) {
     if (*len < sizeof(in_addr)) return errno = EINVAL, -1;
-    if (ws::GetOption(state.socket, ws::Option::kIpMulticastIf, &v) < 0) return -1;
+    if (ws::HasDatagramRelay(state.description)) {
+      if (ws::LoopbackRelayOption(state.description, ws::Option::kIpMulticastIf, false, &v) < 0) return -1;
+    } else if (ws::GetOption(state.socket, ws::Option::kIpMulticastIf, &v) < 0) return -1;
     in_addr address;
     address.s_addr = static_cast<in_addr_t>(v);
     memcpy(value, &address, sizeof(address));
@@ -1624,12 +1824,14 @@ constexpr uint32_t kTransferNonBlocking = 0x8;
 constexpr uint32_t kTransferPeerCredentials = 0x10;
 constexpr uint32_t kTransferUnixStream = 0x20;
 constexpr uint32_t kTransferPacketInfo = 0x40;  // IP_PKTINFO
+constexpr uint64_t kTransferBrokeredDatagram = uint64_t{1} << 63;
 constexpr uint32_t kTransferUnixNamed = 0x80;  // a named stream end (unix_named_stream)
 // The pid fills bits 8..31: pid / 4 < 2^24, pids below 2^26.
 constexpr int kTransferPidShift = 8;
 static_assert((uint64_t{1} << kTransferPidShift) > kTransferUnixNamed, "bits overlap");
-uint64_t LegacySocketMetadata(const ws::SocketDescription& d) {
+uint64_t LegacySocketMetadata(const ws::SocketDescription& d, bool brokered_datagram) {
   uint64_t m = gesher::kTransferredSocket;
+  if (brokered_datagram) m |= kTransferBrokeredDatagram;
   if (d.unix_datagram_pair.load()) m |= kTransferUnixDatagram;
   if (d.unix_stream_pair.load()) m |= kTransferUnixStream;
   // A SOCK_SEQPACKET end (N44) sets both formerly exclusive pair bits.
@@ -1677,7 +1879,8 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintp
   SocketFd state;
   if (!gesher::LookupSocket(fd, &state)) return false;
   auto& d = *state.description;
-  if (d.netlink) return errno = EOPNOTSUPP, false;
+  const bool datagram = ws::HasDatagramRelay(state.description);
+  if (d.netlink || (ws::HasLoopbackRelay(state.description) && !datagram)) return errno = EOPNOTSUPP, false;
   std::lock_guard<std::mutex> native(d.error_mutex);
   if (d.native_closing || d.native_closed) return errno = EBADF, false;
   if (d.shared) {
@@ -1687,7 +1890,7 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintp
     *metadata = reinterpret_cast<uintptr_t>(d.shared->GateHandle());
   } else {
     if (shared) *shared = 0;
-    *metadata = LegacySocketMetadata(d);
+    *metadata = LegacySocketMetadata(d, datagram);
   }
   *socket = state.socket;
   return true;
@@ -1702,7 +1905,9 @@ int gesher::PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTrans
   auto pin = std::make_shared<SocketTransferPin>();
   SocketCapabilityOwner capability;
   auto& d = *state.description;
-  if (d.netlink) return errno = EOPNOTSUPP, -1;
+  // A loopback TCP relay's native socket carries none of its authority.
+  const bool datagram = ws::HasDatagramRelay(state.description);
+  if (d.netlink || (ws::HasLoopbackRelay(state.description) && !datagram)) return errno = EOPNOTSUPP, -1;
   // The original capability stays live while this process's ownership guard
   // prevents native close. No nested carrier/transferred-end gates are needed.
   std::lock_guard<std::mutex> native(d.error_mutex);
@@ -1723,7 +1928,7 @@ int gesher::PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTrans
   }
   pin->socket = reinterpret_cast<uintptr_t>(socket);
   pin->shared = reinterpret_cast<uintptr_t>(capability.section);
-  pin->metadata = d.shared ? reinterpret_cast<uintptr_t>(capability.gate) : LegacySocketMetadata(d);
+  pin->metadata = d.shared ? reinterpret_cast<uintptr_t>(capability.gate) : LegacySocketMetadata(d, datagram);
   capability.Release();
   *out = std::move(pin);
   return 0;
@@ -1749,6 +1954,10 @@ void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata, uintp
     ws::Close(socket, description, true);
     return;
   }
+  // Retained IPC/network queues are owned centrally. Closing this actual
+  // in-flight placeholder releases its kernel reference; the monitor retires
+  // only after every real holder and staged descriptor has gone.
+  if (metadata & kTransferBrokeredDatagram) { ws::Close(socket); return; }
   const uint64_t pair_bits = kTransferUnixDatagram | kTransferUnixStream;
   if ((metadata & (pair_bits | kTransferUnixNamed)) == 0 || !ws::Startup()) {
     ws::Close(socket);
@@ -1788,7 +1997,7 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared) {
   const uint64_t seqpacket_bits = kTransferUnixDatagram | kTransferUnixStream;
   const bool seqpacket = (metadata & seqpacket_bits) == seqpacket_bits;
   int fd = seqpacket ? RegisterSeqpacket(socket, (metadata & kTransferNonBlocking) != 0)
-                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0);
+                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0, {}, false);
   if (fd < 0) return -1;
   SocketFd end;
   if (gesher::LookupSocket(fd, &end)) {
@@ -1800,6 +2009,11 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata, uintptr_t shared) {
     d.pass_credentials.store((metadata & kTransferPassCredentials) != 0);
     // The Winsock option travels with the socket itself (SetPacketInfo).
     d.recv_pktinfo.store((metadata & kTransferPacketInfo) != 0);
+    if (metadata & kTransferBrokeredDatagram) {
+      if (ws::AttachDatagramRelay(socket, end.description) < 0) {
+        const int error = errno; close(fd); return errno = error ? error : EINVAL, -1;
+      }
+    }
     if ((metadata & kTransferPeerCredentials) != 0) {
       d.has_peer_credentials = true;
       d.peer_pid = static_cast<int32_t>(((metadata & 0xffffffffu) >> kTransferPidShift) << 2);

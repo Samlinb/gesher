@@ -96,6 +96,9 @@ $originalFailed = $failed
 # Reuse the real harness/strict child exit checks for two mapped Dialog cycles
 # through Main and through a real device app process; retain all originals.
 $mappedExpect = @('Web3 query boundary mapped done: positive=2 canceled=2 stale=2 attached=0')
+$mappedSavedSandbox = $env:GESHER_SANDBOX
+$mappedSavedNativeNetwork = $env:GESHER_COHOST_NATIVE_NETWORK
+$mappedConsentAttempted = $false
 Web3ScreenReader $true
 try {
   $mapped = Web3Run 'real mapped Dialog: actual positive/canceled/stale actions twice (single process)' `
@@ -105,10 +108,21 @@ try {
                           [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
     throw 'Mapped Main did not identify the exact hook runtime'
   }
-  $env:ANDROID_DATA = NoDrive "$root/data-query-device"
+  $env:ANDROID_DATA = NoDrive "$root/query-device/data-web3"
   $env:GESHER_LOGS = NoDrive "$root/logs-query-device"
-  New-Item -ItemType Directory -Force "$root/data-query-device" | Out-Null
+  New-Item -ItemType Directory -Force "$root/query-device/data-web3" | Out-Null
   $env:GESHER_SHORTCUTS = '0'
+  # This is a new persistent device, after track54 restored its environment.
+  # Give it the same real isolation and explicit consent as the original cases;
+  # the shared harness still verifies the actual child's kernel token.
+  $env:GESHER_SANDBOX = 'appcontainer-trusted'
+  if ($web3ExpectedNativeNetwork) { $env:GESHER_COHOST_NATIVE_NETWORK = '1' }
+  else { Remove-Item Env:GESHER_COHOST_NATIVE_NETWORK -ErrorAction SilentlyContinue }
+  $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive "$Dir/web3app.apk"))
+  $mappedConsentAttempted = $true
+  $grant = Web3FixtureCommand @('com.gesher.server.FixtureNetworkSetup', 'grant',
+    (NoDrive "$root/query-device/data-web3"), 'com.gesher.web3app') -BootFixture
+  if (-not $grant.Contains('FixtureNetworkSetup grant UID ')) { throw 'Mapped fixture network consent was not recorded' }
   $mapped = Web3Run 'real mapped Dialog: actual positive/canceled/stale actions twice (device app process)' `
     @('com.gesher.app.Launcher','launch',(NoDrive "$Dir/web3app.apk"),'--window','--activity','com.gesher.web3app.QueryBoundaryActivity') `
     $mappedExpect 'Web3 query boundary mapped done'
@@ -119,7 +133,15 @@ try {
     throw 'Actual mapped app child did not identify the exact hook runtime and PID'
   }
 } finally {
+  try {
   Web3ScreenReader $false
+  if ($mappedConsentAttempted) {
+    try {
+      $clear = Web3FixtureCommand @('com.gesher.server.FixtureNetworkSetup', 'clear',
+        (NoDrive "$root/query-device/data-web3"), 'com.gesher.web3app') -BootFixture
+      if (-not $clear.Contains('FixtureNetworkSetup clear UID ')) { throw 'Mapped fixture network consent cleanup was not recorded' }
+    } catch { Write-Host "FAIL web3 query: mapped fixture consent cleanup: $_"; $failed++ }
+  }
   # Fresh real device shutdown must finish0, never just print a done marker.
   $stdout = Join-Path $root 'query-device-shutdown.stdout.log'
   $stderr = Join-Path $root 'query-device-shutdown.stderr.log'
@@ -142,6 +164,12 @@ try {
     }
     if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout | Out-Host }
     if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr | Out-Host }
+  }
+  } finally {
+    if ($null -eq $mappedSavedSandbox) { Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue }
+    else { $env:GESHER_SANDBOX = $mappedSavedSandbox }
+    if ($null -eq $mappedSavedNativeNetwork) { Remove-Item Env:GESHER_COHOST_NATIVE_NETWORK -ErrorAction SilentlyContinue }
+    else { $env:GESHER_COHOST_NATIVE_NETWORK = $mappedSavedNativeNetwork }
   }
 }
 Write-Host "ACTUAL_WEB3_QUERY_COMPONENT source=$env:GITHUB_SHA original-failures=$originalFailed total-failures=$failed; component-only"

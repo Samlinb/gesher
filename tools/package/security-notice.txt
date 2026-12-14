@@ -1,17 +1,20 @@
-﻿Security: Android apps in Gesher are not isolated from Windows
-==============================================================
+﻿Security: installed app isolation
+================================
 
-Gesher runs each Android app as an ordinary Windows program, with the
-permissions of your Windows account.
+Ordinary installed Android apps run in per-package Windows AppContainers.
+The protected machine runtime uses a separate service identity and restrictive
+permissions for private app data. Setup requires Windows administrator consent
+to install that component and to import existing desktop app data.
 
-Android's permission prompts (camera, location, contacts and so on) control
-what an app can do through Android's own interfaces. They do not isolate the
-app from Windows: an app's code - especially its native code - can read and
-change your files, use the network and start programs, as any program you
-install on Windows can.
+Android permissions still govern access to camera, microphone, documents and
+other services. LAN and PC-local services require separate per-app approval.
+Install only apps you trust and review their permissions.
 
-Treat an .apk like a downloaded .exe: install only apps you trust, from
-sources you trust.
+Running an app without isolation gives it your Windows account's access and
+exposes its data to other programs running as you. Standalone desktop-identity
+execution does not protect its data from same-user Windows malware. The
+software keystore is not hardware backed; administrator or kernel compromise
+is outside this protection.
 
-Per-app isolation (Windows AppContainer) is under development and is not
-enabled. Details: https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md
+This remains an experimental runtime. Validation and compatibility limits:
+https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md

@@ -530,7 +530,11 @@ class Builder:
                            '-o', d, '-j'] + args)
 
     KOTLINC = 'https://github.com/JetBrains/kotlin/releases/download/v2.1.21/kotlin-compiler-2.1.21.zip'
-    JVM_MAVEN_ORIGINS = ('https://repo1.maven.org/maven2', 'https://repo.maven.apache.org/maven2')
+    JVM_MAVEN_ORIGINS = (
+        'https://repo1.maven.org/maven2',
+        'https://repo.maven.apache.org/maven2',
+        'https://maven-central.storage-download.googleapis.com/maven2',
+    )
     JVM_MAVEN_ARTIFACTS = {
         'javapoet': ('com/squareup/javapoet/1.13.0/javapoet-1.13.0.jar',
                      '4c7517e848a71b36d069d12bb3bf46a70fd4cda3105d822b0ed2e19c00b69291'),
@@ -554,7 +558,7 @@ class Builder:
         for origin in self.JVM_MAVEN_ORIGINS:
             url = f'{origin}/{artifact}'
             # Keep failed downloads out of the shared cache. A 404 does not
-            # retry the same origin, but the other Central endpoint may work.
+            # retry the same origin, but another configured mirror may work.
             with tempfile.TemporaryDirectory(prefix=f'{name}-', dir=directory) as temporary:
                 download = os.path.join(temporary, f'{name}.jar')
                 try:

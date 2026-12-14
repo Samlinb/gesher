@@ -40,10 +40,13 @@
 
 #include <gesher/fork.h>
 #include <gesher/ptrace_state.h>
+#include <gesher/windows_process_identity.h>
 #include <gesher/resource_limits.h>
 #include <gesher/tid.h>
 
 #include "internal.h"
+#include "../../usb_storage/protected_runtime_client.h"
+#include "../../usb_storage/protected_signal.h"
 
 // Set by the bionic shim (compat/bionic/signal_bionic.cc) in processes that
 // run loaded Android code: it gets each signal another process sends first
@@ -55,15 +58,8 @@ int gesher_kill_other(pid_t pid, int sig);
 
 namespace {
 
-struct Mailbox {
-  volatile LONG64 pending;  // bit (signal - 1)
-  volatile LONG senders[NSIG];
-  volatile LONG forked;     // a forked child's (gesher/fork.h): its exit codes
-  // The process it belongs to (its creation time): a mailbox left by an
-  // earlier process with the same pid (a sender still had it open) is reset
-  // by the new owner rather than inherited with its pending signals.
-  volatile LONG64 owner_created;
-};
+using Mailbox = gesher::usb_storage::ProtectedSignalMailbox;
+static_assert(NSIG == 65);
 
 LONG64 CreationTime(HANDLE process) {
   FILETIME created{}, exited{}, kernel{}, user{};
@@ -86,6 +82,11 @@ std::wstring MailboxName(DWORD pid) { return L"Local\\gesher-signals-" + std::to
 std::wstring EventName(DWORD pid) { return L"Local\\gesher-signal-" + std::to_wstring(pid); }
 
 Mailbox* g_mailbox = nullptr;
+HANDLE g_mailbox_section = nullptr;
+HANDLE g_mailbox_event = nullptr;
+HANDLE g_mailbox_wait = nullptr;
+bool g_protected_mailbox = false;
+std::mutex g_mailbox_mutex;
 
 bool DefaultIgnores(int sig) {
   return sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH;
@@ -140,23 +141,22 @@ extern const bool g_fork_exit_codes;
 
 bool OpenMailbox(bool thread_pool) {
   DWORD pid = GetCurrentProcessId();
-  HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+  g_mailbox_section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                       sizeof(Mailbox), MailboxName(pid).c_str());
-  if (section == nullptr) return false;
-  auto* mailbox = static_cast<Mailbox*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Mailbox)));
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, EventName(pid).c_str());
-  if (mailbox == nullptr || event == nullptr) return false;
+  if (g_mailbox_section == nullptr) return false;
+  auto* mailbox = static_cast<Mailbox*>(MapViewOfFile(g_mailbox_section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Mailbox)));
+  g_mailbox_event = CreateEventW(nullptr, FALSE, FALSE, EventName(pid).c_str());
+  if (mailbox == nullptr || g_mailbox_event == nullptr) return false;
   // A forked child's mailbox already exists (its parent made it for this
   // process, and may have posted signals to it): those are delivered as soon
   // as it is watched.
   ClaimMailbox(mailbox, CreationTime(GetCurrentProcess()), !thread_pool || g_fork_exit_codes);
   g_mailbox = mailbox;
   if (thread_pool) {
-    HANDLE wait = nullptr;
-    return RegisterWaitForSingleObject(&wait, event, OnSignal, nullptr, INFINITE,
+    return RegisterWaitForSingleObject(&g_mailbox_wait, g_mailbox_event, OnSignal, nullptr, INFINITE,
                                        WT_EXECUTEDEFAULT) != FALSE;
   }
-  return gesher::StartHelperThread(MailboxThread, event, 64 * 1024);  // the section and event stay open for the life of the process
+  return gesher::StartHelperThread(MailboxThread, g_mailbox_event, 64 * 1024);  // the section and event stay open for the life of the process
 }
 
 // A process whose parent uses the forked child's exit codes (a program a
@@ -191,11 +191,69 @@ extern "C" {
 // Anchors this file (-u in posix.cmake): the mailbox must exist in every process.
 int gesher_signal_mailbox_anchor = 0;
 
+// Native bootstrap calls the executable owner once, before running guest code.
+// The authority made these unnamed objects for this exact process. A guest
+// cannot replace the mailbox after bootstrap or opt an ordinary process in.
+__declspec(dllexport) DWORD gesher_install_protected_signal_resources(HANDLE section, HANDLE event) {
+  uint32_t uid = 0, gid = 0;
+  if (!gesher::usb_storage::ProtectedRuntimeCredentials(&uid, &gid) || !section || !event) {
+    return ERROR_ACCESS_DENIED;
+  }
+  std::lock_guard lock(g_mailbox_mutex);
+  if (g_protected_mailbox) return ERROR_ALREADY_ASSIGNED;
+  HANDLE owned_section = nullptr, owned_event = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &owned_section,
+      FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0)) return GetLastError();
+  if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &owned_event,
+      SYNCHRONIZE, FALSE, 0)) {
+    const DWORD error = GetLastError();
+    CloseHandle(owned_section);
+    return error;
+  }
+  auto* view = static_cast<Mailbox*>(MapViewOfFile(owned_section,
+      FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(Mailbox)));
+  if (!view) {
+    const DWORD error = GetLastError();
+    CloseHandle(owned_section);
+    CloseHandle(owned_event);
+    return error;
+  }
+  // Retire the ordinary named callback completely before changing its view.
+  if (g_mailbox_wait && !UnregisterWaitEx(g_mailbox_wait, INVALID_HANDLE_VALUE)) {
+    const DWORD error = GetLastError();
+    UnmapViewOfFile(view);
+    CloseHandle(owned_section);
+    CloseHandle(owned_event);
+    return error;
+  }
+  g_mailbox_wait = nullptr;
+  if (g_mailbox) UnmapViewOfFile(g_mailbox);
+  if (g_mailbox_section) CloseHandle(g_mailbox_section);
+  if (g_mailbox_event) CloseHandle(g_mailbox_event);
+  g_mailbox = view;
+  g_mailbox_section = owned_section;
+  g_mailbox_event = owned_event;
+  g_protected_mailbox = true;
+  if (gesher::InForkedChild()) {
+    return gesher::StartHelperThread(MailboxThread, g_mailbox_event, 64 * 1024)
+        ? ERROR_SUCCESS : GetLastError();
+  }
+  return RegisterWaitForSingleObject(&g_mailbox_wait, g_mailbox_event, OnSignal, nullptr,
+      INFINITE, WT_EXECUTEDEFAULT) ? ERROR_SUCCESS : GetLastError();
+}
+
 // kill() of a pid other than this process's (signal.cc).
 int gesher_kill_other(pid_t pid, int sig) {
   if (pid == -1) return errno = EPERM, -1;  // every process: not for an app
   if (pid < -1) pid = -pid;                 // a process group is one process
   if (pid == static_cast<pid_t>(GetCurrentProcessId())) return kill(pid, sig);
+  if (gesher::usb_storage::ProtectedRuntimeEnabled()) {
+    const DWORD status = gesher::usb_storage::ProtectedSignalChild(static_cast<uint32_t>(pid), sig);
+    if (status == ERROR_SUCCESS) return 0;
+    errno = status == ERROR_PROCESS_ABORTED || status == ERROR_NOT_FOUND ? ESRCH :
+            status == ERROR_INVALID_PARAMETER ? EINVAL : EPERM;
+    return -1;
+  }
   DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
                  (sig == SIGKILL || EndsByDefault(sig) ? PROCESS_TERMINATE : 0) |
                  (sig == SIGSTOP || sig == SIGCONT ? PROCESS_SUSPEND_RESUME : 0);
@@ -266,23 +324,8 @@ int gesher_kill_other(pid_t pid, int sig) {
 // The process that started this one, while it runs and is older than this
 // one (Windows reuses pids); 1 otherwise, as Linux reparents an orphan to init.
 pid_t getppid(void) {
-  // NtQueryInformationProcess's ProcessBasicInformation (0).
-  struct BasicInformation {
-    LONG exit_status;
-    void* peb;
-    ULONG_PTR affinity;
-    LONG base_priority;
-    ULONG_PTR pid;
-    ULONG_PTR parent_pid;
-  };
-  using QueryFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
-  static auto query = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
-      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
-  BasicInformation info = {};
-  if (query == nullptr || query(GetCurrentProcess(), 0, &info, sizeof(info), nullptr) < 0) {
-    return 1;
-  }
-  DWORD parent = static_cast<DWORD>(info.parent_pid);
+  const DWORD parent = gesher::process_identity::ReadParentProcessId(GetCurrentProcess(), GetCurrentProcessId());
+  if (parent == 0) return 1;
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent);
   if (h == nullptr) return 1;
   FILETIME parent_created, own_created, exited, kernel, user;
@@ -1368,6 +1411,7 @@ void PrepareChildMailbox(DWORD pid, HANDLE process) {
 }  // namespace
 
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, g_child_mailboxes_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, g_mailbox_mutex);
 
 namespace gesher {
 
@@ -1482,8 +1526,30 @@ bool ReinitializeAfterFork() {
   if (HMODULE imm = GetModuleHandleW(L"imm32.dll")) DisableThreadLibraryCalls(imm);
   // The parent's mailbox view is shared memory: the child must not take the
   // parent's signals. Its own mailbox is named by its own pid.
-  g_mailbox = nullptr;
-  if (!OpenMailbox(false)) return false;
+  if (g_mailbox) UnmapViewOfFile(g_mailbox);
+  if (g_mailbox_section) CloseHandle(g_mailbox_section);
+  if (g_mailbox_event) CloseHandle(g_mailbox_event);
+  g_mailbox = nullptr; g_mailbox_section = g_mailbox_event = nullptr;
+  g_mailbox_wait = nullptr; g_protected_mailbox = false;
+  if (usb_storage::ProtectedRuntimeEnabled()) {
+    usb_storage::ProtectedStartupResources resources;
+    if (usb_storage::ProtectedRuntimeAfterFork(&resources) != ERROR_SUCCESS) return false;
+    struct CloseResource {
+      usb_storage::ProtectedStartupResources& value;
+      ~CloseResource() {
+        for (const uint64_t handle : {value.signal_section, value.signal_event, value.standard_handles[0],
+            value.standard_handles[1], value.standard_handles[2], value.block_pipe, value.block_gate, value.block_revoked})
+          if (handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+      }
+    } owned{resources};
+    // A clone retains its actual file/USB open descriptions. Initialization
+    // supplies only this child's new authenticated signal and logging route.
+    if (resources.standard_handles[0] || resources.standard_handles[1] || resources.standard_handles[2] ||
+        resources.block_pipe || resources.block_gate || resources.block_revoked ||
+        gesher_install_protected_signal_resources(reinterpret_cast<HANDLE>(resources.signal_section),
+            reinterpret_cast<HANDLE>(resources.signal_event)) != ERROR_SUCCESS) return false;
+    InterlockedExchange(&g_mailbox->forked, 1);
+  } else if (!OpenMailbox(false)) return false;
   // Its limits, inherited with the clone's memory, in force again; its own
   // children's usage starts at zero (Linux's fork).
   RearmResourceLimitsAfterFork();

@@ -302,7 +302,10 @@ $dvmApp = @("-Xbootclasspath:$bcpApp", "-Ximage:$(NoDrive "$root/system")/framew
 function SettingsFixtureSetup([string[]] $Arguments) {
   $savedUid = $env:GESHER_UID; $savedBinderUid = $env:GESHER_BINDER_UID
   try {
-    $env:GESHER_UID = '1000'; $env:GESHER_BINDER_UID = '1000'
+    # Local setup owns stand-in services. Remote setup is a genuine shell
+    # operator admitted through the protected broker's actual kernel peer.
+    $uid = if ($Arguments.Count -gt 0 -and $Arguments[0] -eq '--remote') { '2000' } else { '1000' }
+    $env:GESHER_UID = $uid; $env:GESHER_BINDER_UID = $uid
     RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
       'gesher.services.FixtureSettingsSetup' + $Arguments) 90
   } finally {
@@ -892,14 +895,10 @@ if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
   $widgetBefore = if (Test-Path $widgetLog) { (Get-Item $widgetLog).Length } else { 0 }
   $widgetInstall = (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgetapp.apk")) 180) +
     (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgethost.apk")) 180)
-  $savedUid = $env:GESHER_UID; $savedBinderUid = $env:GESHER_BINDER_UID
-  try {
-    $env:GESHER_UID = '1000'; $env:GESHER_BINDER_UID = '1000'
-    $widgetGrant = RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
-      'gesher.services.WidgetBindGrantSetup', 'com.gesher.widgethost') 90
-  } finally {
-    $env:GESHER_UID = $savedUid; $env:GESHER_BINDER_UID = $savedBinderUid
-  }
+  # The helper pins this live device and attaches through its native owner-shell
+  # admission. Ambient UID overrides cannot authorize widget bind consent.
+  $widgetGrant = RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
+    'gesher.services.WidgetBindGrantSetup', 'com.gesher.widgethost') 90
   $widgetOut = RunTimed "$Dir/dalvikvm.exe" ($launcher + 'launch', 'com.gesher.widgethost', '--keep-task') 400
   $widgetCode = $LASTEXITCODE
   $widgetProvider = ''
@@ -911,6 +910,7 @@ if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
   $widgetAll = $widgetInstall + "`n" + $widgetGrant + "`n" + $widgetOut
   $ok = CheckOrdered 'services: App Widgets on the device: discovery, bind, RemoteViews, size, click, collection, partial update, data change, configuration, removal' $widgetAll @(
     'WidgetBindGrantSetup live bind grant package com.gesher.widgethost uid ',
+    'widgethost: public APK supplied ApplicationInfo label Widget fixture before provider discovery',
     'widgethost: providers [.ConfiguredProvider, .CounterProvider, .SimpleProvider]',
     'widgethost: counter info Counter min ', 'widgethost: bound ', 'widgethost: applied [count 0 size ',
     'widgethost: size reported ', 'widgethost: clicked [count 1 size ', 'widgethost: items [alpha0, beta0, gamma0]',

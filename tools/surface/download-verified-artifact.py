@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 import json
 import math
 import hashlib
+import http.client
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -125,6 +126,20 @@ def download_error(stage, error):
         return DownloadError(f'{stage}-timeout', True)
     if isinstance(reason, ssl.SSLCertVerificationError):
         return DownloadError(f'{stage}-tls-verification-failed', False)
+    if isinstance(reason, ConnectionError):
+        return DownloadError(f'{stage}-connection-lost', True)
+    if isinstance(reason, http.client.IncompleteRead):
+        return DownloadError(f'{stage}-response-incomplete', True)
+    if isinstance(reason, ssl.SSLEOFError):
+        return DownloadError(f'{stage}-tls-truncated', True)
+    if isinstance(reason, ssl.SSLError):
+        return DownloadError(f'{stage}-tls-protocol-failed', False)
+    if isinstance(reason, OSError):
+        native = getattr(reason, 'winerror', None)
+        if native is None:
+            native = reason.errno
+        if type(native) is int and -65535 <= native <= 65535:
+            return DownloadError(f'{stage}-os-error-{native}', False)
     return DownloadError(f'{stage}-transport-failed', False)
 
 def transport(operation, stage):

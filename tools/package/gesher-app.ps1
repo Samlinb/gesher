@@ -48,6 +48,7 @@
 #   gesher-app cameras both CAMERA_ID  use one real camera for front and rear requests
 #   gesher-app cameras reset           clear the mounting choice (front cameras)
 #   gesher-app shutdown                stop the device
+#   gesher-app shutdown-standalone     retire an idle standalone policy owner before an update
 #   gesher-app toast-activated         (COM runs it: Gesher's toast activator) a click
 #                                      on an app's toast, given to the device (ADR 0051)
 #   gesher-app apk-icon my.apk         (the .apk icon handler runs it) draw my.apk's app
@@ -77,9 +78,23 @@ param(
   [Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @()
 )
 $ErrorActionPreference = 'Stop'
-# AppContainer M1 is a developer probe. Installed app launches use the ordinary runtime.
-Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue
+# Ordinary installed operations use the service-owned private realm. The
+# desktop-only and explicit standalone supervisor paths remain AppContainer
+# isolated and cannot attach to that realm's private files.
+$env:GESHER_SANDBOX = 'appcontainer-trusted'
+$trustedAppContainer = $true
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
+if ($Arguments.Count -gt 0 -and $Arguments -notcontains '--single-process' -and $Arguments -notcontains '--system-server') {
+  $privateCommands = @('start','status','list','shutdown','install','uninstall','clear-data','backup','launch',
+    'proxy','windows','special-access','device-admin','accounts','settings-closed','settings-shown',
+    'spell-checker','mobile-data','app-isolation','view','toast-activated','network-access','sync-shortcuts')
+  if ($privateCommands -contains $Arguments[0] -or $Arguments[0] -match '\.(apk|apks|apkm|xapk)$') {
+    $native = Join-Path $scriptRoot 'gesher-app.exe'
+    if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { throw 'The installed private Gesher launcher is required.' }
+    & $native @Arguments
+    exit $LASTEXITCODE
+  }
+}
 $script:GesherUiResolver = $null
 function Get-GesherText([string] $Key, [object[]] $Values = @()) {
   if ($null -eq $script:GesherUiResolver) {
@@ -119,17 +134,37 @@ $root = Set-GesherProfileEnvironment $here
 # The optional addon installer records an explicit per-profile choice. An explicit
 # environment value (including 0) takes precedence for a single invocation.
 $enableMicrogForProfile = -not $env:GESHER_MICROG_SPOOF -and (Test-Path (Join-Path $root 'microg.enabled'))
-$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'special-access', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
+$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'shutdown-standalone', 'launch', 'protected-launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'app-isolation', 'special-access', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
 if ($Arguments.Count -eq 0) {
   Write-Host ((Get-GesherText 'usage') + 'gesher-app APK [--window | --hidden-window | --headless [--keep-task]] [--activity CLASS] [--ez KEY true|false]... [--proxy host:port|direct|windows] [--detach | --wait | --single-process | --system-server]')
   Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | accounts [list | remove TYPE NAME] | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
   Write-Host '       gesher-app spell-checker list|use COMPONENT|automatic|enable|disable|language ID'
   Write-Host '       gesher-app cameras [rear CAMERA_ID | both CAMERA_ID | reset]'
+  Write-Host '       gesher-app protected-launch APK'
+  Write-Host '       gesher-app app-isolation PACKAGE [isolated|unisolated]'
   Write-Host '       gesher-app mobile-data [on|off] | mobile-data roaming [on|off]'
   exit 2
 }
 $command = $Arguments[0]
 $rest = @($Arguments | Select-Object -Skip 1)
+if ($command -eq 'protected-launch' -and $rest.Count -ne 1) {
+  Write-Host ((Get-GesherText 'usage') + 'gesher-app protected-launch APK')
+  exit 2
+}
+if ($command -eq 'shutdown-standalone') {
+  if ($rest.Count -ne 0) {
+    Write-Host ((Get-GesherText 'usage') + 'gesher-app shutdown-standalone')
+    exit 2
+  }
+  # This maintenance command never creates an owner or starts a VM when the
+  # selected desktop profile has no standalone state. Existing records must
+  # reach the protected Java operator, including malformed or stale records.
+  if (-not (Test-Path -LiteralPath (Join-Path $root 'data/system/gesher-cohost-owner')) -and
+      -not (Test-Path -LiteralPath (Join-Path $root 'data/system/gesher-device'))) {
+    Write-Host 'gesher-app: no standalone policy owner'
+    exit 0
+  }
+}
 
 if ($command -in 'control-panel', 'settings', 'dashboard', 'gui') {
   & (Join-Path $here 'gesher-control-panel.ps1') @rest
@@ -163,8 +198,13 @@ function DeviceProcess($state, [string] $name) {
 
 # `gesher-app shutdown`, without starting a runtime: the system server's
 # shutdown event, then whatever is left is ended.
-if ($command -eq 'shutdown') {
+if ($command -eq 'shutdown' -or $command -eq 'app-isolation') {
   $state = DeviceState
+  if ($state -and $state['protected_binder'] -eq 'true') {
+    $env:GESHER_SANDBOX = 'appcontainer-trusted'
+  }
+}
+if ($command -eq 'shutdown' -and (-not $state -or $state['protected_binder'] -ne 'true')) {
   if (-not $state) { Write-Host ('gesher-app: ' + (Get-GesherText 'no_device')); exit 0 }
   $server = DeviceProcess $state 'system_server'
   if ($server) {
@@ -191,7 +231,7 @@ $apkFull = $null
 if ($commands -notcontains $command) {
   $apkFull = (Resolve-Path $command).Path
 } elseif ($rest.Count -gt 0 -and ($command -eq 'install' -or $command -eq 'apk-icon' -or
-    $command -eq 'apk-info' -or
+    $command -eq 'apk-info' -or $command -eq 'protected-launch' -or
     ($command -eq 'launch' -and (Test-Path -LiteralPath $rest[0] -PathType Leaf)))) {
   $apkFull = (Resolve-Path -LiteralPath $rest[0]).Path
   $rest = @($rest | Select-Object -Skip 1)
@@ -366,8 +406,17 @@ try {
     exit $LASTEXITCODE
   }
 
-  # Single process: the app alone, with stand-in services in its own process.
   $DriverArgs = @($rest | Where-Object { $_ -ne '--single-process' })
+  if ($trustedAppContainer) {
+    if ($DriverArgs -contains '--system-server') {
+      $ScopedArgs = @($DriverArgs | Where-Object { $_ -ne '--system-server' })
+      Invoke-Dalvikvm @dvm com.gesher.app.Launcher @launchErrorArguments launch-scoped @ScopedArgs (UserPath $apkFull)
+    } else {
+      Invoke-Dalvikvm @dvm com.gesher.app.Launcher @launchErrorArguments launch-cohost (UserPath $apkFull) @DriverArgs
+    }
+    exit $LASTEXITCODE
+  }
+  # Single process: the app alone, with stand-in services in its own process.
   if ($DriverArgs -notcontains '--system-server') {
     Invoke-Dalvikvm @dvm com.gesher.app.Main @DriverArgs (UserPath $apkFull)
     exit $LASTEXITCODE

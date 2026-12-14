@@ -31,6 +31,9 @@
 #include <vector>
 
 #include "binder_internal.h"
+#include "binder_transport.h"
+#include <gesher/binder_endpoint.h>
+
 #include "binder_wire.h"
 #include "event_internal.h"
 #include "internal.h"
@@ -103,18 +106,27 @@ std::string g_hidden_prefix;
 
 HANDLE Connect() {
   const std::string device = Device();
-  if (device.empty()) return INVALID_HANDLE_VALUE;
+  if (device.empty() && !ProtectedBinderEndpoint()) return INVALID_HANDLE_VALUE;
   const std::wstring name = std::wstring(wire::kPipePrefix) + Widen(device.c_str());
   HANDLE pipe = INVALID_HANDLE_VALUE;
-  for (int attempt = 0; attempt < 50 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
-    pipe = CreateFileW(name.c_str(), wire::kPipeClientAccess, 0, nullptr, OPEN_EXISTING, 0,
-                       nullptr);
+  if (const auto* endpoint = ProtectedBinderEndpoint()) pipe = OpenProtectedBinder(*endpoint);
+  // The unprotected broker binds, listens and connects managed AF_UNIX
+  // endpoints while impersonating this caller, so filesystem names are
+  // created and checked as the caller. An identification-level token makes
+  // those native Winsock calls fail (WSAENOTSOCK).
+  else for (int attempt = 0; attempt < 50 && pipe == INVALID_HANDLE_VALUE; ++attempt) {
+    pipe = CreateFileW(name.c_str(), wire::kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
+                       SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, nullptr);
     if (pipe == INVALID_HANDLE_VALUE) {
       if (GetLastError() != ERROR_PIPE_BUSY) return INVALID_HANDLE_VALUE;
       WaitNamedPipeW(name.c_str(), 100);
     }
   }
   if (pipe == INVALID_HANDLE_VALUE) return pipe;
+  if (!ProtectedBinderEndpoint() && !binder_endpoint::Current().VerifyPipe(pipe)) {
+    CloseHandle(pipe);
+    return INVALID_HANDLE_VALUE;
+  }
   Request hello;
   hello.Put<uint32_t>(wire::kHelloRights);
   hello.Put<uint32_t>(wire::kMagic);
@@ -141,6 +153,10 @@ HANDLE Connect() {
 
 // One request and its reply; false (errno set) if the broker cannot be reached.
 // g_mutex held.
+// Adopts a protected ApplicationSharedMemory handle (consumed) as a read-only
+// file description, or returns -1.
+int AdoptApplicationSharedMemory(HANDLE file, bool close_on_exec);
+
 bool Call(Request& request, Reply* reply) {
   const uint32_t len = static_cast<uint32_t>(request.bytes.size() - 4);
   memcpy(request.bytes.data(), &len, 4);
@@ -167,6 +183,7 @@ bool Call(Request& request, Reply* reply) {
 struct DeliveredHandle {
   uint64_t native = 0, metadata = 0, section = 0;
   uint32_t kind = 0;
+  uint64_t gate = 0;  // a pipe description's exact synchronization capability
 };
 using DiscardedSockets = std::vector<DeliveredHandle>;
 
@@ -221,16 +238,18 @@ bool FinishDelivery(uint32_t operation, uint64_t delivery) {
 }
 
 bool ValidDelivery(const DeliveredHandle& entry) {
-  if (entry.native > UINTPTR_MAX || entry.section > UINTPTR_MAX) return false;
-  if (entry.native == 0) return entry.section == 0 && entry.metadata == 0;
+  if (entry.native > UINTPTR_MAX || entry.section > UINTPTR_MAX || entry.gate > INTPTR_MAX) return false;
+  if (entry.native == 0) return entry.section == 0 && entry.metadata == 0 && entry.gate == 0;
   if (entry.native == UINTPTR_MAX || entry.section == UINTPTR_MAX) return false;
   if (entry.kind == wire::kSocketFileDescription) {
-    return entry.section != 0
+    return entry.gate == 0 && (entry.section != 0
         ? entry.metadata != 0 && entry.metadata < UINTPTR_MAX
-        : (entry.metadata & kTransferredSocket) != 0;
+        : (entry.metadata & kTransferredSocket) != 0);
   }
   if (entry.kind == wire::kNativeFenceFileDescription)
-    return entry.section == 0 && entry.metadata == kTransferredCompletedFence;
+    return entry.section == 0 && entry.gate == 0 && entry.metadata == kTransferredCompletedFence;
+  if (entry.kind == wire::kApplicationSharedMemoryDescription)
+    return ProtectedBinderEndpoint() && entry.section == 0 && entry.gate == 0 && entry.metadata == 0;
   return entry.kind <= static_cast<uint32_t>(DescriptorKind::kRandom) &&
          entry.section != 0 && entry.metadata == 0;
 }
@@ -241,7 +260,7 @@ bool ValidDelivery(const DeliveredHandle& entry) {
 bool DuplicateDelivered(const DeliveredHandle& staging, DeliveredHandle* owned) {
   *owned = {};
   SocketCapabilityOwner capability;
-  HANDLE native = nullptr;
+  HANDLE native = nullptr, gate = nullptr;
   const bool socket = staging.kind == wire::kSocketFileDescription;
   auto duplicate = [](uint64_t value, HANDLE* out) {
     return DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)),
@@ -249,8 +268,13 @@ bool DuplicateDelivered(const DeliveredHandle& staging, DeliveredHandle* owned) 
   };
   if ((staging.section == 0 || duplicate(staging.section, &capability.section)) &&
       (!socket || staging.section == 0 || duplicate(staging.metadata, &capability.gate)) &&
-      duplicate(staging.native, &native)) {
+      (staging.gate == 0 || duplicate(staging.gate, &gate))) {
+    if (!duplicate(staging.native, &native)) {
+      if (gate) CloseHandle(gate);
+      return false;
+    }
     owned->native = reinterpret_cast<uintptr_t>(native);
+    owned->gate = reinterpret_cast<uintptr_t>(gate);
     owned->section = reinterpret_cast<uintptr_t>(capability.section);
     owned->metadata = socket && capability.section ? reinterpret_cast<uintptr_t>(capability.gate) : staging.metadata;
     owned->kind = staging.kind;
@@ -269,7 +293,7 @@ bool ReadDelivered(Reply& reply, std::vector<DeliveredHandle>* delivered, bool a
   uint32_t count;
   if (!reply.Get(&status) || !reply.Get(&delivery) || !reply.Get(&count) || status > 0 || status < -4095)
     return BadReply();
-  constexpr size_t entry_size = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+  constexpr size_t entry_size = 4 * sizeof(uint64_t) + sizeof(uint32_t);
   if (count > wire::kRightsMaxInFlight || reply.bytes.size() - reply.at != count * entry_size ||
       (count != 0 && delivery == 0) || (status != 0 && (delivery != 0 || count != 0)))
     return BadReply();
@@ -277,7 +301,8 @@ bool ReadDelivered(Reply& reply, std::vector<DeliveredHandle>* delivered, bool a
   std::vector<DeliveredHandle> staging(count);
   for (auto& entry : staging) {
     if (!reply.Get(&entry.native) || !reply.Get(&entry.metadata) ||
-        !reply.Get(&entry.section) || !reply.Get(&entry.kind) || !ValidDelivery(entry))
+        !reply.Get(&entry.section) || !reply.Get(&entry.kind) || !reply.Get(&entry.gate) ||
+        !ValidDelivery(entry))
       return BadReply();
   }
   delivered->resize(count);
@@ -300,6 +325,7 @@ void ConsumeDelivered(std::vector<DeliveredHandle>& delivered, std::vector<int>*
       } else {
         if (entry.native) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.native)));
         if (entry.section) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.section)));
+        if (entry.gate) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.gate)));
       }
       if (fds) fds->push_back(-1);
     } else if (entry.kind == wire::kSocketFileDescription) {
@@ -308,10 +334,16 @@ void ConsumeDelivered(std::vector<DeliveredHandle>& delivered, std::vector<int>*
     } else if (entry.kind == wire::kNativeFenceFileDescription) {
       fds->push_back(AdoptNativeFence(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.native)),
                                      entry.metadata));
+    } else if (entry.kind == wire::kApplicationSharedMemoryDescription) {
+      // Only the kernel read-only file handle is admitted; it carries no OFD.
+      fds->push_back(AdoptApplicationSharedMemory(
+          reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.native)), close_on_exec));
     } else {
+      // Adoption consumes every handle, including on a failed/retired group.
       fds->push_back(AdoptFileDescription(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.native)),
                       reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.section)),
-                      static_cast<DescriptorKind>(entry.kind), close_on_exec));
+                      static_cast<DescriptorKind>(entry.kind), close_on_exec,
+                      reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.gate))));
     }
     entry = {};
   }
@@ -320,6 +352,7 @@ void ConsumeDelivered(std::vector<DeliveredHandle>& delivered, std::vector<int>*
 
 // A view of one of the broker's sections (binder_wire.h), or null.
 void* MapBrokerSection(const wchar_t* prefix, DWORD access, size_t size) {
+  if (ProtectedBinderEndpoint()) return nullptr;
   const std::string device = Device();
   if (device.empty()) return nullptr;
   const std::wstring name = std::wstring(prefix) + Widen(device.c_str());
@@ -358,6 +391,15 @@ volatile LONG64* RetiredOf(uint32_t slot) {
              : nullptr;
 }
 
+int AdoptApplicationSharedMemory(HANDLE file, bool close_on_exec) {
+  auto snapshot = CaptureFileHandle(file);
+  const int flags = snapshot ? FileDescriptionIoFlags(snapshot) : -1;
+  const int fd = flags >= 0 && (flags & (O_ACCMODE | O_PATH)) == O_RDONLY
+      ? AttachFileDescription(snapshot, close_on_exec) : -1;
+  CloseHandle(file);
+  return fd;
+}
+
 // A take or retire of a stream queue: its groups below `limit`, into `fds`
 // or discarded.
 bool TakeQueue(uint32_t op, uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
@@ -384,6 +426,16 @@ bool AppendRightsDescriptors(Request& request, const std::vector<int>& fds,
                               std::vector<std::shared_ptr<void>>* pins) {
   pins->reserve(fds.size());
   for (int fd : fds) {
+    {
+      // A relay-backed stream (and, at the protected endpoint, anything but a
+      // datagram relay socket) cannot carry its native authority to a peer.
+      record_locks::DescriptorGuard guard;
+      SocketFd socket_state;
+      const bool datagram = LookupSocket(fd, &socket_state) && ws::HasDatagramRelay(socket_state.description);
+      if ((ws::HasLoopbackRelay(socket_state.description) && !datagram) ||
+          (ProtectedBinderEndpoint() && !datagram))
+        return errno = EOPNOTSUPP, false;
+    }
     std::shared_ptr<SocketTransferPin> socket_pin;
     const int captured = CaptureSocketTransfer(fd, &socket_pin);
     if (captured < 0) return false;
@@ -392,6 +444,7 @@ bool AppendRightsDescriptors(Request& request, const std::vector<int>& fds,
       request.Put<uint64_t>(socket_pin->metadata);
       request.Put<uint64_t>(socket_pin->shared);
       request.Put<uint32_t>(wire::kSocketFileDescription);
+      request.Put<uint64_t>(0);
       pins->push_back(std::move(socket_pin));
       continue;
     }
@@ -420,6 +473,7 @@ bool AppendRightsDescriptors(Request& request, const std::vector<int>& fds,
     request.Put<uint64_t>(reinterpret_cast<uintptr_t>(shared));
     request.Put<uint32_t>(fence ? wire::kNativeFenceFileDescription
                               : static_cast<uint32_t>(snapshot->kind));
+    request.Put<uint64_t>(fence ? 0 : reinterpret_cast<uintptr_t>(ShareFileDescriptionGate(snapshot)));
     pins->push_back(std::move(snapshot));
   }
   return true;
@@ -428,7 +482,11 @@ bool AppendRightsDescriptors(Request& request, const std::vector<int>& fds,
 }  // namespace
 
 bool UnixRightsAvailable() {
-  return Doorbell() != nullptr && Positions() != nullptr;
+  return ProtectedBinderEndpoint() || (Doorbell() != nullptr && Positions() != nullptr);
+}
+
+bool ManagedUnixAvailable() {
+  return !ProtectedBinderEndpoint() && Doorbell() != nullptr && Positions() != nullptr;
 }
 
 void StartStream(uint16_t port) {
@@ -449,10 +507,14 @@ uint64_t AdvanceStream(uint32_t slot, bool sent, uint64_t bytes) {
   return static_cast<uint64_t>(InterlockedExchangeAdd64(p, static_cast<LONG64>(bytes))) + bytes;
 }
 
-// Retained only to verify the broker's explicit rejection of retired op 8.
-// Every production managed send uses the transactional kSocketSend path.
+// Only an unqueued datagram-relay group uses this split deposit; the broker
+// rejects any queued group (op 8). Every managed native send uses the
+// transactional kSocketSend path.
 bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
                    uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token) {
+  // Datagram groups have no shared stream-position authority. Private stream
+  // groups remain unsupported until their positions are broker-owned.
+  if (ProtectedBinderEndpoint() && queue) return errno = EOPNOTSUPP, false;
   if (fds.empty() || fds.size() > wire::kRightsMaxPerMessage) return errno = EINVAL, false;
   Request request;
   request.Put<uint32_t>(wire::kRightsDeposit);
@@ -482,6 +544,7 @@ static bool ReceiveDatagramRights(const ws::RightsToken& token, uint32_t op, std
   request.Put<uint32_t>(op);
   request.Put<uint64_t>(token.value[0]);
   request.Put<uint64_t>(token.value[1]);
+  request.Put<uint64_t>(token.carrier);
   std::vector<DeliveredHandle> delivered;
   bool ok;
   {
@@ -542,6 +605,7 @@ void CancelRights(const ws::RightsToken& token) {
   request.Put<uint32_t>(wire::kRightsCancel);
   request.Put<uint64_t>(token.value[0]);
   request.Put<uint64_t>(token.value[1]);
+  request.Put<uint64_t>(token.carrier);
   std::lock_guard<std::mutex> lock(g_mutex);
   Reply reply;
   Call(request, &reply);
@@ -928,7 +992,7 @@ ptrdiff_t ReceivePreparedSocket(const std::shared_ptr<PreparedSocketReceive>& pr
       BadReply();
       return -1;
     }
-    constexpr size_t entry_size = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+    constexpr size_t entry_size = 4 * sizeof(uint64_t) + sizeof(uint32_t);
     constexpr uint32_t allowed_flags = ws::kMsgTrunc | ws::kMsgControlTrunc | kSocketIoBoundary;
     if (status > 0 || status < -4095 || entries > wire::kRightsMaxInFlight ||
         reply.bytes.size() - reply.at < static_cast<size_t>(entries) * entry_size + sizeof(uint32_t)) {

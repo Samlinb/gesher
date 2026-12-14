@@ -219,7 +219,17 @@ function Sync-GesherRuntimeFile {
         }
     }
     if ($copy) {
-        Copy-Item -LiteralPath $Source -Destination $Destination -Force:$ReadOnly -ErrorAction Stop
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force:$ReadOnly -ErrorAction Stop
+        } finally {
+            # Windows PowerShell's -Force can clear ReadOnly before discovering
+            # a retained reader blocks replacement. Preserve the code attribute
+            # on failure too; the original copy error must still fail the sync.
+            if ($ReadOnly -and [IO.File]::Exists($Destination)) {
+                $retained = Get-Item -LiteralPath $Destination -ErrorAction Stop
+                if (-not $retained.IsReadOnly) { $retained.IsReadOnly = $true }
+            }
+        }
     }
     if ($ReadOnly) {
         $code = Get-Item -LiteralPath $Destination -ErrorAction Stop

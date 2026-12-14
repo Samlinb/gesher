@@ -137,6 +137,14 @@ public class A11yActivity extends Activity {
                 + "; edit " + (field != null ? field.getClassName() : "none"));
         Web3.log("a11y host: " + (host != null ? host.getClassName() + " virtual "
                 + AccessibilityNodeInfo.getVirtualDescendantId(host.getSourceNodeId()) : "none"));
+        if (heading == null) {
+            for (AccessibilityNodeInfo n : nodes) {
+                Web3.log("a11y missing-heading node: id "
+                        + AccessibilityNodeInfo.getVirtualDescendantId(n.getSourceNodeId())
+                        + "; class " + n.getClassName() + "; text '" + n.getText()
+                        + "'; heading " + n.isHeading());
+            }
+        }
         if (press == null) {
             waitForUia();
             return;

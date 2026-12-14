@@ -58,15 +58,21 @@ ShowLanguageDialog=no
 UsePreviousLanguage=no
 
 [Languages]
-; InfoBeforeFile: the security notice (docs/sandbox.md), shown before installing:
-; Android apps run with the user's Windows permissions, not in a sandbox.
+; InfoBeforeFile: the security notice (docs/sandbox.md), shown before installing.
 Name: "en"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "security-notice.txt"
 Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"; InfoBeforeFile: "security-notice.he.txt"
 
 #include "ui-messages.iss"
 
 [Files]
+; Every installed app uses the protected machine runtime. The separate signed
+; elevation boundary retains its Program Files ACL and stable service profile.
+Source: "{#BuildDir}\protected-runtime-setup.exe"; Flags: dontcopy
+Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy
+Source: "{#BuildDir}\protected-runtime-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-media-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-filesystem-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_account_crypto.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
@@ -99,6 +105,7 @@ Source: "etc\permissions\android.test.runner.xml"; DestDir: "{app}\etc\permissio
 Source: "licenses\JUNIT-CPL-NOTICES.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "etc\permissions\privapp-permissions-microg.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
 Source: "{#BuildDir}\binderd.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-drop-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\servicemanager.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; gesher-exec (docs/exec.md): runs an app's ELF executables (ProcessBuilder) next to dalvikvm.
 Source: "{#BuildDir}\gesher-exec.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -636,11 +643,32 @@ begin
   end;
 end;
 
-// An update replaces files a running Gesher device uses: it is stopped first.
+// Match the installed launcher's explicit profile and portable-marker rules.
+// No profile is created or inspected recursively during this preflight.
+function LauncherProfile(): String;
+begin
+  Result := GetEnv('GESHER_PROFILE');
+  if Result <> '' then
+    Result := ExpandFileName(Result)
+  else if FileExists(PortableRoot() + '\portable.marker') then
+    Result := PortableRoot() + '\Data'
+  else
+  begin
+    Result := GetEnv('LOCALAPPDATA');
+    if Result = '' then
+      Result := GetEnv('USERPROFILE') + '\AppData\Local';
+    Result := ExpandFileName(Result + '\Gesher');
+  end;
+end;
+
+// An update replaces files used by the private device and any standalone
+// policy owner. Both must retire before the machine runtime or files change.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher: String;
-  Code: Integer;
+  Launcher, Profile, RuntimeLog: String;
+  RuntimeLines: TArrayOfString;
+  Code, I, FirstLine: Integer;
+  RuntimeInstalled: Boolean;
 begin
   Result := '';
   if IsPortableInstall() and FileExists(ExpandConstant('{app}\unins000.exe')) then
@@ -655,8 +683,53 @@ begin
   end;
   Launcher := ExpandConstant('{app}\gesher-app.cmd');
   if FileExists(Launcher) then
+  begin
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
+    Profile := LauncherProfile();
+    // The candidate observer is independent of the previous launcher version.
+    // It skips definitely stale records, retains every exact live generation,
+    // asks the installed authenticated owner to retire, and waits those same
+    // process objects. It never kills a PID or changes a process's permissions.
+    ExtractTemporaryFile('gesher-standalone-retirement.ps1');
+    Code := -1;
+    if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+        ExpandConstant('{tmp}\gesher-standalone-retirement.ps1') +
+        '" -ProfileDirectory "' + Profile + '" -LauncherPath "' + Launcher + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, Code, nil) or (Code <> 0) then
+    begin
+      Result := 'Gesher could not retire the standalone policy owner (Windows/launcher error ' +
+        IntToStr(Code) + '). Close applications started with --single-process and retry. ' +
+        'If the installed version does not support standalone shutdown, wait for its idle owner to exit. ' +
+        'The machine runtime and installed files have not been changed.';
+      Exit;
+    end;
+  end;
+  if not IsPortableInstall() then
+  begin
+    ExtractTemporaryFile('protected-runtime-setup.exe');
+    RuntimeLog := ExpandConstant('{tmp}\protected-runtime-setup.log');
+    Code := -1;
+    RuntimeInstalled := ShellExec('runas', ExpandConstant('{tmp}\protected-runtime-setup.exe'),
+        '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + RuntimeLog + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, Code);
+    // Preserve the elevated child's actual failure before Setup removes its
+    // temporary directory. This log is diagnostic, never admission evidence.
+    if LoadStringsFromFile(RuntimeLog, RuntimeLines) then
+    begin
+      FirstLine := GetArrayLength(RuntimeLines) - 120;
+      if FirstLine < 0 then FirstLine := 0;
+      for I := FirstLine to GetArrayLength(RuntimeLines) - 1 do
+        Log('Protected runtime Setup: ' + RuntimeLines[I]);
+    end;
+    if not RuntimeInstalled or (Code <> 0) then
+    begin
+      Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '). ' +
+        'Gesher requires the machine runtime and all-users WebView2; retry after completing Windows consent.';
+      Exit;
+    end;
+  end;
   MoveShellExtAside();
   Result := '';
 end;
@@ -824,41 +897,72 @@ begin
   Result := J > Length(S);
 end;
 
-// The desktop shortcuts the user asked for when installing apps (gesher-app install
-// --desktop-shortcut, com.gesher.app.shell.AppShell) go with Gesher: a .lnk directly
-// in the user's Desktop folder that a package's gesher-shell\shortcut.properties
-// records as its desktop_link, and no other file. Run before [UninstallDelete]
-// removes {localappdata}\Gesher.
-procedure RemoveDesktopLinks();
+// Collect the same identity receipts from the published desktop profile and
+// older standalone app-data layouts. Neither layout authorizes a path by itself.
+procedure ReadDesktopLinkRecords(Data, RecordPath: String; var Links, Receipts: TArrayOfString);
 var
-  Data, Desktop: String;
-  Lines, Links: TArrayOfString;
+  Link, Receipt: String;
+  Lines: TArrayOfString;
   Find: TFindRec;
-  I, Count: Integer;
+  I, J, Count: Integer;
+  Valid: Boolean;
 begin
-  Data := ExpandConstant('{localappdata}\Gesher\data\data');
-  Count := 0;
+  Count := GetArrayLength(Links);
   if FindFirst(Data + '\*', Find) then
   begin
     try
       repeat
         if ((Find.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
            (Find.Name <> '.') and (Find.Name <> '..') and
-           LoadStringsFromFile(Data + '\' + Find.Name + '\gesher-shell\shortcut.properties', Lines) then
+           LoadStringsFromFile(Data + '\' + Find.Name + '\' + RecordPath, Lines) then
+        begin
+          Link := '';
+          Receipt := '';
           for I := 0 to GetArrayLength(Lines) - 1 do
+          begin
             if Copy(Lines[I], 1, 13) = 'desktop_link=' then
-            begin
-              SetArrayLength(Links, Count + 1);
-              Links[Count] := Copy(Lines[I], 14, Length(Lines[I]));
-              Count := Count + 1;
-            end;
+              Link := Copy(Lines[I], 14, Length(Lines[I]));
+            if Copy(Lines[I], 1, 21) = 'desktop_link_receipt=' then
+              Receipt := Copy(Lines[I], 22, Length(Lines[I]));
+          end;
+          Valid := Length(Receipt) = 112;
+          for J := 1 to Length(Receipt) do
+            if Pos(Receipt[J], '0123456789abcdef') = 0 then Valid := False;
+          if (Link <> '') and Valid then
+          begin
+            SetArrayLength(Links, Count + 1);
+            SetArrayLength(Receipts, Count + 1);
+            Links[Count] := Link;
+            Receipts[Count] := Receipt;
+            Count := Count + 1;
+          end;
+        end;
       until not FindNext(Find);
     finally
       FindClose(Find);
     end;
   end;
+end;
+
+// The desktop shortcuts the user asked for when installing apps go with Gesher:
+// a .lnk directly in this user's Desktop with its matching recorded identity.
+// Run before [UninstallDelete] removes {localappdata}\Gesher.
+procedure RemoveDesktopLinks();
+var
+  Desktop, Launcher: String;
+  Links, Receipts: TArrayOfString;
+  Find: TFindRec;
+  I, Count, Code: Integer;
+begin
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\public-shell'),
+    'shortcut.properties', Links, Receipts);
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\data\data'),
+    'gesher-shell\shortcut.properties', Links, Receipts);
+  Count := GetArrayLength(Links);
   if Count = 0 then Exit;
   Desktop := ExpandConstant('{userdesktop}');
+  Launcher := ExpandConstant('{app}\gesher-launch.exe');
+  if not FileExists(Launcher) then Exit;
   if (Desktop = '') or not FindFirst(AddBackslash(Desktop) + '*.lnk', Find) then Exit;
   try
     repeat
@@ -867,9 +971,10 @@ begin
         for I := 0 to Count - 1 do
           if PropertyNames(Links[I], AddBackslash(Desktop) + Find.Name) then
           begin
-            if not DeleteFile(AddBackslash(Desktop) + Find.Name) then
-              Log('Could not remove the desktop shortcut ' + Find.Name);
-            Break;
+            // Gesher verifies and marks the same opened file for deletion.
+            if Exec(Launcher, '--remove-desktop-shortcut "' + AddBackslash(Desktop) +
+                Find.Name + '" ' + Receipts[I], '', SW_HIDE, ewWaitUntilTerminated, Code) and
+               (Code = 0) then Break;
           end;
     until not FindNext(Find);
   finally

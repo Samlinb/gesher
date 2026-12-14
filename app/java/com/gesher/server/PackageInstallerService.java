@@ -69,6 +69,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
     static final long MAX_SESSION_BYTES = 4 * MAX_FILE_BYTES;
     static final long MAX_DEX_METADATA_BYTES = 64L * 1024 * 1024;
     private static final AtomicInteger TRACE_WRITES = new AtomicInteger();
+    private static final AtomicInteger TRACE_WRITE_FAILURES = new AtomicInteger();
     private static final AtomicInteger TRACE_REMOVALS = new AtomicInteger();
     private static final String REMOVED_SUFFIX = ".removed";
     private static final int MAX_SESSIONS = 16, MAX_OWNER_SESSIONS = 4, MAX_FILES = 64;
@@ -1043,6 +1044,24 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
     private static boolean removalMarker(String name) {
         return name.toLowerCase(Locale.ROOT).endsWith(REMOVED_SUFFIX);
     }
+    private static void traceWriteFailure(IOException failure) {
+        if (!"1".equals(System.getenv("GESHER_TRACE_INSTALL_SESSION"))
+                || TRACE_WRITE_FAILURES.getAndIncrement() >= 16) return;
+        // Class/method and numeric errno only: never include the exception's
+        // message, caller filename, APK contents or a private path.
+        StackTraceElement[] stack = failure.getStackTrace();
+        String operation = stack.length == 0 ? "unknown"
+                : stack[0].getClassName() + "." + stack[0].getMethodName();
+        Throwable cause = failure;
+        for (int i = 0; i < 4 && cause.getCause() != null; ++i) cause = cause.getCause();
+        int errno = cause instanceof android.system.ErrnoException
+                ? ((android.system.ErrnoException) cause).errno : 0;
+        SystemServer.log("package-install-write-failure type=" + failure.getClass().getSimpleName()
+                + " operation=" + operation + " cause=" + cause.getClass().getSimpleName()
+                + " errno=" + errno + " writer-limit="
+                + "Too many installation writers".equals(failure.getMessage()));
+    }
+
     private static ServiceSpecificException io() {
         return new ServiceSpecificException(android.system.OsConstants.EIO, "Installation I/O failure");
     }
@@ -1192,7 +1211,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
                             if (retryCleanup) clean(stage);
                         }, mTransport);
                 writes.put(name, bridge); bridge.start(); return bridge.client();
-            } catch (IOException e) { throw io(); }
+            } catch (IOException e) { traceWriteFailure(e); throw io(); }
         }
         @Override public synchronized ParcelFileDescriptor openRead(String name) {
             checkOwner(); if (writes.containsKey(name)) throw new IllegalStateException("APK write active");

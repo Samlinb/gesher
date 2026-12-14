@@ -171,15 +171,19 @@ function FeaturesCheck {
   $pick = Join-Path $env:RUNNER_TEMP 'gesher-pick.txt'
   [IO.File]::WriteAllText($pick, 'hello from Windows')
   $data = Join-Path $profile 'data/com.gesher.webapp'
+  $runtimeErrorLog = Join-Path $data 'app_webview/runtime-errors.log'
   $log = Join-Path $env:RUNNER_TEMP "features-$(Get-Random).log"
   $cmdArgs = @($dvmWebView) + @('com.gesher.app.Main', '--window', '--display', '400x800@160',
     '--data-dir', (NoDrive $data), '--activity', 'com.gesher.webapp.FeaturesActivity', (NoDrive "$Dir/webapp.apk"))
   $quoted = ($cmdArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
   $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /s /c `"`"$Dir/dalvikvm.exe`" $quoted > `"$log`" 2>&1`"")
   $psi.Environment['GESHER_TRACE_FAULTS'] = '1'
+  $psi.Environment['GESHER_TRACE_WEBVIEW_NAVIGATION'] = '1'
   $psi.Environment['GESHER_WINDOW_DEBUG'] = '1'
   $psi.Environment['GESHER_WEBAPP_SERVER'] = "$($ports[0]) $($ports[1])"
-  $psi.Environment['GESHER_WEBVIEW_ARGS'] = '--use-fake-device-for-media-stream'
+  # Use the existing explicit test browser arguments to observe Chromium's
+  # own extension binding errors in this unique synthetic application profile.
+  $psi.Environment['GESHER_WEBVIEW_ARGS'] = '--use-fake-device-for-media-stream --enable-logging --log-level=2 --log-file="' + $runtimeErrorLog + '"'
   $psi.Environment['ANDROID_DATA'] = NoDrive $profile
   $psi.Environment['GESHER_LOGS'] = NoDrive (Join-Path $profile 'logs')
   foreach ($key in @('GESHER_UID', 'GESHER_BINDER_UID', 'GESHER_BINDER', 'GESHER_STANDALONE_RESTARTED')) { [void]$psi.Environment.Remove($key) }
@@ -406,6 +410,10 @@ function FeaturesCheck {
   } else {
     Write-Host "FAIL  gesher-app: $name ($($problems -join '; '))"
     Write-Host $text
+    if (Test-Path -LiteralPath $runtimeErrorLog -PathType Leaf) {
+      Write-Host '--- isolated fixture Chromium error evidence'
+      Get-Content -LiteralPath $runtimeErrorLog -Tail 120 -ErrorAction SilentlyContinue | Write-Host
+    }
     $script:failed++
   }
 }

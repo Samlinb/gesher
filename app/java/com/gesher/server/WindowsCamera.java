@@ -138,6 +138,25 @@ public final class WindowsCamera {
         if (devices != null) return devices;
         List<Device> found = new ArrayList<>();
         String rearSelection = System.getenv("GESHER_CAMERA_REAR_ID");
+        if (rearSelection == null || rearSelection.isEmpty()) {
+            String desktop = System.getenv("GESHER_DESKTOP_RESOURCES");
+            if (desktop != null && !desktop.isEmpty()) {
+                try (var input = java.nio.file.Files.newInputStream(
+                        java.nio.file.Path.of(desktop, "camera-rear"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] bytes = input.readNBytes(65537);
+                    if (bytes.length <= 65536) {
+                        String value = new String(bytes, StandardCharsets.UTF_8);
+                        if (value.startsWith("\ufeff")) value = value.substring(1);
+                        value = value.trim();
+                        String key = value.startsWith(BOTH_PREFIX)
+                                ? value.substring(BOTH_PREFIX.length()) : value;
+                        if (key.matches("[A-Za-z0-9_-]+")) rearSelection = value;
+                    }
+                } catch (java.io.IOException | RuntimeException unavailable) {
+                    // The documented front-facing desktop default still applies.
+                }
+            }
+        }
         boolean hasSelection = rearSelection != null && !rearSelection.isEmpty();
         String testEnv = System.getenv("GESHER_CAMERA_TEST");
         boolean testCameraEnabled = testEnv != null && !testEnv.isEmpty() && !"0".equals(testEnv);
@@ -422,10 +441,14 @@ public final class WindowsCamera {
 
     /** Opens {@code id} at its offered size nearest to {@code width} x {@code height}. */
     public static Capture open(String id, int width, int height) throws OpenException {
+        return open(id, width, height, null);
+    }
+
+    static Capture open(String id, int width, int height, String attributionTag) throws OpenException {
         int[] out = new int[4];
         long handle;
         try {
-            handle = nativeOpen(id, width, height, out);
+            handle = nativeOpen(id, width, height, attributionTag, out);
         } catch (UnsatisfiedLinkError e) {
             throw new OpenException(id, 0x80004001);
         }
@@ -437,7 +460,7 @@ public final class WindowsCamera {
 
     private static native String nativeStatus();
 
-    private static native long nativeOpen(String id, int width, int height, int[] out);
+    private static native long nativeOpen(String id, int width, int height, String attributionTag, int[] out);
 
     private static native int nativeRead(long handle, byte[] nv12);
 

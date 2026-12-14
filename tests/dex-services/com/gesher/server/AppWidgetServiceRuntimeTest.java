@@ -178,6 +178,178 @@ public final class AppWidgetServiceRuntimeTest {
         return null;
     }
 
+    static final class OwnerFixture {
+        final PackageManagerService pm;
+        final Env env = new Env();
+        final AppWidgetService service;
+        final IAppWidgetService api;
+        OwnerFixture(PackageManagerService pm, ApkPackage builtin, File state) {
+            this.pm = pm;
+            service = new AppWidgetService(pm, env, state);
+            service.trustBuiltInHost(builtin);
+            api = wire(StandIn.of(IAppWidgetService.class, service).asBinder());
+        }
+        void caller(String name) { env.caller = pm.get(name); }
+    }
+
+    static File ownerState(File directory, String name, byte[] bytes) throws Exception {
+        File file = new File(directory, name);
+        for (String suffix : new String[] {"", ".bak", ".new"})
+            java.nio.file.Files.deleteIfExists(new File(file.getPath() + suffix).toPath());
+        if (bytes != null) java.nio.file.Files.write(file.toPath(), bytes);
+        return file;
+    }
+
+    /** Remove provenance from a real saved state, preserving its actual IDs, options and UIDs. */
+    static byte[] withoutOwners(byte[] state, String stripTag, boolean legacy) throws Exception {
+        var input = android.util.Xml.resolvePullParser(new java.io.ByteArrayInputStream(state));
+        var bytes = new java.io.ByteArrayOutputStream();
+        var output = android.util.Xml.newSerializer();
+        output.setOutput(bytes, "UTF-8");
+        output.startDocument("UTF-8", true);
+        for (int event = input.getEventType(); event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT; event = input.next()) {
+            if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
+                output.startTag(null, input.getName());
+                for (int i = 0; i < input.getAttributeCount(); i++) {
+                    String name = input.getAttributeName(i);
+                    if ((name.equals("owner") || name.equals("providerOwner"))
+                            && (legacy || stripTag.equals("all") || stripTag.equals(input.getName()))) continue;
+                    String value = legacy && name.equals("version") && input.getName().equals("gs")
+                            ? "1" : input.getAttributeValue(i);
+                    output.attribute(null, name, value);
+                }
+            } else if (event == org.xmlpull.v1.XmlPullParser.END_TAG) {
+                output.endTag(null, input.getName());
+            } else if (event == org.xmlpull.v1.XmlPullParser.TEXT) {
+                output.text(input.getText());
+            }
+        }
+        output.endDocument();
+        return bytes.toByteArray();
+    }
+
+    static void installationOwners(String[] args, File directory) throws Exception {
+        ApkPackage provider = ApkPackage.parse(args[0]), host = ApkPackage.parse(args[1]);
+        ApkPackage builtin = ApkPackage.parse(args[2]);
+        PackageManagerService pm = new PackageManagerService(List.of(provider, host, builtin), false);
+        final String P = provider.packageName, H = host.packageName, B = builtin.packageName;
+        final ComponentName counter = new ComponentName(P, P + ".CounterProvider");
+        provider = pm.get(P); host = pm.get(H); builtin = pm.get(B);
+        int providerUid = provider.uid(), hostUid = host.uid();
+        String providerOwner = provider.enabledStateOwner(), hostOwner = host.enabledStateOwner();
+        File state = ownerState(directory, "installation-owners.xml", null);
+        OwnerFixture live = new OwnerFixture(pm, builtin, state);
+        live.caller(B);
+        live.api.setBindAppWidgetPermission(H, 0, true);
+        live.caller(H);
+        int id = live.api.allocateAppWidgetId(H, 301);
+        check(live.api.bindAppWidgetId(H, id, 0, counter, null), "owner fixture initial consented bind");
+        HostCallbacks callbacks = new HostCallbacks();
+        live.api.startListening(callbacks, H, 301, new int[] {id});
+
+        // A normal update changes the parsed code object but keeps installation identity.
+        pm.add(ApkPackage.parse(args[0]));
+        check(pm.get(P) != provider && pm.get(P).uid() == providerUid
+                && providerOwner.equals(pm.get(P).enabledStateOwner()), "real provider update lost its installation owner");
+        live.service.packageChanged(P);
+        live.service.flush();
+        check(callbacks.has("provider " + id) && counter.equals(live.api.getAppWidgetInfo(H, id).provider),
+                "same-owner provider update lost its live widget");
+        pm.add(ApkPackage.parse(args[1]));
+        check(pm.get(H) != host && pm.get(H).uid() == hostUid
+                && hostOwner.equals(pm.get(H).enabledStateOwner()), "real host update lost its installation owner");
+        live.caller(H);
+        live.service.packageChanged(H);
+        check(java.util.Arrays.equals(live.api.getAppWidgetIdsForHost(H, 301), new int[] {id}),
+                "same-owner host update lost its live IDs");
+        live.service.flush();
+        byte[] saved = java.nio.file.Files.readAllBytes(state.toPath());
+
+        OwnerFixture restored = new OwnerFixture(pm, builtin, ownerState(directory, "owners-restored.xml", saved));
+        restored.caller(H);
+        check(java.util.Arrays.equals(restored.api.getAppWidgetIdsForHost(H, 301), new int[] {id})
+                && counter.equals(restored.api.getAppWidgetInfo(H, id).provider), "same-owner updates did not restore binding");
+        restored.caller(B);
+        check(restored.api.hasBindAppWidgetPermission(H, 0), "same-owner update lost restored host consent");
+
+        for (String missing : new String[] {"grant", "host", "widget", "all", "legacy"}) {
+            boolean legacy = missing.equals("legacy");
+            OwnerFixture unowned = new OwnerFixture(pm, builtin, ownerState(directory,
+                    "owners-missing-" + missing + ".xml", withoutOwners(saved, missing, legacy)));
+            unowned.caller(H);
+            boolean bound = missing.equals("grant");
+            check(unowned.api.getAppWidgetIdsForHost(H, 301).length == (bound ? 1 : 0)
+                    && (unowned.api.getAppWidgetInfo(H, id) != null) == bound,
+                    "missing " + missing + " provenance restored an unproven binding or lost an independently owned binding");
+            unowned.caller(B);
+            boolean granted = missing.equals("host") || missing.equals("widget");
+            check(unowned.api.hasBindAppWidgetPermission(H, 0) == granted,
+                    "missing " + missing + " provenance restored unproven consent or lost independent valid consent");
+            if (!granted) {
+                unowned.caller(H);
+                int unconsented = unowned.api.allocateAppWidgetId(H, 301);
+                check(unconsented > id && !unowned.api.bindAppWidgetId(H, unconsented, 0, counter, null),
+                        "missing " + missing + " consent reused a prior ID or allowed a fresh unconsented bind");
+                unowned.api.deleteAppWidgetId(H, unconsented);
+                unowned.service.flush();
+            }
+        }
+
+        // Deliberately withhold the asynchronous widget-removal callback: actual PM
+        // uninstall/reinstall reuses its UID tombstone but creates another owner.
+        pm.remove(H);
+        pm.add(ApkPackage.parse(args[1]));
+        check(pm.get(H).uid() == hostUid && !hostOwner.equals(pm.get(H).enabledStateOwner()),
+                "host reinstall did not exercise actual reused UID and new owner");
+        live.caller(H);
+        check(live.api.getAppWidgetIdsForHost(H, 301).length == 0 && live.api.getAppWidgetInfo(H, id) == null,
+                "same-UID host reinstall inherited live IDs before removal callback");
+        live.caller(B);
+        check(!live.api.hasBindAppWidgetPermission(H, 0), "same-UID host reinstall inherited live bind consent");
+        OwnerFixture staleHost = new OwnerFixture(pm, builtin, ownerState(directory, "owners-stale-host.xml", saved));
+        staleHost.caller(H);
+        check(staleHost.api.getAppWidgetIdsForHost(H, 301).length == 0,
+                "same-UID host reinstall inherited saved IDs");
+        staleHost.caller(B);
+        check(!staleHost.api.hasBindAppWidgetPermission(H, 0), "same-UID host reinstall inherited saved bind consent");
+
+        // Real new consent and binding remain usable after the stale state is rejected.
+        live.caller(B);
+        live.api.setBindAppWidgetPermission(H, 0, true);
+        live.caller(H);
+        int fresh = live.api.allocateAppWidgetId(H, 301);
+        check(fresh != id && live.api.bindAppWidgetId(H, fresh, 0, counter, null),
+                "host reinstall could not bind with explicit new consent");
+        live.service.flush();
+        byte[] hostRebound = java.nio.file.Files.readAllBytes(state.toPath());
+        pm.remove(P);
+        pm.add(ApkPackage.parse(args[0]));
+        check(pm.get(P).uid() == providerUid && !providerOwner.equals(pm.get(P).enabledStateOwner()),
+                "provider reinstall did not exercise actual reused UID and new owner");
+        int pending = live.api.allocateAppWidgetId(H, 301);
+        boolean boundBeforeCallback = live.api.bindAppWidgetId(H, pending, 0, counter, null);
+        AppWidgetProviderInfo pendingInfo = live.api.getAppWidgetInfo(H, pending);
+        check(!boundBeforeCallback || pendingInfo != null && counter.equals(pendingInfo.provider),
+                "bind reported success for a stale provider before its package-change callback");
+        live.api.deleteAppWidgetId(H, pending);
+        live.service.packageChanged(P);
+        live.service.flush();
+        check(live.api.getAppWidgetInfo(H, fresh) == null && live.api.getAppWidgetIdsForHost(H, 301).length == 0,
+                "same-UID provider reinstall inherited live widget binding");
+        OwnerFixture staleProvider = new OwnerFixture(pm, builtin,
+                ownerState(directory, "owners-stale-provider.xml", hostRebound));
+        staleProvider.caller(H);
+        check(staleProvider.api.getAppWidgetIdsForHost(H, 301).length == 0
+                && staleProvider.api.getAppWidgetInfo(H, fresh) == null, "same-UID provider reinstall inherited saved widget binding");
+        staleProvider.caller(B);
+        check(staleProvider.api.hasBindAppWidgetPermission(H, 0), "provider reinstall revoked the unchanged host's own consent");
+        staleProvider.caller(H);
+        int rebound = staleProvider.api.allocateAppWidgetId(H, 301);
+        check(staleProvider.api.bindAppWidgetId(H, rebound, 0, counter, null),
+                "reinstalled provider could not receive an explicit new binding");
+        staleProvider.service.flush();
+    }
+
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
         android.content.res.AssetManager.createSystemAssetsInZygoteLocked(false,
@@ -597,6 +769,9 @@ public final class AppWidgetServiceRuntimeTest {
         check(!api2.hasBindAppWidgetPermission(H, 0), "an uninstalled host kept its bind consent");
         rejects(UnsupportedOperationException.class,
                 () -> api2.bindRemoteViewsService(H, idB, new Intent(), null, null, null, 0));
+
+        // Installation provenance survives updates, never uninstall/reinstall or legacy state.
+        installationOwners(args, dir);
 
         // --- the production registration ---
         IAppWidgetService registered = wire(Services.createInProcess(List.of())

@@ -232,6 +232,40 @@ try {
 
   # Execute the production track loop and verdict with disposable tracks.
   $runner = [scriptblock]::Create((Get-Content "$PSScriptRoot/run-tests.ps1" -Raw)).Ast
+  # Exercise the real runner normalization and Web3 classpath construction with
+  # a relative runtime directory, then change CWD exactly as its setup child does.
+  # These tiny files establish path resolution only; no Java/ART is executed.
+  $normalize = @($runner.EndBlock.Statements | Where-Object {
+    $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$Dir'
+  })
+  $noDrive = @($runner.FindAll({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'NoDrive'
+  }, $false))
+  $bootClassPath = @($asts['54-web3.ps1'].FindAll({ param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$bcpWeb3'
+  }, $true))
+  if ($normalize.Count -ne 1 -or $noDrive.Count -ne 1 -or $bootClassPath.Count -ne 1) { throw 'Missing production runtime path construction' }
+  $runtimeFixture = Join-Path $temp 'runtime with spaces'
+  New-Item -ItemType Directory $runtimeFixture | Out-Null
+  foreach ($name in 'core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') {
+    Set-Content -LiteralPath (Join-Path $runtimeFixture "$name.jar") 'isolated path fixture, never loaded'
+  }
+  foreach ($inputPath in 'runtime with spaces', $runtimeFixture) {
+    & {
+      Push-Location $temp
+      try {
+        $Dir = $inputPath
+        . ([scriptblock]::Create($normalize[0].Extent.Text))
+        . ([scriptblock]::Create($noDrive[0].Extent.Text))
+        . ([scriptblock]::Create($bootClassPath[0].Extent.Text))
+        Set-Location -LiteralPath $Dir
+        foreach ($jar in $bcpWeb3 -split ':') {
+          if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) { throw "Web3 child CWD cannot resolve original boot jar: $jar" }
+        }
+      } finally { Pop-Location }
+    }
+  }
+  Write-Host 'PASS  production relative/absolute runtime paths retain all boot jars after child CWD changes'
   $loop = @($runner.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.ForEachStatementAst] -and $_.Condition.Extent.Text -eq '$testTracks' })
   if ($loop.Count -ne 1) { throw 'Production track loop not found' }
   $verdict = $runner.EndBlock.Statements[-1].Extent.Text

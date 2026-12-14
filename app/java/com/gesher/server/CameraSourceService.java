@@ -105,7 +105,7 @@ public final class CameraSourceService extends Binder {
             if (DocumentPicker.blockedAndroidDirectory(file)) {
                 throw new IOException("Android data/obb is not selectable");
             }
-            if (!WindowsHost.isLocalDocument(Zygote.windowsPath(file.getPath()))) {
+            if (!WindowsHost.isLocalDocument(DesktopFiles.windows(file))) {
                 throw new IOException("the selected file is not available locally");
             }
             return file;
@@ -113,7 +113,7 @@ public final class CameraSourceService extends Binder {
 
         @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
                 int frameHeight, int ownerPid, BooleanSupplier active) {
-            float[] result = WindowsHost.frameCameraImage(title, Zygote.windowsPath(file.getPath()),
+            float[] result = WindowsHost.frameCameraImage(title, DesktopFiles.windows(file),
                     frameWidth, frameHeight, ownerPid, active);
             if (result == null) return CameraImageSource.Framing.DEFAULT;
             if (result.length < 3) return null;
@@ -261,7 +261,10 @@ public final class CameraSourceService extends Binder {
     static boolean isImage(File file) {
         byte[] h = new byte[12];
         int n = 0;
-        try (InputStream in = new java.io.FileInputStream(file)) {
+        try (InputStream in = DesktopFiles.enabled()
+                ? new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.adoptFd(
+                        DesktopFiles.open(file, ParcelFileDescriptor.MODE_READ_ONLY)))
+                : new java.io.FileInputStream(file)) {
             int r;
             while (n < h.length && (r = in.read(h, n, h.length - n)) > 0) n += r;
         } catch (IOException e) {
@@ -296,6 +299,8 @@ public final class CameraSourceService extends Binder {
         try {
             Answer answer = answer(pid, uid, cameraId, physical, frameWidth, frameHeight);
             ParcelFileDescriptor image = answer.image == null ? null
+                    : DesktopFiles.enabled() ? ParcelFileDescriptor.adoptFd(
+                            DesktopFiles.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY))
                     : ParcelFileDescriptor.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY);
             reply.writeNoException();
             reply.writeInt(answer.kind);

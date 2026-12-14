@@ -70,6 +70,11 @@ class QueryPool {
   static DWORD WINAPI ThreadEntry(void* self);
   void Worker(size_t slot);
   void PruneLocked();
+  void DrainPruneRequests();
+  struct PruneOnExit {
+    QueryPool* pool;
+    ~PruneOnExit() { pool->DrainPruneRequests(); }
+  };
   bool JoinThreads(Clock::time_point deadline);
   Execute execute_;
   Spawn spawn_;
@@ -80,6 +85,7 @@ class QueryPool {
   std::array<std::shared_ptr<Query>, kWorkers> active_{};
   std::deque<std::shared_ptr<Query>> queue_;
   std::atomic<size_t> next_worker_{0};
+  std::atomic<bool> prune_requested_{false};
   uint64_t next_token_ = 1;
   bool started_ = false, accepting_ = false, stopping_ = false;
 };

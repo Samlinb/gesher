@@ -87,7 +87,8 @@ jobs:
           for target in ('native3_lock_command_worker', 'native3_lock_duplicate_test', 'binderd'):
               names = re.findall(r'^\s*Name:\s*(\S+)', Path(f'fixture/{target}.imports.txt').read_text(), re.MULTILINE)
               assert names, ('Missing actual PE imports', target)
-              assert not (set(name.casefold() for name in names) - allowed), (target, names)
+              target_allowed = allowed | ({'fwpuclnt.dll'} if target == 'binderd' else set())
+              assert not (set(name.casefold() for name in names) - target_allowed), (target, names)
               print('VERIFIED_COMMAND_IMPORTS ' + target + ': ' + ', '.join(names))
       - name: Record exact source, syscall reference and executable bytes
         shell: python

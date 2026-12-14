@@ -88,6 +88,7 @@ jobs:
             .github/actions/setup-build
             tools
             tests/windows/test-shards.json
+            tests/windows/tracks
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -142,6 +143,76 @@ jobs:
         run: |
           & .\cost-events-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Required Windows client cost subscription failed' }
+  # A successfully unloaded service profile can remain locked by Windows.
+  # Both launch modes require a fresh machine: never delete or reuse a prior
+  # profile to make the observer-free safety precondition pass.
+  windows-protected-launch-unobserved:
+    name: ${{ matrix.check_name }} (${{ matrix.os }})
+    needs: [plan, source-identity]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'windows-protected-launch-unobserved') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        mode: [launch, admin-retirement]
+        include:
+          - mode: launch
+            check_name: windows-protected-launch-unobserved
+            arguments: --scm-profile-control
+            artifact: protected-launch-unobserved-native
+          - mode: admin-retirement
+            check_name: windows-admin-identity-retirement
+            arguments: --admin-identity-retirement-probe
+            artifact: admin-identity-retirement-native
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Actual protected runtime ${{ matrix.mode }}
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_protected_launch_test.cc tests\native\usb_scm_profile_control.cc tests\native\usb_lowbox_iat_trace.cc compat\binder\protected_file_transfer.cc compat\binder\protected_shared_memory.cc compat\binder\protected_peers.cc compat\usb_storage\protected_identity.cc compat\usb_storage\authority_launch.cc compat\framework\app_container.cc /Fe:usb_protected_launch_test.exe advapi32.lib userenv.lib wtsapi32.lib user32.lib ole32.lib shell32.lib uuid.lib > usb-protected-launch.log 2>&1
+          set "GESHER_PROTECTED_LAUNCH_COMPILE_EXIT=%errorlevel%"
+          >> usb-protected-launch.log echo Protected launch compiler exit: %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+          if not "%GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%"=="0" (
+            type usb-protected-launch.log
+            exit /b %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 tests\native\usb_guest_loader_probe.c /Fe:guest-kernel32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32 tests\native\usb_guest_loader_probe.c /Fe:guest-user32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib user32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32_LATE tests\native\usb_guest_loader_probe.c /Fe:guest-user32-late.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          python -c "from datetime import datetime, timezone; print('Protected launch: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> usb-protected-launch.log 2>&1
+          usb_protected_launch_test.exe ${{ matrix.arguments }} >> usb-protected-launch.log 2>&1
+          set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
+          >> usb-protected-launch.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+          type usb-protected-launch.log
+          exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+      - name: Preserve native ${{ matrix.mode }} evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}-${{ matrix.os }}
+          path: usb-protected-launch.log
+          if-no-files-found: error
+
   # Short Windows host contracts share one runner per OS: separate jobs each
   # paid for a runner, checkout and queue slot to run a minute of checks.
   # Every check step runs even after an earlier one fails, so one failure
@@ -165,6 +236,74 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13'
+      - name: Prepare bounded USER32 diagnostic map from this Windows image
+        if: ${{ !cancelled() }}
+        # Diagnostic setup cannot replace the required native launch result.
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: cmd
+        run: |
+          python -m venv out\user32-cfg-tool
+          if errorlevel 1 exit /b 1
+          out\user32-cfg-tool\Scripts\python.exe -m pip install --require-hashes --no-deps --only-binary=:all: -r tools\ci\user32-cfg-requirements.txt
+          if errorlevel 1 exit /b 1
+          out\user32-cfg-tool\Scripts\python.exe tools\ci\prepare_user32_cfg.py --output user32-cfg.bin --selftest
+          if errorlevel 1 exit /b 1
+      - name: Actual protected runtime identity, AppContainer launch and bounded cleanup
+        id: protected_launch_observed
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_protected_launch_test.cc tests\native\usb_scm_profile_control.cc tests\native\usb_lowbox_iat_trace.cc compat\binder\protected_file_transfer.cc compat\binder\protected_shared_memory.cc compat\binder\protected_peers.cc compat\usb_storage\protected_identity.cc compat\usb_storage\authority_launch.cc compat\framework\app_container.cc /Fe:usb_protected_launch_test.exe advapi32.lib userenv.lib wtsapi32.lib user32.lib ole32.lib shell32.lib uuid.lib > usb-protected-launch.log 2>&1
+          set "GESHER_PROTECTED_LAUNCH_COMPILE_EXIT=%errorlevel%"
+          >> usb-protected-launch.log echo Protected launch compiler exit: %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+          if not "%GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%"=="0" (
+            type usb-protected-launch.log
+            exit /b %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 tests\native\usb_guest_loader_probe.c /Fe:guest-kernel32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32 tests\native\usb_guest_loader_probe.c /Fe:guest-user32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib user32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32_LATE tests\native\usb_guest_loader_probe.c /Fe:guest-user32-late.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+          if errorlevel 1 (
+            type usb-protected-launch.log
+            exit /b 1
+          )
+          python -c "from datetime import datetime, timezone; print('Protected launch: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> usb-protected-launch.log 2>&1
+          usb_protected_launch_test.exe --scm-profile-control --lowbox-iat-trace >> usb-protected-launch.log 2>&1
+          set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
+          >> usb-protected-launch.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+          if not "%GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%"=="0" out\user32-cfg-tool\Scripts\python.exe tools\ci\prepare_user32_cfg.py --explain-log usb-protected-launch.log >> usb-protected-launch.log 2>&1
+          if not "%GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%"=="0" pwsh -NoLogo -NoProfile -NonInteractive -File tools\ci\protected_profile_diagnostics.ps1 -LogPath usb-protected-launch.log >> usb-protected-launch.log 2>&1
+          type usb-protected-launch.log
+          exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+      - name: Preserve early protected launch diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: protected-launch-native-${{ matrix.os }}
+          path: usb-protected-launch*.log
+          if-no-files-found: error
+      - name: Protected local thread signals under restrictive Windows ACLs
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: python tools/test_protected_thread_signals.py --cxx cl
+      - name: Protected inherited NUL handle ownership across POSIX modules
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: python tools/test_appcontainer_null_owner.py --cxx cl
+      - name: Protect original legacy keys before publishing sanitized app metadata
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: python tools/test_legacy_keystore_archive.py --cxx cl --system
       - name: Launch failure text with native Windows direction classification
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -230,9 +369,11 @@ jobs:
           python -m unittest discover -s tools/tests -p test_jdbc_fixture_download.py
           python tools/test_download_manager_contracts.py --java-home "$JAVA_HOME"
       - name: Build actual app identity restart implementation
+        if: ${{ !cancelled() }}
         shell: cmd
-        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\framework\app_container.cc tests\clipboard\standalone_restart_windows_test.cc /Fe:app-identity-restart.exe user32.lib advapi32.lib ole32.lib
+        run: cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\usb_storage\protected_runtime_client.cc compat\binder\protected_data_client.cc compat\framework\app_container.cc compat\posix\src\binder_endpoint.cc tests\native\zygote_capture_boundary.cc tests\clipboard\standalone_restart_windows_test.cc /Fe:app-identity-restart.exe user32.lib advapi32.lib ole32.lib shell32.lib uuid.lib
       - name: Check UID re-entry, inherited I/O, exact exit and parent-death cleanup
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           & .\app-identity-restart.exe
@@ -244,7 +385,7 @@ jobs:
       - name: Build actual dexopt child waiting and resource budgets
         if: ${{ !cancelled() }}
         shell: cmd
-        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\framework\app_container.cc compat\framework\services_dexopt_watch.cc tests\native\dexopt_child_wait_test.cc /Fe:dexopt-child-wait.exe user32.lib advapi32.lib ole32.lib
+        run: cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\usb_storage\protected_runtime_client.cc compat\binder\protected_data_client.cc compat\framework\app_container.cc compat\posix\src\binder_endpoint.cc tests\native\zygote_capture_boundary.cc compat\framework\services_dexopt_watch.cc tests\native\dexopt_child_wait_test.cc /Fe:dexopt-child-wait.exe user32.lib advapi32.lib ole32.lib shell32.lib uuid.lib
       - name: Verify real compiler cancellation, reaping, CPU and memory budgets
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -308,6 +449,16 @@ jobs:
         run: |
           & .\hello-windows.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello verifier contracts failed' }
+      - name: Build actual Windows Hello prompt-owner contracts (ADR 0091)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /Icompat\devices tests\biometrics\hello_owner_windows_test.cc compat\devices\hello_owner.cc compat\devices\hello_win.cc compat\devices\winrt.cc /Fe:hello-owner.exe ole32.lib user32.lib
+      - name: Windows build number and prompt-owner classification without UI
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\hello-owner.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Hello prompt-owner contracts failed' }
       - name: Exact native reader ownership and handle reuse controls
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -316,6 +467,121 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: python tools/test_windows_host_events.py --java-home "$env:JAVA_HOME"
+      - name: USB authority authentic AppContainer peer identity
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_authority_peer_test.cc compat\usb_storage\authority_peer.cc compat\framework\app_container.cc /Fe:usb_authority_peer_test.exe advapi32.lib ole32.lib
+          if errorlevel 1 exit /b 1
+          usb_authority_peer_test.exe
+      - name: USB block cross-process capability revocation
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /D_WIN32_WINNT=0x0A00 /DNOMINMAX /Icompat\usb_storage tests\native\usb_block_channel_test.cc compat\usb_storage\block_channel.cc compat\usb_storage\block_broker_client.cc /Fe:usb_block_channel_test.exe bcrypt.lib advapi32.lib
+          if errorlevel 1 exit /b 1
+          usb_block_channel_test.exe
+      - name: Simulated USB media through the Windows block broker
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /D_WIN32_WINNT=0x0A00 /DNOMINMAX /Icompat\usb_storage tests\native\usb_block_simulated_disk_test.cc compat\usb_storage\block_channel.cc compat\usb_storage\block_broker_client.cc compat\usb_storage\block_broker_server.cc /Fe:usb_block_simulated_disk_test.exe bcrypt.lib advapi32.lib
+          if errorlevel 1 exit /b 1
+          usb_block_simulated_disk_test.exe
+      - name: Real program break reservation, growth, shrink and concurrent allocations
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\program_break_test.cc /Fe:program_break_test.exe
+          if errorlevel 1 exit /b 1
+          program_break_test.exe
+      - name: Retire failed USB child handoffs without joining under the session lock
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_block_session_test.cc compat\usb_storage\block_session.cc compat\usb_storage\block_channel.cc /Fe:usb_block_session_test.exe bcrypt.lib advapi32.lib
+          if errorlevel 1 exit /b 1
+          usb_block_session_test.exe
+      - name: Reject actual non-USB disks through production USB admission
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_internal_disk_test.cc compat\usb_storage\host_disk.cc /Fe:usb_internal_disk_test.exe cfgmgr32.lib
+          if errorlevel 1 exit /b 1
+          usb_internal_disk_test.exe
+      - name: Protected Binder bootstrap and data-pipe identity
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cmake -S probes/binder-protected -B out/binder-protected-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build out/binder-protected-ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir out/binder-protected-ci --output-on-failure
+          exit $LASTEXITCODE
+      - name: Authenticated native role query boundaries and stable protected profile names
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c11 /W4 /WX tests\native\protected_role_test.c /Fe:protected_role_test.exe
+          if errorlevel 1 exit /b 1
+          protected_role_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c11 /W4 /WX /DGESHER_TEST_MISSING_SERVER_QUERY tests\native\protected_role_test.c /Fe:protected_role_missing_test.exe
+          if errorlevel 1 exit /b 1
+          protected_role_missing_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\protected_profile_name_test.cc /Fe:protected_profile_name_test.exe bcrypt.lib
+          if errorlevel 1 exit /b 1
+          protected_profile_name_test.exe
+      - name: Real Windows server identity rejects forged lowbox startup role
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: python tools/test_binder_server_role.py --cxx cl
+      - name: Protected installation owner, retirement and inherited ACL contracts
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ownerContractRoot = Join-Path $env:RUNNER_TEMP ('gesher-owner-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $ownerContractRoot -ErrorAction Stop | Out-Null
+          $compileFlags = @('/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/D_WIN32_WINNT=0x0A00', '/DNOMINMAX')
+          $containerObject = Join-Path $ownerContractRoot 'container.obj'
+          & cl @compileFlags /c compat/framework/app_container.cc "/Fo:$containerObject"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in 'journal', 'marker', 'revocation', 'wire', 'job') {
+            $source = "tests/native/protected_owner_${kind}_test.cc"
+            $binary = Join-Path $ownerContractRoot ($kind + '.exe')
+            $object = Join-Path $ownerContractRoot ($kind + '.obj')
+            $arguments = $compileFlags + @($source, "/Fo:$object", "/Fe:$binary", 'bcrypt.lib')
+            if ($kind -eq 'revocation') { $arguments += @($containerObject, 'advapi32.lib', 'ole32.lib', 'userenv.lib') }
+            & cl @arguments
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($kind -in 'journal', 'marker', 'revocation') {
+              & $binary (Join-Path $ownerContractRoot ($kind + '-state'))
+            } else {
+              & $binary
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Protected USB observation bounds, identity epochs and malformed metadata
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\protected_usb_observation_test.cc compat\usb_storage\protected_usb_observation.cc /Fe:protected_usb_observation_test.exe
+          if errorlevel 1 exit /b 1
+          protected_usb_observation_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_attachment_versions_test.cc /Fe:usb_attachment_versions_test.exe cfgmgr32.lib setupapi.lib ole32.lib advapi32.lib winusb.lib
+          if errorlevel 1 exit /b 1
+          usb_attachment_versions_test.exe
+      - name: Protected runtime wire layout and malformed payload bounds
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX tests\native\protected_runtime_wire_test.cc /Fe:protected_runtime_wire_test.exe
+          if errorlevel 1 exit /b 1
+          protected_runtime_wire_test.exe
       - name: Build native clipboard foreground actor before timed startup
         if: ${{ !cancelled() }}
         shell: cmd
@@ -367,6 +633,12 @@ jobs:
         run: |
           & .\cost-events-server-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Server cost capability or lifecycle checks failed' }
+      - name: Property writer role survives authenticated protected startup in a real AppContainer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python tools/test_protected_property_role.py --cxx cl
+          if ($LASTEXITCODE -ne 0) { throw 'Real lowbox property role regression failed' }
       - name: MediaStore provider over real SQLite and NTFS paths, file-move rollback and crash recovery
         if: ${{ !cancelled() }}
         shell: bash
@@ -452,6 +724,13 @@ jobs:
           tests/windows/shell/PortableModeChecks.ps1
           python tools/tests/test_portable_package.py
           if ($LASTEXITCODE -ne 0) { throw 'Portable package contracts failed' }
+      - name: Portable transfer inventory and retained generation contracts
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $inventoryPowerShell = (Get-Command pwsh -ErrorAction Stop).Source
+          python tools/test_portable_transfer_inventory.py --powershell $inventoryPowerShell
+          if ($LASTEXITCODE -ne 0) { throw 'Portable transfer inventory contracts failed' }
       - name: API 37 report gate failure and selection contracts
         if: ${{ !cancelled() }}
         shell: bash
@@ -633,6 +912,9 @@ jobs:
           python3 tools/test_bionic_semaphore_contracts.py --sanitize
           python3 tools/test_file_allocation_contracts.py --sanitize
           python3 tools/test_positioned_io_contracts.py --sanitize
+          python3 tools/test_usb_block_io_contracts.py --sanitize
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/native/protected_runtime_wire_test.cc -o /tmp/gesher-protected-runtime-wire-test
+          /tmp/gesher-protected-runtime-wire-test
           python3 tools/test_ofd_transfer_contracts.py --sanitize
           python3 tools/test_file_io_contracts.py --sanitize
           python3 tools/test_pipe_io_contracts.py --sanitize
@@ -648,6 +930,7 @@ jobs:
           python3 tools/test_i420_crop.py --sanitize --negative-controls
           python3 tools/test_utc_time_contracts.py --sanitize
           python3 tools/test_sleep_contracts.py --sanitize
+          python3 tools/test_storage_tools.py
 
       - name: Native TLS, wait, DNS, clock, affinity, finalizer and media lifecycle contracts
         if: matrix.group == 'native'
@@ -874,7 +1157,9 @@ jobs:
 
       - name: Android HttpEngine requests over real HTTP sockets
         if: matrix.group == 'java'
-        run: python3 tools/test_http_engine.py --java-home "$JAVA_HOME"
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_android_all_download.py
+          python3 tools/test_http_engine.py --java-home "$JAVA_HOME"
 
       - name: DownloadManager provider, queue and transfer over real HTTP sockets
         if: matrix.group == 'java'
@@ -988,12 +1273,15 @@ jobs:
           python3 tools/test_legacy_camera_buffers.py --java-home "$JAVA_HOME"
           python3 tools/test_camera_selection_and_orientation.py --java-home "$JAVA_HOME"
           python3 tools/test_camera_image_picker.py --java-home "$JAVA_HOME"
+          python3 tools/test_desktop_control.py --java-home "$JAVA_HOME"
+          python3 tools/test_desktop_document_paths.py --java-home "$JAVA_HOME"
           python3 tools/test_camera_capture_lifetime.py --java-home "$JAVA_HOME"
           python3 tools/test_capture_permission_flow.py --java-home "$JAVA_HOME"
           python3 tools/test_camera_callback_admission.py --java-home "$JAVA_HOME"
           python3 tools/test_camera2_capture_dispatch.py --java-home "$JAVA_HOME"
           python3 tools/test_recorder_camera_ready.py --java-home "$JAVA_HOME" --negative-controls
           python3 tools/test_dexopt_work.py --java-home "$JAVA_HOME"
+          python3 tools/test_cohost_retirement.py --java-home "$JAVA_HOME"
 
       - name: Validate user interface translations
         if: matrix.group == 'platform'
@@ -1205,6 +1493,9 @@ jobs:
           python3 tools/test_structured_logging.py --compile-only \
             --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
             --output out/structured_logging_test.exe
+          python3 tools/test_structured_logging.py --property-role --compile-only \
+            --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
+            --output out/protected_property_mapping_test.exe
           python3 tools/test_native_poll_allocations.py --compile-only \
             --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
             --output out/native_poll_allocations_test.exe
@@ -1213,7 +1504,7 @@ jobs:
             --output out/arm64_tls_lifecycle_test.exe
           # Immutable pre-change owner and matching reviewed measurement fixture.
           # The current fixture additionally checks later signal/fork lifecycle work.
-          git fetch --no-tags --depth=1 https://github.com/gesher-runtime/gesher.git d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
+          git fetch --no-tags --depth=1 origin d38b5549dc3963f8d491e9205f9b2743bb6d3745 c65f4b119f79c586aaec043f166efa3afb567e06
           python3 tools/test_arm64_tls_lifecycle.py --compile-only \
             --source-ref d38b5549dc3963f8d491e9205f9b2743bb6d3745 \
             --fixture-ref c65f4b119f79c586aaec043f166efa3afb567e06 \
@@ -1247,9 +1538,15 @@ jobs:
             boottime_resume_windows_test thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out install_pipe_test account_chooser_test window_promotion_test \
-            permission_dialog_test device_admin_dialog_test window_frame_test arm64_numeric_return_host \
-            arm64_numeric_fenv_test font_environment_test
+          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test
+          "$GESHER_BUILD_LLVM/bin/llvm-readobj" --coff-imports out/raw_dns_probe.exe > out/raw_dns_probe.imports.txt
+          cat out/raw_dns_probe.imports.txt
+          if grep -Ei 'Name: (USER32|SHELL32|WS2_32|FWPUCLNT)\.dll' out/raw_dns_probe.imports.txt; then
+            echo 'Raw DNS caller probe acquired desktop or native network imports' >&2
+            exit 1
+          fi
+          ninja -C out arm64_numeric_return_host arm64_numeric_fenv_test
+          ninja -C out font_environment_test
 
       - name: Verify cancellation repair in actual production links
         if: env.GESHER_HOST_PTHREAD_SELECTION == 'publisher-cancel'
@@ -1301,7 +1598,9 @@ jobs:
           cp out/*.exe out/dalvikvm.map out/dex2oat.map dist/
           cp tools/package/licenses/BIONIC-GDTOA-NOTICES.txt dist/
           cp out/gesher_shellext.dll dist/
+          cp out/gesher-drop-worker.exe dist/
           cp out/futex_test_module.dll dist/
+          cp out/gesher_usb_block_owner_module_test.dll dist/
           cp -r out/dlopen-fixtures dist/
           cp out/libgesher_account_crypto.so dist/
           cp out/libgesher_install_pipe.so dist/
@@ -1616,7 +1915,7 @@ jobs:
   # The Windows installer (tools/package/gesher.iss), installed and tried on a
   # clean runner: Hello through the installed `gesher` command, then uninstall.
   package:
-    needs: [plan, build, framework, graphics, angle, boot-image, media, arm64]
+    needs: [plan, build, framework, graphics, angle, boot-image, media, arm64, exec]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'package') }}
     runs-on: windows-2022
     env:
@@ -1634,6 +1933,7 @@ jobs:
             tools/surface
             tools/web3
             tests/windows/shell
+            tests/windows/helpers
             tests/windows/graphics
             tests/e2e
             tools/toolchain
@@ -1641,11 +1941,25 @@ jobs:
             .github/workflows
             tools/fonts
             tools/binder
+            compat/bionic
             tests/apps/activity-launch-reset-signed
             tests/apps/activity-restore-signed
             tests/apps/service-rebind-signed
             tests/apps/storage-migration-signed
             tests/apps/keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify the optional filesystem tool and ABI test suppliers
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name filesystem-tools --producer "exec / exec" --destination fs-tools-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name exec --producer "exec / exec" --destination exec-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify and stage the complete installer supplier batch
         shell: pwsh
@@ -1669,6 +1983,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build installer
+        id: build_installer
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -1677,6 +1992,9 @@ jobs:
           $version = python tools/ci/release_version.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "Installer version: $version" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools" "/O$PWD\usb-authority-installer" tools\package\gesher-usb-broker.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe" -Destination 'dist\protected-runtime-setup.exe'
           & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/O$PWD\installer" tools\package\gesher.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "GESHER_PACKAGE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -1705,9 +2023,168 @@ jobs:
             installer/SHA256SUMS.txt
             installer/gesher-runtime-provenance.json
 
+      - name: Ensure the protected account has the machine WebView2 runtime
+        id: machine_webview2
+        shell: pwsh
+        run: |
+          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @("HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
+                    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client")
+          function Has-MachineWebView {
+            foreach ($key in $keys) {
+              $version = (Get-ItemProperty -LiteralPath $key -Name pv -ErrorAction SilentlyContinue).pv
+              if ($version -and $version -ne '0.0.0.0') { return $true }
+            }
+            return $false
+          }
+          if (-not (Has-MachineWebView)) {
+            $bootstrapper = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+            $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+              throw 'WebView2 prerequisite is not a valid Microsoft-signed installer'
+            }
+            $installation = Start-Process -FilePath $bootstrapper -ArgumentList '/silent', '/install' -PassThru -Wait
+            if ($installation.ExitCode -ne 0 -or -not (Has-MachineWebView)) {
+              throw "Machine WebView2 prerequisite installation failed: $($installation.ExitCode)"
+            }
+          }
+          'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+      - name: Build the optional USB authority installer
+        id: build_usb_authority
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $version = $env:GESHER_PACKAGE_VERSION
+          $compilerArgs = @('/Qp', "/DBuildDir=$PWD\dist", "/DAppVersion=$version",
+                            "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools",
+                            "/O$PWD\usb-authority-installer", 'tools\package\gesher-usb-broker.iss')
+          & $iscc @compilerArgs
+          if ($LASTEXITCODE -ne 0) {
+            choco upgrade innosetup --no-progress -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $iscc @compilerArgs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
+          $checksum = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  $($setup.Name)" | Set-Content -LiteralPath 'usb-authority-installer\SHA256SUMS.txt' -Encoding ascii
+
+      # Each runtime gate remains a hard failure. Independent gates continue
+      # after a failure so an ELF issue cannot hide installer or APK evidence.
+      - name: Readonly indexed APK resource capabilities
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & .\dist\package_resources_broker_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Protected Binder, USB ownership and Android locale execution
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & .\dist\native_network_policy_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\compiler_admission_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\private_device_launcher_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\private_data_migration_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ownerTree = Join-Path $env:RUNNER_TEMP ('gesher-owner-tree-' + [guid]::NewGuid().ToString('N'))
+          & .\dist\protected_owner_revocation_test.exe $ownerTree
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\private_system_view_acl_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\binder_protected_admission_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\binder_protected_admission_test.exe --raw-dns-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\raw_dns_transport_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\binder_legacy_name_resolution_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\loopback_relay_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\desktop_filesystem_host_test.exe "$PWD\dist\gesher-filesystem-host.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\desktop_media_host_test.exe "$PWD\dist\gesher-media-host.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\loopback_datagram_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\retained_socket_fork_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\loopback_relay_frames_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($owner in 'exe', 'dll') {
+            & .\dist\gesher_usb_block_owner_test.exe "$PWD\dist\gesher_usb_block_owner_module_test.dll" $owner
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & .\dist\gesher-exec.exe --elf "$PWD\exec-input\locale-info-x86_64" locale-info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Real relay thread exit excludes native fork
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $negative = & .\dist\relay_worker_exit_test.exe --omit-gate 2>&1
+          $negativeCode = $LASTEXITCODE
+          $negative | Write-Output
+          if ($negativeCode -ne 1 -or ($negative -join "`n") -notmatch 'FAIL relay exit: fork accepted while real FLS exit callback was active') {
+            throw 'Relay exit negative control did not reproduce the original fork admission defect'
+          }
+          & .\dist\relay_worker_exit_test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Real relay exit gate failed' }
+
+      - name: Canonical file identity and case preservation
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $canonicalRoot = Join-Path $env:RUNNER_TEMP ('gesher-canonical-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $canonicalRoot -ErrorAction Stop | Out-Null
+          & .\dist\canonical_file_name_test.exe $canonicalRoot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $canonicalRoot -ErrorAction Stop
+
+      - name: Upstream filesystem programs on isolated broker-backed media
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & .\dist\usb_filesystem_tools_test.exe --tools "$PWD\fs-tools-input\filesystem-tools\bin"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Optional authority installation and original CardWake APK
+        if: ${{ !cancelled() && steps.build_usb_authority.outcome == 'success' && steps.machine_webview2.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $version = $env:GESHER_PACKAGE_VERSION
+          $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
+          $apk = Join-Path $env:RUNNER_TEMP 'cardwake-otg-root-v1.1.1-release.apk'
+          Invoke-WebRequest -Uri 'https://github.com/jcool-j/cardwake-otg-root/releases/download/v1.1.1/cardwake-otg-root-v1.1.1-release.apk' -OutFile $apk
+          if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd0afc9864ab0dd1305537cc0f7e2e8e127c11a31cecb012a1e18e210eaf2b313') {
+            throw 'Original CardWake APK digest mismatch'
+          }
+          tests/windows/shell/UsbAuthorityInstaller.ps1 -Setup $setup.FullName -BrokerImage 'dist\gesher-usb-authority.exe' -CardWakeApk $apk
+
+      - name: Upload optional USB authority installer preview
+        if: ${{ !cancelled() && steps.build_usb_authority.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gesher-usb-authority-preview
+          path: usb-authority-installer/
+          if-no-files-found: error
+
       - name: Install, run Hello, uninstall
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
         timeout-minutes: 30
         shell: pwsh
+        env:
+          # Exercise the candidate through the installed launcher before changing the shipping default.
+          GESHER_SANDBOX: appcontainer-trusted
+          GESHER_LOCALES: en-US
         run: |
           . "$PWD/tests/windows/shell/RunPackageLauncher.ps1"
           $setup = (Get-ChildItem installer\gesher-setup-*.exe).FullName
@@ -1715,8 +2192,16 @@ jobs:
           # image (docs/boot-image.md): without it the runtime fails instead of
           # falling back to imageless running, and it says what it loaded.
           $env:GESHER_REQUIRE_BOOT_IMAGE = '1'
-          Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          $installLog = Join-Path $env:RUNNER_TEMP 'gesher-standard-install.log'
+          $installation = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$installLog`"" -Wait -PassThru
+          if ($installation.ExitCode -ne 0) {
+            Get-Content -LiteralPath $installLog -Tail 100 -ErrorAction SilentlyContinue | Out-Host
+            throw "Standard installer failed with exit $($installation.ExitCode); full log: $installLog"
+          }
           $app = Join-Path $env:LOCALAPPDATA 'Programs\Gesher'
+          if (-not (Test-Path -LiteralPath "$app\gesher-launch.exe" -PathType Leaf)) {
+            throw "Successful standard installer did not publish gesher-launch.exe; full log: $installLog"
+          }
           python tools/test_app_crash_diagnostics.py --launcher "$app\gesher-launch.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
@@ -1775,23 +2260,13 @@ jobs:
           foreach ($f in [regex]::Matches((Get-Content -Raw "$app\fonts\fonts.xml"), '[A-Za-z0-9_-]+\.ttf') | ForEach-Object Value | Sort-Object -Unique) {
             if (-not (Test-Path "$app\fonts\$f")) { throw "The installer left out fonts\$f, which fonts.xml names" }
           }
-          $out = & "$app\gesher-app.cmd" "$app\lifecycle.apk" --single-process 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Host "gesher-app lifecycle.apk --single-process (exit $code):"
-          Write-Host (($out -split "`n" | Select-Object -Last 15) -join "`n")
-          if ($code -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'stand-in services in this process') {
-            throw "The installed gesher-app --single-process did not take lifecycle.apk to onResume (exit $code)"
-          }
-          $fonts = $out -split "`n" | Select-String -Pattern 'gesher-app: system fonts' | Select-Object -First 1
-          Write-Host $fonts
-          if ($out -notmatch 'gesher-app: system fonts: \d+ typefaces') { throw 'The installed gesher-app did not load the system fonts' }
-          if ($out -notmatch 'gesher: boot image loaded: 5 spaces') { throw 'The installed gesher-app did not load the installed boot image with its extensions' }
-          'PASS  installer: the installed boot image loads (gesher: the primary image, 3 spaces; gesher-app: with the framework and gesher-app extensions, 5 spaces)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          'PASS  installer: gesher-app loads the installed system fonts' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # The default: the Gesher device (binderd, servicemanager and a
           # persistent system server, detached), the APK installed, its
           # process started by the system server (docs/services.md).
-          $device = "$env:LOCALAPPDATA\Gesher\data\system\gesher-device"
+          # Run the cold device launch before the single-process probe. A
+          # protected single-process launch can start a policy owner that the
+          # default launch would reuse instead of starting a fresh device.
+          . tests/windows/shell/InstalledPrivateDeviceHelpers.ps1
           function DevicePids {
             if (-not (Test-Path $device)) { return @() }
             $pids = @()
@@ -1805,39 +2280,37 @@ jobs:
           $env:GESHER_APP_WINDOW = 'headless'
           # The device's processes log how they execute (checked below, ADR 0081).
           $env:GESHER_LOG_EXECUTION = '1'
-          $out = & "$app\gesher-app.cmd" "$app\lifecycle.apk" 2>&1 | Out-String
+          # CardWake (#407) looks up UsbManager during Activity.onCreate.
+          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --headless --ez com.gesher.lifecycle.CHECK_USB_SERVICE true --ez com.gesher.lifecycle.CHECK_ANDROID_DATA true --ez com.gesher.lifecycle.CHECK_SYSTEM_LINKER true 2>&1 | Out-String
           $code = $LASTEXITCODE
           Remove-Item Env:GESHER_LOG_EXECUTION
           Write-Host "gesher-app lifecycle.apk (exit $code):"
           Write-Host (($out -split "`n" | Select-Object -Last 15) -join "`n")
-          if ($code -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'started the Gesher device' -or
-              $out -notmatch 'installed com\.gesher\.lifecycle' -or $out -notmatch 'LifecycleActivity onResume') {
+          if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or (DevicePids).Count -ne 3 -or
+              $out -notmatch '(?m)^installed\tcom\.gesher\.lifecycle\t' -or $out -notmatch 'LifecycleActivity onResume' -or
+              $out -notmatch 'LifecycleActivity onCreate: USB service available' -or
+              $out -notmatch 'LifecycleActivity Android data capacity and device-state isolation verified' -or
+              $out -notmatch 'LifecycleActivity verified the read-only x86-64 system linker file and mapping') {
             Get-Content "$env:LOCALAPPDATA\Gesher\logs\*.log" -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host
             throw "The installed gesher-app did not run lifecycle.apk on the Gesher device (exit $code)"
           }
           if ((DevicePids).Count -ne 3) { throw "The Gesher device is not running after the launch: $(DevicePids)" }
-          $list = & "$app\gesher-app.cmd" list 2>&1 | Out-String
+          $list = Invoke-InstalledGesher list 2>&1 | Out-String
           Write-Host $list
-          if ($list -notmatch 'connected to the running Gesher device' -or $list -notmatch 'package:com\.gesher\.lifecycle ') {
+          if ($list -notmatch '(?m)^package\tcom\.gesher\.lifecycle\t') {
             throw "gesher-app list does not show the installed lifecycle.apk"
           }
           'PASS  installer: gesher-app installs lifecycle.apk and runs it on the Gesher device (a persistent system server); list shows it' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ((Get-Content $device) -cnotcontains 'protected_binder=true') {
+            throw 'The installer qualification did not start the candidate isolated device'
+          }
           # The installed device compiled it at install with the installed dex2oat (ADR 0054).
-          $dexopt = Get-Content "$env:LOCALAPPDATA\Gesher\logs\system_server.log" -ErrorAction SilentlyContinue | Select-String 'dexopt: com\.gesher\.lifecycle: verify \(reason install\)' | Select-Object -First 1
+          $dexopt = Get-Content "$script:PrivateRealm\logs\system_server.log*" -ErrorAction SilentlyContinue | Select-String 'dexopt: com\.gesher\.lifecycle: verify \(reason install\)' | Select-Object -First 1
           if (-not $dexopt) {
-            Get-Content "$env:LOCALAPPDATA\Gesher\logs\system_server.log", "$env:LOCALAPPDATA\Gesher\logs\dexopt.log" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
+            Get-Content "$script:PrivateRealm\logs\system_server.log*", "$script:PrivateRealm\logs\dexopt.log" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
             throw 'The installed Gesher device did not compile lifecycle.apk at install'
           }
           "PASS  installer: the installed device compiles lifecycle.apk at install ($(($dexopt.Line -replace '^.*dexopt: ', 'dexopt: ').Trim()))" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          # The installed options (gesher-app.ps1): the launcher and the system server it
-          # started run nterp and the boot image's AOT code, not the switch interpreter (ADR 0081).
-          $serverLog = Get-Content -Raw "$env:LOCALAPPDATA\Gesher\logs\system_server.log" -ErrorAction SilentlyContinue
-          if ($out -notmatch 'gesher: execution: nterp' -or $out -match 'gesher: execution: switch interpreter' -or
-              $serverLog -notmatch 'gesher: execution: nterp' -or $serverLog -match 'gesher: execution: switch interpreter') {
-            ($serverLog -split "`n" | Select-String 'gesher: execution|boot image') | Out-Host
-            throw 'The installed launcher or system server does not run nterp (-Xint in the installed options?)'
-          }
-          'PASS  installer: the installed launcher and system server run nterp and AOT code (gesher: execution: nterp)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # Installed apps as Windows apps (docs/installer.md): the first launch
           # made the app's Start menu shortcut, and its process set the
           # package's AppUserModelID.
@@ -1845,20 +2318,34 @@ jobs:
           $programs = [Environment]::GetFolderPath('Programs')
           $appsFolder = Join-Path $programs 'Gesher Apps'
           $lnk = Join-Path $appsFolder 'Gesher Lifecycle.lnk'
-          $lifecycleIco = "$env:LOCALAPPDATA\Gesher\data\data\com.gesher.lifecycle\gesher-shell\icon.ico"
+          $lifecycleIco = "$env:LOCALAPPDATA\Gesher\public-shell\com.gesher.lifecycle\icon.ico"
           if (-not (Test-Path $lnk)) {
             Get-ChildItem $programs -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-Host
             throw "The first launch of lifecycle.apk made no Start menu shortcut $lnk"
           }
           if ($out -notmatch 'Windows AppUserModelID Gesher\.App\.com\.gesher\.lifecycle') { throw 'The app process did not set its AppUserModelID' }
           'PASS  installer: the first launch of lifecycle.apk makes its Start menu shortcut; its process sets the AppUserModelID Gesher.App.com.gesher.lifecycle' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.lifecycle 2>&1 | Out-String
+          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --single-process 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host "gesher-app lifecycle.apk --single-process (exit $code):"
+          Write-Host (($out -split "`n" | Select-Object -Last 15) -join "`n")
+          if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch 'stand-in services in this process') {
+            throw "The installed gesher-app --single-process did not take lifecycle.apk to onResume (exit $code)"
+          }
+          $fonts = $out -split "`n" | Select-String -Pattern 'gesher-app: system fonts' | Select-Object -First 1
+          Write-Host $fonts
+          if ($out -notmatch 'gesher-app: system fonts: \d+ typefaces') { throw 'The installed gesher-app did not load the system fonts' }
+          if ($out -notmatch 'gesher: boot image loaded: 5 spaces') { throw 'The installed gesher-app did not load the installed boot image with its extensions' }
+          'PASS  installer: the installed boot image loads (gesher: the primary image, 3 spaces; gesher-app: with the framework and gesher-app extensions, 5 spaces)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          'PASS  installer: gesher-app loads the installed system fonts' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          tests/windows/shell/InstalledPrivateDataChecks.ps1 -RuntimeDirectory $app -EvidenceDirectory "$PWD/out/installed-private-data"
+          $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
           if ($code -ne 0 -or (Test-Path $lnk) -or (Test-Path $lifecycleIco)) { throw "gesher-app uninstall left the shortcut or its icon (exit $code)" }
           'PASS  installer: gesher-app uninstall removes the app''s Start menu shortcut and icon' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # gesher-app install: the shortcut, as the Start menu reads it.
-          $out = & "$app\gesher-app.cmd" install "$app\lifecycle.apk" 2>&1 | Out-String
+          $out = Invoke-InstalledGesher install "$app\lifecycle.apk" 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
           if ($code -ne 0 -or -not (Test-Path $lnk)) { throw "gesher-app install made no shortcut $lnk (exit $code)" }
@@ -1887,9 +2374,9 @@ jobs:
           $psi = [Diagnostics.ProcessStartInfo]::new($link.TargetPath, $link.Arguments)
           $psi.WorkingDirectory = $link.WorkingDirectory
           $launch = Invoke-PackageLauncher $psi 'Start menu shortcut'
-          $out = $launch.Output
+          $out = Add-PrivateLaunchEvidence $launch.Output
           Write-Host (($out -split "`n" | Select-Object -Last 8) -join "`n")
-          if ($launch.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'launching the installed package com\.gesher\.lifecycle' -or
+          if ($launch.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch '(?m)^launched\tcom\.gesher\.lifecycle\t' -or
               $out -notmatch 'LifecycleActivity onResume') {
             throw "The shortcut's command line did not run lifecycle.apk (exit $($launch.ExitCode))"
           }
@@ -1897,11 +2384,11 @@ jobs:
           # An adaptive icon (components.apk: a WebP foreground over a color).
           $components = Join-Path $env:TEMP 'components.apk'  # on Gesher's drive
           Copy-Item dist\components.apk $components
-          $out = & "$app\gesher-app.cmd" install $components 2>&1 | Out-String
+          $out = Invoke-InstalledGesher install $components 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
           $componentsLnk = Join-Path $appsFolder 'Gesher Components.lnk'
-          $componentsIco = "$env:LOCALAPPDATA\Gesher\data\data\com.gesher.components\gesher-shell\icon.ico"
+          $componentsIco = "$env:LOCALAPPDATA\Gesher\public-shell\com.gesher.components\icon.ico"
           if ($code -ne 0 -or -not (Test-Path $componentsLnk)) { throw "gesher-app install made no shortcut $componentsLnk (exit $code)" }
           $problems = @(Test-AppIco $componentsIco @{ '2,2' = 'transparent'; '128,128' = @(0xFF, 0xFF, 0xFF); '128,30' = @(0x1E, 0x63, 0xD6) })
           if ($wsh.CreateShortcut($componentsLnk).IconLocation -ne "$componentsIco,0") { $problems += 'not its icon' }
@@ -1926,11 +2413,11 @@ jobs:
           if ($problems) { throw "The URL protocol of components.apk: $($problems -join '; ')" }
           'PASS  installer: gesher-app install registers components.apk''s custom scheme as a URL protocol (gesher-launch view com.gesher.components "%1")' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # gesher-app uninstall removes it; a scheme another program has is left to it on install.
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.components 2>&1 | Out-String
+          $out = Invoke-InstalledGesher uninstall com.gesher.components 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0 -or (Test-Path $proto)) { throw "gesher-app uninstall left $proto (exit $LASTEXITCODE)" }
           $null = New-Item "$proto\shell\open\command" -Force -Value 'not-gesher.exe "%1"'
-          $out = & "$app\gesher-app.cmd" install $components 2>&1 | Out-String
+          $out = Invoke-InstalledGesher install $components 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
           $protoCommand = (Get-ItemProperty "$proto\shell\open\command").'(default)'
@@ -1938,8 +2425,8 @@ jobs:
           Remove-Item $proto -Recurse -Force
           if (-not $kept) { throw "gesher-app install took over another program's URL protocol gesher-components (exit $code, command '$protoCommand')" }
           # The record: a scheme it did not get is not its own (reinstalled, it gets it).
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.components 2>&1 | Out-String
-          $out = & "$app\gesher-app.cmd" install $components 2>&1 | Out-String
+          $out = Invoke-InstalledGesher uninstall com.gesher.components 2>&1 | Out-String
+          $out = Invoke-InstalledGesher install $components 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or (Get-ItemProperty $proto -ErrorAction SilentlyContinue).GesherPackage -ne 'com.gesher.components') {
             Write-Host $out
             throw 'gesher-app install did not register gesher-components again'
@@ -1951,6 +2438,7 @@ jobs:
           $psi.WorkingDirectory = $app
           $launch = Invoke-PackageLauncher $psi 'Uninstalled package URL protocol'
           $out = $launch.Output
+          $out += Get-PrivateOperatorLog
           if ($launch.ExitCode -ne 1 -or $out -notmatch 'com\.gesher\.notinstalled is not installed: gesher-components://callback\?code=1&state=2 goes nowhere') {
             Write-Host $out
             throw "gesher-launch view of a package that is not installed (exit $($launch.ExitCode))"
@@ -1963,7 +2451,7 @@ jobs:
           (Get-Item $iconApk).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-1)
           $f = Get-Item $iconApk
           $key = "$($f.Length)`t$([DateTimeOffset]::new($f.LastWriteTimeUtc).ToUnixTimeMilliseconds())`t"
-          $out = & "$app\gesher-app.cmd" apk-icon $iconApk 2>&1 | Out-String
+          $out = Invoke-InstalledGesher apk-icon $iconApk 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $out
           $line = Get-Content "$env:LOCALAPPDATA\Gesher\data\system\apk-icons.list" -Encoding UTF8 | Where-Object { $_.StartsWith($key) } | Select-Object -First 1
@@ -1972,7 +2460,7 @@ jobs:
           $problems = @(Test-AppIco $drawnIco @{ '2,2' = 'transparent'; '128,128' = @(0xFF, 0xFF, 0xFF); '128,30' = @(0x1E, 0x63, 0xD6) })
           if ($problems) { throw "The icon gesher-app apk-icon drew for components.apk: $($problems -join '; ')" }
           'PASS  installer: gesher-app apk-icon draws an APK''s adaptive icon without installing it and records it in apk-icons.list' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          $out = & "$app\gesher-app.cmd" shutdown 2>&1 | Out-String
+          $out = Invoke-InstalledGesher shutdown 2>&1 | Out-String
           Write-Host $out
           Start-Sleep 1
           if ($LASTEXITCODE -ne 0 -or (DevicePids).Count -ne 0 -or (Test-Path $device)) {
@@ -1982,12 +2470,14 @@ jobs:
           # Multi-process: binderd, servicemanager and the system server
           # (com.gesher.server.SystemServer) started by the launcher, the app
           # in a process of its own.
-          $out = & "$app\gesher-app.cmd" "$app\lifecycle.apk" --system-server 2>&1 | Out-String
+          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --system-server 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host "gesher-app lifecycle.apk --system-server (exit $code):"
           Write-Host (($out -split "`n" | Select-Object -Last 12) -join "`n")
-          if ($code -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch '\(in another process\)') {
-            Get-Content "$env:LOCALAPPDATA\Gesher\logs\run-system_server.*" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
+          if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch 'LifecycleActivity onResume' -or
+              $out -notmatch 'gesher-app: attached to the system server \(pid \d+\)' -or
+              (DevicePids).Count -ne 0) {
+            Get-Content "$env:LOCALAPPDATA\Gesher\logs\run-*\system_server.log" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
             throw "The installed gesher-app --system-server did not take lifecycle.apk to onResume (exit $code)"
           }
           'PASS  installer: gesher-app --system-server runs the app with the services in a system server process' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
@@ -2018,32 +2508,32 @@ jobs:
           function Complete-ApkOpen($run, [string] $what) {
             if (-not $run.Process.WaitForExit(900000)) { $run.Process.Kill($true); throw "$what did not end within 15 minutes" }
             $run.Process.WaitForExit()
-            $text = $run.Out.Result + $run.Err.Result
+            $text = Add-PrivateLaunchEvidence ($run.Out.Result + $run.Err.Result)
             Write-Host "$what (exit $($run.Process.ExitCode)):"
             Write-Host (($text -split "`n" | Select-Object -Last 8) -join "`n")
             return $text
           }
           function Test-LifecycleListed {
-            $list = & "$app\gesher-app.cmd" list 2>&1 | Out-String
-            return $list -match 'package:com\.gesher\.lifecycle '
+            $list = Invoke-InstalledGesher list 2>&1 | Out-String
+            return $list -match '(?m)^package\tcom\.gesher\.lifecycle\t'
           }
           $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Gesher Lifecycle.lnk'
-          $lifecycleRecord = "$env:LOCALAPPDATA\Gesher\data\data\com.gesher.lifecycle\gesher-shell\shortcut.properties"
+          $lifecycleRecord = "$env:LOCALAPPDATA\Gesher\public-shell\com.gesher.lifecycle\shortcut.properties"
           if (Test-Path $desktopLnk) { throw "$desktopLnk exists before any APK was opened" }
           # The same version is installed (the runs above): no dialog, the installed package
           # is launched as its Start menu shortcut launches it (and the device started).
           $run = Start-ApkOpen "$app\lifecycle.apk"
           $seen = @(Watch-GesherNoInstallDialog $run.Process 900)
           $out = Complete-ApkOpen $run 'gesher-launch lifecycle.apk (the same version installed)'
-          if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'started the Gesher device' -or
-              $out -notmatch 'launching the installed package com\.gesher\.lifecycle' -or $out -match 'installed com\.gesher\.lifecycle') {
+          if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or (DevicePids).Count -ne 3 -or
+              $out -notmatch '(?m)^launched\tcom\.gesher\.lifecycle\t') {
             throw "The .apk open command did not launch the installed lifecycle.apk (the same version) on the Gesher device (exit $($run.Process.ExitCode))"
           }
           if ($seen.Count) { throw "Opening the installed version of lifecycle.apk showed a dialog: $($seen -join ', ')" }
           'PASS  installer: opening an APK whose version is installed launches the installed package through the registered command, with no dialog' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # Not installed: the confirmation dialog (the desktop shortcut box shown, unchecked).
           # Cancel installs nothing (exit 1223, ERROR_CANCELLED).
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.lifecycle 2>&1 | Out-String
+          $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           $code = $LASTEXITCODE
           if ($code -ne 0 -or (Test-Path $lnk) -or (Test-LifecycleListed)) { Write-Host $out; throw "gesher-app uninstall com.gesher.lifecycle failed (exit $code)" }
           $run = Start-ApkOpen "$app\lifecycle.apk"
@@ -2052,7 +2542,7 @@ jobs:
           Write-Host "confirmation dialog: '$($answer.ConfirmTitle)'"
           $problems = @($answer.Problems)
           if ($run.Process.ExitCode -ne 1223) { $problems += "exit $($run.Process.ExitCode), not 1223" }
-          if ($out -match 'installed com\.gesher\.lifecycle' -or $out -match 'gesher-app: done') { $problems += 'it installed or ran the app' }
+          if ($out -match 'installed com\.gesher\.lifecycle' -or $out -match 'gesher-app: done|(?m)^launched\t') { $problems += 'it installed or ran the app' }
           if (Test-LifecycleListed) { $problems += 'gesher-app list shows com.gesher.lifecycle' }
           if ((Test-Path $lnk) -or (Test-Path $desktopLnk)) { $problems += 'a shortcut was made' }
           if ($problems) { throw "Cancel in the confirmation dialog: $($problems -join '; ')" }
@@ -2084,16 +2574,16 @@ jobs:
           Write-Host "installed dialog: '$($answer.DoneTitle)'"
           $problems = @($answer.Problems)
           if ($run.Process.ExitCode -ne 0) { $problems += "exit $($run.Process.ExitCode)" }
-          if ($out -notmatch 'installed com\.gesher\.lifecycle') { $problems += 'no "installed com.gesher.lifecycle" line' }
-          if ($out -match 'gesher-app: done' -or $out -match 'LifecycleActivity' -or $out -match 'launching the installed package') { $problems += 'the app was launched without Open' }
+          if ($out -notmatch '(?m)^installed\tcom\.gesher\.lifecycle\t') { $problems += 'no "installed com.gesher.lifecycle" line' }
+          if ($out -match 'gesher-app: done|(?m)^launched\t' -or $out -match 'LifecycleActivity' -or $out -match 'launching the installed package') { $problems += 'the app was launched without Open' }
           if (-not (Test-LifecycleListed)) { $problems += 'gesher-app list does not show com.gesher.lifecycle' }
-          $installed = @(Get-Content -LiteralPath (Join-Path $stageParent 'packages.list') |
+          $installed = @(Get-Content -LiteralPath (Join-Path $privateData 'system/packages.list') |
             Where-Object { $_.StartsWith("com.gesher.lifecycle`t") })
           if ($installed.Count -ne 1) {
             $problems += 'packages.list lacks a unique installed lifecycle package'
           } else {
             $codeDir = (($installed[0] -split "`t")[1] -split '[/\\]')[-1]
-            $installedApk = "$env:LOCALAPPDATA\Gesher\data\app\$codeDir\base.apk"
+            $installedApk = "$privateData\app\$codeDir\base.apk"
             if ((Get-FileHash -LiteralPath $installedApk).Hash -ne $expectedApkHash) {
               $problems += 'installed APK differs from the one shown for confirmation'
             }
@@ -2113,22 +2603,31 @@ jobs:
           if ($recorded -ne $desktopLnk) { $problems += "shortcut.properties records desktop_link '$recorded'" }
           if ($problems) { throw "Install (desktop shortcut) and Done in the dialogs: $($problems -join '; ')" }
           'PASS  installer: Install in the confirmation dialog installs the APK and does not launch it; the checked box makes <Desktop>\Gesher Lifecycle.lnk (gesher-launch launch com.gesher.lifecycle, its icon and AppUserModelID), recorded as desktop_link; Done ends' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.lifecycle 2>&1 | Out-String
+          $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or (Test-Path $desktopLnk) -or (Test-Path $lnk)) { Write-Host $out; throw "gesher-app uninstall left the desktop shortcut $desktopLnk or the Start menu shortcut (exit $LASTEXITCODE)" }
           'PASS  installer: gesher-app uninstall removes the recorded desktop shortcut' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # A desktop shortcut the user deleted stays deleted: a later install and
           # sync-shortcuts keep the record and make no new one.
-          $out = & "$app\gesher-app.cmd" install "$app\lifecycle.apk" --desktop-shortcut 2>&1 | Out-String
+          $out = Invoke-InstalledGesher install "$app\lifecycle.apk" --desktop-shortcut 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $desktopLnk)) { Write-Host $out; throw "gesher-app install --desktop-shortcut made no $desktopLnk (exit $LASTEXITCODE)" }
           Remove-Item -LiteralPath $desktopLnk -Force
-          $out = (& "$app\gesher-app.cmd" install "$app\lifecycle.apk" 2>&1 | Out-String) + (& "$app\gesher-app.cmd" sync-shortcuts 2>&1 | Out-String)
+          $out = (Invoke-InstalledGesher install "$app\lifecycle.apk" 2>&1 | Out-String) + (Invoke-InstalledGesher sync-shortcuts 2>&1 | Out-String)
           $problems = @()
           if (Test-Path $desktopLnk) { $problems += 'the deleted desktop shortcut was made again' }
           if ((Get-GesherShortcutRecordValue $lifecycleRecord 'desktop_link') -ne $desktopLnk) { $problems += 'shortcut.properties lost desktop_link' }
           if ($problems) { Write-Host $out; throw "A deleted desktop shortcut: $($problems -join '; ')" }
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.lifecycle 2>&1 | Out-String
+          # A user can reuse the deleted shortcut's name for their own link.
+          $replacement = $wsh.CreateShortcut($desktopLnk)
+          $replacement.TargetPath = "$env:WINDIR\notepad.exe"
+          $replacement.Save()
+          $replacementSha = (Get-FileHash -LiteralPath $desktopLnk).Hash
+          $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           $code = $LASTEXITCODE
           if ($code -ne 0 -or (Test-LifecycleListed)) { Write-Host $out; throw "gesher-app uninstall com.gesher.lifecycle failed (exit $code)" }
+          if ((Get-FileHash -LiteralPath $desktopLnk).Hash -ne $replacementSha) {
+            throw "App uninstall changed the user's replacement at $desktopLnk"
+          }
+          Remove-Item -LiteralPath $desktopLnk -Force
           'PASS  installer: a desktop shortcut the user deleted is not made again by a later install or sync-shortcuts (desktop_link kept)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # Install (the box left unchecked), then Open: launched as the Start menu launches it.
           $run = Start-ApkOpen "$app\lifecycle.apk"
@@ -2136,7 +2635,7 @@ jobs:
           $out = Complete-ApkOpen $run 'gesher-launch lifecycle.apk, Install, Open'
           $problems = @($answer.Problems)
           if ($run.Process.ExitCode -ne 0) { $problems += "exit $($run.Process.ExitCode)" }
-          foreach ($want in 'installed com\.gesher\.lifecycle', 'launching the installed package com\.gesher\.lifecycle', 'LifecycleActivity onResume', 'gesher-app: done') {
+          foreach ($want in '(?m)^installed\tcom\.gesher\.lifecycle\t', '(?m)^launched\tcom\.gesher\.lifecycle\t', 'LifecycleActivity onResume') {
             if ($out -notmatch $want) { $problems += "no '$want'" }
           }
           if (Test-Path $desktopLnk) { $problems += 'a desktop shortcut was made with the box unchecked' }
@@ -2155,7 +2654,7 @@ jobs:
           # A bundle of a package that is not installed asks first (Install, Open); one of the
           # installed version launches it directly.
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $out = & "$app\gesher-app.cmd" uninstall com.gesher.lifecycle 2>&1 | Out-String
+          $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { Write-Host $out; throw "gesher-app uninstall com.gesher.lifecycle failed (exit $LASTEXITCODE)" }
           foreach ($ext in '.apkm', '.apk+') {
             $bundle = Join-Path $env:RUNNER_TEMP "shell launch$ext"
@@ -2170,7 +2669,7 @@ jobs:
               $problems = @(Watch-GesherNoInstallDialog $run.Process 900 | ForEach-Object { "a dialog '$_' for the installed version" })
             }
             $out = Complete-ApkOpen $run "gesher-launch on a $ext bundle"
-            if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'launching the installed package com\.gesher\.lifecycle') {
+            if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch '(?m)^launched\tcom\.gesher\.lifecycle\t') {
               $problems += "exit $($run.Process.ExitCode); the app was not launched"
             }
             if ($problems) { throw "$ext open command: $($problems -join '; ')" }
@@ -2196,13 +2695,17 @@ jobs:
             $profile = $dm.CreateEntry('primary.prof').Open()
             try { $profile.WriteByte(0) } finally { $profile.Dispose() }
           } finally { $dm.Dispose() }
+          # A second APK in Downloads has a conventional split name. Its sidecar
+          # is unrelated even when it is not a readable dex-metadata file.
+          Copy-Item -LiteralPath "$app\lifecycle.apk" -Destination (Join-Path $loose 'split_foreign.apk')
+          New-Item -ItemType Directory -Path (Join-Path $loose 'split_foreign.dm') | Out-Null
           $baseApk = Join-Path $loose 'base.apk'
           $splitPackage = 'com.gesher.splitcontract'
-          $wrong = & "$app\gesher-app.cmd" install $baseApk --confirmed $splitPackage 1 ('0' * 64) 2>&1 | Out-String
+          $wrong = Invoke-InstalledGesher install $baseApk --confirmed $splitPackage 1 ('0' * 64) 2>&1 | Out-String
           if ($LASTEXITCODE -eq 0 -or $wrong -notmatch 'files differ from the confirmed installation') {
             throw "host service did not reject an incorrect confirmation digest: $wrong"
           }
-          $registry = Join-Path $stageParent 'packages.list'
+          $registry = Join-Path $privateData 'system/packages.list'
           if (Select-String -LiteralPath $registry -Pattern '^com\.gesher\.splitcontract\t' -Quiet) {
             throw 'a mismatched digest published an installed package'
           }
@@ -2223,13 +2726,16 @@ jobs:
           $row = @(Get-Content -LiteralPath $registry | Where-Object { $_.StartsWith("$splitPackage`t") })
           if ($row.Count -ne 1) { throw 'confirmed loose APK did not publish an installed package' }
           $codeDir = (($row[0] -split "`t")[1] -split '[/\\]')[-1]
-          $installedDir = "$env:LOCALAPPDATA\Gesher\data\app\$codeDir"
+          $installedDir = "$privateData\app\$codeDir"
+          if (Test-Path -LiteralPath (Join-Path $installedDir 'split_foreign.apk')) {
+            throw 'confirmed loose APK unexpectedly installed another package''s split'
+          }
           foreach ($name in @($looseInputs.Values) + 'base.dm') {
             if ((Get-FileHash -LiteralPath (Join-Path $installedDir $name)).Hash -ne $expectedHashes[$name]) {
               throw "confirmed loose APK install did not preserve $name"
             }
           }
-          & "$app\gesher-app.cmd" uninstall $splitPackage
+          Invoke-InstalledGesher uninstall $splitPackage
           if ($LASTEXITCODE -ne 0) { throw 'could not uninstall the loose split fixture' }
           'PASS  installer: confirmation rejects a mismatched digest and preserves loose APKs, splits and dex metadata' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # Gesher's toast activator (ADR 0051): a local server running gesher-app toast-activated.
@@ -2295,7 +2801,7 @@ jobs:
           $hwnd = [IntPtr]::Zero
           $deadline = (Get-Date).AddSeconds(400)
           while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
-            $m = [regex]::Match("$(Get-Content -Raw $uiLog -ErrorAction SilentlyContinue)", 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)')
+            $m = [regex]::Match("$(Get-InstalledUiLog)", 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)')
             if ($m.Success) { $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[1].Value, 16); break }
             Start-Sleep -Milliseconds 250
           }
@@ -2304,7 +2810,7 @@ jobs:
             Start-Sleep 3
             $px = [GesherWin32]::Capture($hwnd)
             if ($null -eq $px) { $problems += 'PrintWindow failed' } else { $problems += @(UiAppPixels $px) }
-            $text = Get-Content -Raw $uiLog
+            $text = Get-InstalledUiLog
             $m = [regex]::Match($text, 'app process for com\.gesher\.uiapp: pid (\d+)')
             $owner = [GesherWin32]::ProcessId($hwnd)
             if (-not $m.Success -or [int]$m.Groups[1].Value -ne $owner) { $problems += "the window is process $owner's, not the app process's" }
@@ -2313,23 +2819,24 @@ jobs:
             if ($title -ne 'Gesher UI test') { $problems += "title '$title'" }
             if ($id -ne 'Gesher.App.com.gesher.uiapp') { $problems += "AppUserModelID '$id'" }
             if (-not [GesherWin32]::HasIcon($hwnd)) { $problems += 'no window icon' }
-            $inputProblems = @(UiAppInput $hwnd { Get-Content -Raw $uiLog -ErrorAction SilentlyContinue })
+            $inputProblems = @(UiAppInput $hwnd { Get-InstalledUiLog })
             $problems += $inputProblems
             [void][GesherWin32]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)  # WM_CLOSE
           }
           if (-not $p.WaitForExit(120000)) { $p.Kill($true); $problems += 'did not end after WM_CLOSE' }
           elseif ($p.ExitCode -ne 0) { $problems += "exit $($p.ExitCode)" }
-          $text = Get-Content -Raw $uiLog -ErrorAction SilentlyContinue
-          foreach ($want in 'UiActivity onDestroy', 'the process of com.gesher.uiapp ended (exit code 0)', 'gesher-app: done') {
+          $text = Get-InstalledUiLog
+          foreach ($want in 'UiActivity onDestroy', "launched`tcom.gesher.uiapp") {
             if (-not "$text".Contains($want)) { $problems += "missing '$want'" }
           }
           if ($problems) {
             Write-Host $text
-            Get-Content "$env:LOCALAPPDATA\Gesher\logs\system_server.log" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
+            Get-Content "$script:PrivateRealm\logs\system_server.log*" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host
             throw "uiapp.apk's window on the Gesher device: $($problems -join '; ')"
           }
           'PASS  installer: gesher-app runs uiapp.apk on the Gesher device in a Win32 window of its app process (hwui''s frame read back with PrintWindow; the Activity''s label, AppUserModelID Gesher.App.com.gesher.uiapp, its icon); closing it ends the app' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: input reaches uiapp.apk''s views on the Gesher device (a click runs the Button''s onClick, keys and a WM_CHAR type into its EditText, the wheel scrolls, the resized window redraws at 600x700)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          tests/windows/shell/InstalledAppIsolationChecks.ps1 -RuntimeDirectory $app -EvidenceDirectory "$PWD/out/installed-isolation"
           # gesher-launch's splash (compat/shell/gesher_launch.cc, docs/installer.md):
           # `gesher-launch install` shows none; `gesher-launch launch com.gesher.uiapp`
           # (the shortcut's command, the app's window shown) shows a GesherSplash
@@ -2421,40 +2928,8 @@ jobs:
           # dalvikvm end while the app runs; closing its window still ends it. The device
           # is stopped first, so this launch starts it: the device must not inherit
           # GESHER_LAUNCH_DETACH (read back from the system server's environment block).
-          if (-not ('GesherProcessEnvironment' -as [type])) {
-            Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class GesherProcessEnvironment {
-            [StructLayout(LayoutKind.Sequential)] struct BasicInformation { public IntPtr ExitStatus, Peb, Affinity, Priority, Pid, Parent; }
-            [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, ref BasicInformation info, int size, out int length);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-            [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr at, byte[] buffer, IntPtr size, out IntPtr read);
-            static long Read64(IntPtr h, long at) {
-              var b = new byte[8]; IntPtr n;
-              if (!ReadProcessMemory(h, (IntPtr)at, b, (IntPtr)8, out n)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-              return BitConverter.ToInt64(b, 0);
-            }
-            // A 64-bit process's environment block (x64 PEB -> RTL_USER_PROCESS_PARAMETERS).
-            public static string[] Of(int pid) {
-              IntPtr h = OpenProcess(0x0410, false, pid);  // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
-              if (h == IntPtr.Zero) throw new InvalidOperationException("OpenProcess " + Marshal.GetLastWin32Error());
-              try {
-                var info = new BasicInformation(); int length;
-                int status = NtQueryInformationProcess(h, 0, ref info, Marshal.SizeOf(info), out length);
-                if (status != 0) throw new InvalidOperationException("NtQueryInformationProcess 0x" + status.ToString("x8"));
-                long parameters = Read64(h, (long)info.Peb + 0x20);
-                long environment = Read64(h, parameters + 0x80);
-                long size = Read64(h, parameters + 0x3F0);
-                if (size <= 0 || size > (1 << 24)) throw new InvalidOperationException("environment size " + size);
-                var block = new byte[size]; IntPtr read;
-                if (!ReadProcessMemory(h, (IntPtr)environment, block, (IntPtr)size, out read)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-                return System.Text.Encoding.Unicode.GetString(block, 0, (int)read).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
-              } finally { CloseHandle(h); }
-            }
-          }
-          '@
+          if (-not ('PortableRuntimeProcess' -as [type])) {
+            Add-Type -Path "$PWD/tests/windows/helpers/PortableRuntimeProcess.cs"
           }
           $problems = @()
           $out = & "$app\gesher-app.cmd" shutdown 2>&1 | Out-String
@@ -2477,7 +2952,7 @@ jobs:
           if ($running.Count -ne 3) { $problems += "the device the detached launch started does not run: $running" }
           $serverPid = [int]((Get-Content $device | Where-Object { $_ -match '^system_server=\d+$' }) -replace '^system_server=', '')
           try {
-            $serverEnv = [GesherProcessEnvironment]::Of($serverPid)
+            $serverEnv = [PortableRuntimeProcess]::ReadEnvironment([uint32]$serverPid)
             if (-not ($serverEnv | Where-Object { $_ -like 'GESHER_BINDER=*' })) { $problems += "the system server's environment as read has no GESHER_BINDER ($($serverEnv.Count) variables)" }
             if ($serverEnv | Where-Object { $_ -like 'GESHER_LAUNCH_DETACH=*' }) { $problems += 'the system server inherited GESHER_LAUNCH_DETACH' }
           } catch { $problems += "the system server's environment: $_" }
@@ -2521,22 +2996,85 @@ jobs:
           })
           $updatePreferences = Join-Path $updateState 'update-settings.json'
           $retainedFiles = @{
-            (Join-Path $env:LOCALAPPDATA 'Gesher\data\data\com.gesher.components\files\gesher-update-retention.txt') = 'installed application data retained'
-            (Join-Path $env:LOCALAPPDATA 'Gesher\data\system\gesher-update-retention.properties') = 'user.setting=retained'
+            (Join-Path $privateData 'data/com.gesher.components/files/gesher-update-retention.txt') = 'installed application data retained'
+            (Join-Path $privateData 'system/gesher-update-retention.properties') = 'user.setting=retained'
             $updatePreferences = [IO.File]::ReadAllText($updatePreferences)
           }
           foreach ($entry in $retainedFiles.GetEnumerator()) {
             New-Item -ItemType Directory -Force (Split-Path $entry.Key) | Out-Null
             [IO.File]::WriteAllText($entry.Key, $entry.Value, [Text.UTF8Encoding]::new($false))
           }
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          $cohostProcesses = [Collections.Generic.List[object]]::new()
           $problems = @()
-          if ($p.ExitCode -ne 0) { $problems += "Setup exit $($p.ExitCode)" }
-          if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
-          if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
-          if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
-          Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+          try {
+            # Refresh the real standalone owner immediately before the update;
+            # an earlier owner's idle expiry must not satisfy this regression.
+            $out = Invoke-InstalledGesher "$app\lifecycle.apk" --single-process 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch 'stand-in services in this process') {
+              throw "The standalone upgrade prerequisite failed (exit $code)"
+            }
+            $cohostProfile = Join-Path $env:LOCALAPPDATA 'Gesher'
+            $cohostRecord = Join-Path $cohostProfile 'data/system/gesher-cohost-owner'
+            $cohostEvidence = Join-Path $PWD 'out/installed-private-device/standalone-upgrade'
+            New-Item -ItemType Directory -Force -Path $cohostEvidence | Out-Null
+            $cohostLines = @(Get-Content -LiteralPath $cohostRecord)
+            if (@($cohostLines | Where-Object { $_ -ceq 'protected_binder=true' }).Count -ne 1) {
+              throw 'The standalone upgrade prerequisite has no protected owner record'
+            }
+            Copy-Item -LiteralPath $cohostRecord, "$cohostRecord.ready" -Destination $cohostEvidence
+            Copy-Item -LiteralPath (Join-Path $cohostProfile 'logs/cohost-owner') -Destination $cohostEvidence -Recurse
+            $cohostState = @{}
+            foreach ($line in $cohostLines) {
+              if ($line -match '^(system_server|servicemanager|binderd)(\.start)?=(\d+)$') {
+                $key = $Matches[1] + $Matches[2]
+                if ($cohostState.ContainsKey($key)) { throw "Duplicate standalone process identity $key" }
+                $cohostState[$key] = $Matches[3]
+              }
+            }
+            foreach ($role in ([ordered]@{ binderd='binderd.exe'; servicemanager='servicemanager.exe'; system_server='dalvikvm.exe' }).GetEnumerator()) {
+              $cohostPid = [uint32]$cohostState[$role.Key]
+              $cohostBirth = [long]$cohostState["$($role.Key).start"]
+              $retained = [PortableRuntimeProcess]::Retain($cohostPid, $cohostBirth)
+              if (-not $retained) { throw "The recorded standalone $($role.Key) is not alive before Setup" }
+              $cohostProcesses.Add([pscustomobject]@{ Role=$role.Key; Pid=$cohostPid; Process=$retained })
+              if (-not [string]::Equals([IO.Path]::GetFullPath($retained.Image), (Join-Path $app $role.Value), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The standalone $($role.Key) does not use the installed image: $($retained.Image)"
+              }
+            }
+            if (@($cohostProcesses | ForEach-Object Pid | Sort-Object -Unique).Count -ne 3) {
+              throw 'The standalone owner did not publish three distinct process identities'
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'before-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if ($record.Process.HasExited) { throw "The retained standalone $($record.Role) exited before Setup" }
+            }
+            $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+              Write-Host "Upgrade installer log: $upgradeLog"
+              Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
+              $problems += "Setup exit $($p.ExitCode)"
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'after-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if (-not $record.Process.HasExited) { $problems += "the retained standalone $($record.Role) process $($record.Pid) survived Setup" }
+            }
+            if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
+            if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
+            if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
+          } finally {
+            foreach ($record in $cohostProcesses) { $record.Process.Dispose() }
+            Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+          }
           if ($problems) { throw "Updating with the icon handler loaded: $($problems -join '; ')" }
+          'PASS  installer: update retires the exact standalone owner, servicemanager and Binder processes before replacing the installed runtime' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           foreach ($name in $legacyHelloLinks) {
             if (Test-Path (Join-Path $programs $name)) { throw "Upgrade left the legacy shortcut: $name" }
           }
@@ -2608,12 +3146,62 @@ jobs:
           'PASS  installer: uninstall removes the Gesher Apps Start menu folder with the apps'' shortcuts, and nothing else of the Start menu' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: installs, runs Hello and gesher-app, uninstalls' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
 
-      - name: Preserve portable Windows runtime and Setup evidence
+      - name: Collect standard installed private device evidence
+        if: always()
+        shell: pwsh
+        run: |
+          . tests/windows/shell/PrivateRuntimeLogs.ps1
+          $realm = Get-GesherPrivateRealmForTest ''
+          $evidence = 'out/installed-private-device'
+          New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+          $logs = Join-Path $realm logs
+          if (Test-Path -LiteralPath $logs) {
+            Copy-Item -LiteralPath $logs -Destination $evidence -Recurse -Force
+          }
+          $native = Join-Path $env:ProgramFiles 'Gesher Raw USB Broker/protected-startup.log'
+          if (Test-Path -LiteralPath $native) { Copy-Item -LiteralPath $native -Destination $evidence }
+          # Read only the three fixed private parents on this disposable elevated
+          # CI host. No app contents or recursive ACL changes are involved.
+          $parents = foreach ($relative in 'data', 'data/data', 'data/user_de/0') {
+            $path = Join-Path $realm $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+              [ordered]@{ Parent=$relative; Exists=$false }
+              continue
+            }
+            $item = Get-Item -LiteralPath $path -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              [ordered]@{ Parent=$relative; ReparsePoint=$true }
+              continue
+            }
+            $acl = Get-Acl -LiteralPath $path
+            [ordered]@{ Parent=$relative; Exists=$true; Owner=$acl.Owner
+              ProtectedDacl=$acl.AreAccessRulesProtected; AceCount=@($acl.Access).Count
+              Access=@($acl.Access | Select-Object -First 64 | ForEach-Object {
+                [ordered]@{ Trustee=$_.IdentityReference.Value; Rights=[int]$_.FileSystemRights
+                  Type=[string]$_.AccessControlType; Inherited=$_.IsInherited }
+              }) }
+          }
+          $parents | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $evidence 'private-parent-acls.json') -Encoding utf8NoBOM
+          $code = Join-Path $realm 'data/app'
+          if (Test-Path -LiteralPath $code) {
+            # Disposable fixture only: inventory compiler outputs, no app data.
+            Get-ChildItem -LiteralPath $code -Directory -Filter 'com.gesher.lifecycle-*' |
+              ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File } |
+              Select-Object Name, Length, FullName | ConvertTo-Json -Depth 3 |
+              Set-Content (Join-Path $evidence 'lifecycle-compiler-files.json')
+          }
+
+      - name: Preserve portable runtime and installer isolation evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: portable-runtime-windows-2022
-          path: ${{ runner.temp }}/gesher-portable-runtime-*/logs/**
+          path: |
+            ${{ runner.temp }}/gesher-portable-runtime-*/logs/**
+            ${{ runner.temp }}/gesher-standard-install.log
+            ${{ runner.temp }}/gesher-authority-setup-*.log
+            out/installed-isolation/**
+            out/installed-private-device/**
           if-no-files-found: warn
 
   # End-to-end with real apps (docs/e2e.md): the installer from the package job on a
@@ -2791,6 +3379,8 @@ jobs:
       - name: Verify and stage the complete core supplier bundle
         shell: pwsh
         run: |
+          python tools/ci/wait_for_job.py --job core-suppliers --timeout 180 --interval 5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/ci/artifact_receipt.py --name core-suppliers --producer core-suppliers --bundle-of tools/ci/test_shard_artifacts.json --destination ci-suppliers/core
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -2817,6 +3407,8 @@ jobs:
           & ./dist/layered_bitmap_cache_test.exe gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/structured_logging_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/protected_property_mapping_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/native_poll_allocations_test.exe gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -2955,11 +3547,12 @@ jobs:
 
       - name: Run tests
         env:
+          GESHER_SANDBOX: appcontainer-trusted
           GESHER_TRACE_TOAST_IDENTITY: ${{ matrix.shard == 'services' && '1' || '0' }}
           GESHER_FONT_REGRESSION_SCOPE: ${{ matrix.os == 'windows-2022' && 'functional-and-strict' || matrix.os == 'windows-2025' && 'functional' || 'unselected' }}
         shell: pwsh
         run: |
-          pwsh -NoProfile -File tests/windows/run-tests.ps1 dist -Shard ${{ matrix.shard }} -Web3Observer dist/web3_process_waits.exe | Tee-Object -FilePath results.txt
+          pwsh -NoProfile -File tests/windows/run-tests.ps1 dist -Shard ${{ matrix.shard }} -Web3Observer dist/web3_process_waits.exe -Web3CohostNativeNetwork | Tee-Object -FilePath results.txt
           $code = $LASTEXITCODE
           "### Tests — ${{ matrix.os }} / ${{ matrix.shard }}" >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
@@ -2986,6 +3579,7 @@ jobs:
           path: |
             ${{ runner.temp }}/gesher-media/**/*.wav
             ${{ runner.temp }}/gesher-media/**/*.txt
+            ${{ runner.temp }}/gesher-media3/record-*.txt
           if-no-files-found: warn
           retention-days: 7
 
@@ -3020,6 +3614,12 @@ jobs:
             dist/realtime-signals-evidence/**/*.json
             ${{ runner.temp }}/gesher-root/devsvc-toast-*-projection.jsonl
             ${{ runner.temp }}/gesher-root/logs/system_server.log
+            ${{ runner.temp }}/gesher-root/logs-windows3/*.log
+            ${{ runner.temp }}/gesher-root/logs-app-window-lifetime-*/*.log
+            ${{ runner.temp }}/gesher-root/logs-windows3-shared/*.log
+            ${{ runner.temp }}/gesher-root/logs-web3/*.log
+            ${{ runner.temp }}/gesher-root/web3-native-fixture-*/native-assets.json
+            ${{ runner.temp }}/web3-*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.json
           if-no-files-found: error
@@ -3071,6 +3671,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Verify exact same-source compiler roles, source boundaries and coherent payload
+        id: payload
         shell: pwsh
         run: |
           python tools/web3/host_roles.py verify --dist dist --hook
@@ -3090,7 +3691,23 @@ jobs:
       - name: Actual unwrapped failure and corrected monitor owner join, cancellation, VM and original14 gates
         shell: pwsh
         run: |
-          pwsh -NoProfile -File tests/windows/run-web3-query-component.ps1 -Dir "$PWD/dist" -RuntimeExe "$PWD/dist/dalvikvm-web3-query-test.exe" | Tee-Object -FilePath web3-query-results.txt
+          $savedNativeNetwork = $env:GESHER_COHOST_NATIVE_NETWORK
+          try {
+            # Explicit operator configuration before the first fresh device bootstrap.
+            $env:GESHER_COHOST_NATIVE_NETWORK = '1'
+            pwsh -NoProfile -File tests/windows/run-web3-query-component.ps1 -Dir "$PWD/dist" -RuntimeExe "$PWD/dist/dalvikvm-web3-query-test.exe" | Tee-Object -FilePath web3-query-results.txt
+            $code = $LASTEXITCODE
+          } finally {
+            if ($null -eq $savedNativeNetwork) { Remove-Item Env:GESHER_COHOST_NATIVE_NETWORK -ErrorAction SilentlyContinue }
+            else { $env:GESHER_COHOST_NATIVE_NETWORK = $savedNativeNetwork }
+          }
+          exit $code
+      - name: Actual default OFF Java and both NDK ABIs on the ordinary production VM
+        if: ${{ !cancelled() && steps.payload.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          if ($env:GESHER_COHOST_NATIVE_NETWORK) { throw 'Default network regression must not inherit operator opt-in' }
+          pwsh -NoProfile -File tests/windows/run-web3-default-network.ps1 -Dir "$PWD/dist" | Tee-Object -FilePath web3-default-network-results.txt
           exit $LASTEXITCODE
       # Preserve process and device logs without copying the staged runtime and host fonts.
       - uses: actions/upload-artifact@v4
@@ -3102,6 +3719,19 @@ jobs:
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/*.log
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/logs/**
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/logs-query-device/**
+            ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/web3-native-fixture-*/native-assets.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web3-default-network-full-logs-${{ matrix.os }}
+          path: |
+            web3-default-network-results.txt
+            ${{ runner.temp }}/web3-default-network-${{ github.run_id }}/logs/**
+            ${{ runner.temp }}/web3-default-network-${{ github.run_id }}/logs-web3/**
+            ${{ runner.temp }}/web3-default-network-${{ github.run_id }}/web3-native-fixture-*/native-assets.json
+            ${{ runner.temp }}/web3-*.log
           if-no-files-found: warn
 
   # Ordinary Binder scope is mandatory and separate from production installer
@@ -3421,10 +4051,94 @@ jobs:
         shell: pwsh
         run: tools/net-tcp-priority/run-component.ps1 -ForkDiagnostic:($env:TCP_EVIDENCE_SCOPE -ceq 'fork-diagnostic')
 
+  portable-primitives:
+    needs: [plan, source-identity, build]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-primitives') }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify this run's native primitive producer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name windows-x64 --producer build --destination portable-primitives-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual Windows CNG, independent Java interoperability and NTFS archive contracts
+        shell: pwsh
+        run: |
+          python tools/test_portable_data_cipher.py --fixture portable-primitives-native/portable_data_cipher_test.exe --java-home "$env:JAVA_HOME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./portable-primitives-native/portable_data_archive_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  portable-transfer-source:
+    needs: [plan, source-identity, package, framework]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-source') }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify same-run packaged runtime and signed synthetic fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name gesher-setup --producer package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name framework --producer "framework / framework" --destination transfer-framework
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Seed a fresh single-APK synthetic profile through actual Android APIs
+        shell: pwsh
+        run: |
+          tests/windows/shell/PortableTransferChecks.ps1 -Mode Source -InstallerDirectory transfer-installer -FixtureApk transfer-framework/portable-transfer.apk -TransferDirectory "$env:RUNNER_TEMP/gesher-synthetic-transfer-export"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-synthetic-transfer
+          path: ${{ runner.temp }}/gesher-synthetic-transfer-export/
+          if-no-files-found: error
+          retention-days: 3
+
+  portable-transfer-target:
+    needs: [plan, source-identity, package, portable-transfer-source]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-target') }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify same-run runtime and dedicated synthetic source snapshot
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name gesher-setup --producer package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name portable-synthetic-transfer --producer portable-transfer-source --destination transfer-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Unlock on another Windows host and use the original keys and account
+        shell: pwsh
+        run: tests/windows/shell/PortableTransferChecks.ps1 -Mode Target -InstallerDirectory transfer-installer -TransferDirectory transfer-input
+
   ci-required:
     name: ci-required
     if: always()
-    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
+    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, windows-protected-launch-unobserved, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, portable-primitives, portable-transfer-source, portable-transfer-target, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

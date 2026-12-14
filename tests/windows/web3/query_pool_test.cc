@@ -272,6 +272,56 @@ void SaturationAndDeadlines() {
   scenario.Finish();
 }
 
+void TimeoutDuringPrune() {
+  Scenario scenario;
+  Start(scenario);
+  scenario.harness.block = true;
+  auto live = std::make_shared<WindowEpoch>(31), retiring = std::make_shared<WindowEpoch>(32);
+  std::array<Caller, QueryPool::kWorkers> active;
+  for (auto& caller : active) caller.Launch(scenario.pool.get(), Request(live));
+  WaitEntered(scenario, 4);
+  Caller later_caller, retired_caller;
+  auto later = Request(live);
+  std::weak_ptr<Query> queued_lifetime = later;
+  later_caller.Launch(scenario.pool.get(), later);
+  Sleep(300);  // The retired request's original deadline stays later.
+  auto retired = Request(retiring);
+  retired_caller.Launch(scenario.pool.get(), retired);
+  Require(Until([&] { return scenario.pool->QueuedCount() == 2; }), "ordered cancellation queue admission");
+  std::unique_lock<std::mutex> hold_result(retired->result_mutex);
+  struct Retirement {
+    QueryPool* pool;
+    std::shared_ptr<WindowEpoch> epoch;
+    std::atomic<bool> entered{false};
+    static DWORD WINAPI Run(void* value) {
+      auto* self = static_cast<Retirement*>(value);
+      self->entered.store(true, std::memory_order_release);
+      self->pool->Retire(self->epoch);
+      return 0;
+    }
+  } retirement{scenario.pool.get(), retiring};
+  HANDLE thread = CreateThread(nullptr, 0, Retirement::Run, &retirement, 0, nullptr);
+  Require(thread != nullptr && Until([&] { return retirement.entered.load(std::memory_order_acquire) &&
+      !retiring->alive.load(std::memory_order_acquire); }), "retirement entered actual queue pruning");
+  // The real prune has passed the still-live first entry and is blocked on
+  // the second entry's result mutex. The first caller reaches its own deadline
+  // while that pool lock is occupied; all four JNI stand-ins remain blocked.
+  later_caller.Join();
+  for (auto& caller : active) caller.Join();
+  hold_result.unlock();
+  Require(WaitForSingleObject(thread, 1500) == WAIT_OBJECT_0, "retirement prune resumed after native result unlock");
+  CloseHandle(thread);
+  retired_caller.Join();
+  later.reset(); later_caller.request.reset();
+  Check(Until([&] { return queued_lifetime.expired(); }),
+        "deadline cancellation during another prune releases the actual queued request without a pool inspection or fresh submission");
+  Check(!later_caller.result && later_caller.milliseconds >= 2400 && later_caller.milliseconds < 4000 &&
+      scenario.harness.entered == 4 && scenario.harness.effects == 0,
+      "cleanup handoff preserves the original caller budget and never executes canceled queued work");
+  SetEvent(scenario.harness.release);
+  scenario.Finish();
+}
+
 void RetirementAndReuse() {
   Scenario scenario;
   Start(scenario);
@@ -389,6 +439,7 @@ int wmain() {
   ResourceChecked(TerminalAndPartialStartup, "terminal/partial-start scenarios return every Windows handle");
   ResourceChecked(PositiveAndNested, "positive/nested scenarios return every Windows handle");
   ResourceChecked(SaturationAndDeadlines, "saturation/deadline scenarios return every Windows handle");
+  ResourceChecked(TimeoutDuringPrune, "contended cancellation cleanup returns every Windows handle");
   ResourceChecked(RetirementAndReuse, "retirement/reuse scenario returns every Windows handle");
   ResourceChecked(ConcurrentStopAndWaitingCaller, "concurrent Stop/waiter scenario returns every Windows handle");
   ResourceChecked(FailedStopThenDrain, "failed Stop/retry scenario returns every Windows handle");

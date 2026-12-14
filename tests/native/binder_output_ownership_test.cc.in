@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // The driver core and dispatch below are extracted verbatim from binderd.cc.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -103,6 +104,43 @@ void* operator new[](size_t size) { return ::operator new(size); }
 void operator delete[](void* value) noexcept { ::operator delete(value); }
 void operator delete[](void* value, size_t) noexcept { ::operator delete(value); }
 #endif
+
+namespace gesher::binder { class ProtectedPeer; }
+// Admission is excluded from this component on both platforms. Keep the actual
+// core's handle lifetime, but fail immediately if a test starts using a peer
+// registry instead of the explicitly tested legacy self-process boundary.
+namespace gesher::process_identity { struct Sid {}; }
+namespace gesher::binder_launch {}
+namespace gesher::binder_peer {
+struct HandleCloser {
+  void operator()(void* handle) const { if (handle) CloseHandle(handle); }
+};
+using OwnedHandle = std::unique_ptr<void, HandleCloser>;
+enum class Role { kServiceManager, kApplication, kSystemServer };
+struct Peer {
+  const OwnedHandle process;
+  const Role role;
+  // Keep excluded connection declarations well-formed; admission still aborts.
+  const std::array<uint8_t, 16> installation{};
+};
+struct Registry {
+  using Lease = std::shared_ptr<const Peer>;
+  bool Live(const Lease&) const { std::abort(); }
+  Lease Authenticate(HANDLE) const { std::abort(); }
+};
+}
+
+// This output/framing component transports opaque resources, including events
+// in its metadata slot. It offers no pipe gate and does not model OFD admission.
+// Exact native gate validation/adoption is covered by the separate OFD/Binder
+// fixtures. Abort if a test tries to turn this absent-capability boundary into
+// a gate grant; never manufacture or acknowledge an offered gate here.
+namespace gesher::pipe_gate {
+DWORD Capture(HANDLE, HANDLE, HANDLE, uint32_t, uint64_t offered, HANDLE* captured) {
+  if (offered || !captured || *captured) std::abort();
+  return 0;
+}
+}
 
 @PRODUCTION@
 
@@ -732,7 +770,8 @@ std::pair<HANDLE, HANDLE> StagingHandles(const Delivery& delivery, const Payload
   auto object = At<binder_fd_object>(delivery.payload.data, 0);
   const auto& description = delivery.payload.descriptions[0];
   Check(object.hdr.type == BINDER_TYPE_FD && object.pad_flags == 0 && description.object_offset == 0
-        && description.kind == 0 && description.reserved == 0, "FD type and metadata preserved");
+        && description.kind == 0 && description.reserved == 0 && description.pipe_gate == 0,
+        "FD type and metadata preserved without an invented gate");
   auto handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(object.pad_binder));
   auto shared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(description.shared_handle));
   Check(handle && shared && HandleOpen(handle) && HandleOpen(shared), "real staged handles exist until finish");

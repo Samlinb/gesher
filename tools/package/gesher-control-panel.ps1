@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Resolve-Path (Join-Path $PWD 'tools/package')).Path }
 . (Join-Path $here 'gesher-runtime-files.ps1')
 $root = Set-GesherProfileEnvironment $here
+$script:PublicShellRoot = Join-Path $root 'public-shell'
 
 # One Control Center. A second start (the Start menu again, or an app's "App info", which
 # the system server answers by writing the package here and opening the panel:
@@ -52,6 +53,49 @@ $script:ProxyFile = Join-Path $root 'data/system/proxy.properties'
 $script:CameraFile = Join-Path $root 'data/system/camera.properties'
 # Gesher's PC non-system storage settings: pc_storage_enabled=true|false, pc_drives=D,E,...
 $script:PcStorageFile = Join-Path $root 'data/system/pc-storage.properties'
+$script:PrivateDesktop = Test-Path -LiteralPath (Join-Path $here 'gesher-app.exe') -PathType Leaf
+if ($script:PrivateDesktop) {
+    $script:DesktopCache = Join-Path $script:PublicShellRoot 'desktop'
+    $script:AppWindowsFile = Join-Path $script:DesktopCache 'app-windows.properties'
+    $script:ProxyFile = Join-Path $script:DesktopCache 'proxy.properties'
+    $script:CameraFile = Join-Path $script:DesktopCache 'camera.properties'
+    $script:PcStorageFile = Join-Path $script:DesktopCache 'pc-storage.properties'
+    $script:PanelRequestsDir = Join-Path $script:DesktopCache 'requests'
+    $script:PanelResultsDir = Join-Path $script:DesktopCache 'legacy-results'
+    $script:PanelShowingFile = Join-Path $script:DesktopCache 'showing'
+    $script:PanelRequestFile = Join-Path $script:DesktopCache 'legacy-request'
+}
+function Invoke-PrivateDesktopCommand([string[]] $Arguments) {
+    $result = & (Join-Path $here 'gesher-app.exe') @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "Private desktop command failed ($LASTEXITCODE)" }
+    return $result
+}
+function Sync-PrivateDesktopState {
+    if (-not $script:PrivateDesktop -or (Get-PrivateDeviceStatus) -ne 'ready') { return }
+    try {
+        $records = @(Invoke-PrivateDesktopCommand @('desktop-state'))
+        [void][IO.Directory]::CreateDirectory($script:PanelRequestsDir)
+        foreach ($record in $records) {
+            $fields = $record -split "`t", 2
+            if ($fields.Count -ne 2) { continue }
+            $name = $fields[0]
+            if ($name -in @('camera.properties', 'pc-storage.properties', 'app-windows.properties', 'proxy.properties')) {
+                $path = Join-Path $script:DesktopCache $name
+            } elseif ($name -cmatch '\Arequest/([0-9]{19}-(?:host-)?[0-9a-f]{32}\.request)\z') {
+                $path = Join-Path $script:PanelRequestsDir $Matches[1]
+            } else { continue }
+            $bytes = [Convert]::FromBase64String($fields[1])
+            $same = (Test-Path -LiteralPath $path) -and
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $fields[1]
+            if (-not $same) {
+                $temp = $path + '.native-cache.tmp'
+                [IO.File]::WriteAllBytes($temp, $bytes)
+                Move-Item -LiteralPath $temp -Destination $path -Force
+            }
+        }
+    } catch { Write-PanelLog "desktop state: $($_.Exception.Message)" }
+}
+
 
 $isHe = ($script:GesherUiLanguage -eq 'he')
 $flowDirection = if ($isHe) { 'RightToLeft' } else { 'LeftToRight' }
@@ -81,6 +125,10 @@ function Get-CameraImagePickerEnabled {
 }
 
 function Set-CameraImagePickerEnabled([bool] $enabled) {
+    if ($script:PrivateDesktop) {
+        $null = Invoke-PrivateDesktopCommand @('desktop-settings', 'camera', $enabled.ToString().ToLowerInvariant())
+        Sync-PrivateDesktopState; return
+    }
     $lines = [System.Collections.Generic.List[string]]::new()
     if (Test-Path -LiteralPath $script:CameraFile) {
         foreach ($line in Get-Content -LiteralPath $script:CameraFile) {
@@ -124,6 +172,12 @@ function Get-PcStorageSettings {
 }
 
 function Set-PcStorageSettings([bool] $enabled, [string[]] $drives) {
+    if ($script:PrivateDesktop) {
+        $clean = @($drives | ForEach-Object { $_.Trim().TrimEnd('\', ':').ToUpperInvariant() } | Where-Object { $_ -cmatch '\A[A-Z]\z' } | Select-Object -Unique) -join ','
+        if (-not $clean) { $clean = '-' }
+        $null = Invoke-PrivateDesktopCommand @('desktop-settings', 'storage', $enabled.ToString().ToLowerInvariant(), $clean)
+        Sync-PrivateDesktopState; return
+    }
     $lines = [System.Collections.Generic.List[string]]::new()
     if (Test-Path -LiteralPath $script:PcStorageFile) {
         foreach ($line in Get-Content -LiteralPath $script:PcStorageFile) {
@@ -166,6 +220,11 @@ function Get-SeparateWindowApps {
 
 # Saves whether an app's tasks are windows of their own (from its next start).
 function Set-AppSeparateWindows([string] $pkg, [bool] $separate) {
+    if ($script:PrivateDesktop) {
+        $mode = if ($separate) { 'separate' } else { 'shared' }
+        $null = Invoke-PrivateDesktopCommand @('windows', $pkg, $mode)
+        Sync-PrivateDesktopState; return
+    }
     if ($pkg -cnotmatch '\A[A-Za-z0-9_.]+\z') { return }
     $lines = [System.Collections.Generic.List[string]]::new()
     if (Test-Path -LiteralPath $script:AppWindowsFile) {
@@ -374,6 +433,14 @@ function Get-ProxySettings {
 # 'windows' for every app removes the setting; $value $null removes a package's own setting
 # (it uses every app's again). App processes started from now on use it.
 function Set-ProxySetting([string] $pkg, [string] $value) {
+    if ($script:PrivateDesktop) {
+        if ([string]::IsNullOrEmpty($value)) { $value = 'windows' }
+        $arguments = @('proxy')
+        if ($pkg) { $arguments += $pkg }
+        $arguments += $value
+        $null = Invoke-PrivateDesktopCommand $arguments
+        Sync-PrivateDesktopState; return
+    }
     if ($pkg -and $pkg -cnotmatch '\A[A-Za-z0-9_.]+\z') { throw "Invalid package: $pkg" }
     if ($null -ne $value -and $value -ne '') {
         $value = ConvertTo-ProxyValue $value
@@ -457,7 +524,18 @@ function Read-ProxyEditor($combo, $address) {
 }
 
 # Helper to query device running state
+function Get-PrivateDeviceStatus {
+    $native = Join-Path $here 'gesher-app.exe'
+    if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { return $null }
+    try {
+        $reply = (& $native status 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $reply -in @('ready', 'stopped')) { return $reply }
+    } catch { }
+    return $null
+}
 function Get-DeviceStatus {
+    $private = Get-PrivateDeviceStatus
+    if ($private) { return $private -eq 'ready' }
     # The ready file can outlive a crashed device, so the recorded system_server PID must be alive.
     $ready = Join-Path $root 'data/system/gesher-device.ready'
     if (Test-Path -LiteralPath $ready) {
@@ -496,7 +574,10 @@ function Get-FileStamp([string] $path, [hashtable] $ReadStamps = $null) {
 }
 
 function Get-StateStamp {
+    Sync-PrivateDesktopState
     return (@(
+        Get-PrivateDeviceStatus
+        Get-PublicAppStamp
         Get-FileStamp (Join-Path $root 'data/system/gesher-device.ready')
         Get-FileStamp (Join-Path $root 'data/system/packages.list')
         Get-FileStamp (Join-Path $root 'microg.enabled')
@@ -612,8 +693,39 @@ function Get-MicrogStatus {
 }
 
 # Helper to read installed applications
+function Get-PublicAppStamp {
+    if (-not (Test-Path -LiteralPath $script:PublicShellRoot -PathType Container)) { return '-' }
+    return (@(Get-ChildItem -LiteralPath $script:PublicShellRoot -Directory | Sort-Object Name | ForEach-Object {
+        $metadata = Join-Path $_.FullName 'metadata.properties'
+        if (Test-Path -LiteralPath $metadata -PathType Leaf) { $_.Name + ':' + (Get-FileStamp $metadata) }
+    }) -join '|')
+}
 function Get-InstalledApps([hashtable] $ReadStamps = $null) {
     $apps = [System.Collections.Generic.List[PSObject]]::new()
+    if (Test-Path -LiteralPath $script:PublicShellRoot -PathType Container) {
+        foreach ($directory in Get-ChildItem -LiteralPath $script:PublicShellRoot -Directory) {
+            if ($directory.Name -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+\z') { continue }
+            $metadata = Join-Path $directory.FullName 'metadata.properties'
+            if (-not (Test-Path -LiteralPath $metadata -PathType Leaf)) { continue }
+            $properties = @{}
+            foreach ($line in Get-Content -LiteralPath $metadata) {
+                if ($line -match '^([a-z_]+)=(.*)$') { $properties[$Matches[1]] = ConvertFrom-PropertiesEscapes $Matches[2] }
+            }
+            $icon = Join-Path $directory.FullName 'icon.ico'
+            if ($null -ne $ReadStamps) {
+                $null = Get-FileStamp $metadata $ReadStamps
+                $null = Get-FileStamp $icon $ReadStamps
+                $null = Get-FileStamp (Join-Path $directory.FullName 'shortcut.properties') $ReadStamps
+                $null = Get-FileStamp (Join-Path $directory.FullName 'no-launcher-activity') $ReadStamps
+            }
+            $apps.Add([PSCustomObject]@{
+                Package = $directory.Name; Label = $(if ($properties.label) { $properties.label } else { $directory.Name })
+                IconPath = $(if (Test-Path -LiteralPath $icon) { $icon } else { $null })
+                Launchable = $properties.launcher -ceq 'true'; IconCandidates = @($metadata, $icon); ShellDir = $directory.FullName
+            })
+        }
+        if ($apps.Count) { return $apps }
+    }
     $packagesFile = Join-Path $root 'data/system/packages.list'
     if (-not (Test-Path -LiteralPath $packagesFile)) { return $apps }
 
@@ -874,7 +986,7 @@ function Update-AppsView($installed, [hashtable] $ReadStamps = $null) {
     $appFiles.Add($icoFile)
     [void]$watched.Add($icoFile)
     $signature = @(foreach ($app in $installed) {
-        $shell = Join-Path $root "data/data/$($app.Package)/gesher-shell"
+        $shell = if ($app.PSObject.Properties['ShellDir']) { $app.ShellDir } else { Join-Path $root "data/data/$($app.Package)/gesher-shell" }
         $paths = @((Join-Path $shell 'shortcut.properties'), (Join-Path $shell 'icon.ico'), (Join-Path $shell 'no-launcher-activity'), $app.IconPath)
         if ($app.PSObject.Properties['IconCandidates']) { $paths += @($app.IconCandidates) }
         foreach ($path in $paths) {
@@ -1103,6 +1215,10 @@ function Receive-PanelRequest([string] $Package = '') {
         if ($Package -and (-not $request -or $request.Package -cne $Package)) { continue }
         $taken = "$($file.FullName).$([guid]::NewGuid().ToString('N')).taken"
         try { Move-Item -LiteralPath $file.FullName -Destination $taken -ErrorAction Stop } catch { continue }
+        if ($script:PrivateDesktop) {
+            try { $null = Invoke-PrivateDesktopCommand @('desktop-state', 'claim', $file.Name) }
+            catch { Move-Item -LiteralPath $taken -Destination $file.FullName -ErrorAction SilentlyContinue; throw }
+        }
         # The selected record is immutable. The successful rename owns the parsed
         # value too; a second read adds I/O and can lose the visit on a transient error.
         Remove-Item -LiteralPath $taken -Force -ErrorAction SilentlyContinue
@@ -2927,6 +3043,32 @@ $btnOpenLogs.Add_Click({
 })
 
 # Attach click events through visual tree dispatcher
+$window.Resources['AppIsolationVisibility'] = if (Test-Path -LiteralPath (Join-Path $here 'gesher-app.exe')) {
+    [System.Windows.Visibility]::Visible
+} else {
+    [System.Windows.Visibility]::Collapsed
+}
+function Show-AppIsolationMenu($button, [string] $pkg) {
+    if ($script:IsBusy) { return }
+    $menu = [System.Windows.Controls.ContextMenu]::new()
+    $menu.PlacementTarget = $button
+    $menu.FlowDirection = $window.FlowDirection
+    foreach ($option in @(
+        @{Text = 'cp_app_isolation_restore'; Mode = 'isolated'},
+        @{Text = 'cp_app_isolation_unisolated'; Mode = 'unisolated'}
+    )) {
+        $item = [System.Windows.Controls.MenuItem]::new()
+        $item.Header = Get-GesherText $option.Text
+        $item.Tag = @{ Package = $pkg; Mode = $option.Mode }
+        $item.Add_Click({
+            param($sender, $event)
+            [void](Start-PanelAction 'AppIsolation' $sender.Tag)
+        })
+        [void]$menu.Items.Add($item)
+    }
+    $menu.IsOpen = $true
+}
+
 $appsList.AddHandler([System.Windows.Controls.Button]::ClickEvent, [System.Windows.RoutedEventHandler]{
     param($sender, $e)
     $box = $e.OriginalSource -as [System.Windows.Controls.CheckBox]
@@ -2941,6 +3083,8 @@ $appsList.AddHandler([System.Windows.Controls.Button]::ClickEvent, [System.Windo
             & $script:OnAppLaunch $pkg
         } elseif ($btn.Content -eq (Get-GesherText 'cp_btn_app_info')) {
             & $script:OnAppDetails $pkg
+        } elseif ($btn.Content -eq (Get-GesherText 'cp_btn_app_isolation')) {
+            Show-AppIsolationMenu $btn $pkg
         } elseif ($btn.Content -eq (Get-GesherText 'cp_btn_uninstall')) {
             & $script:OnAppUninstall $pkg
         } elseif ($btn.Content -eq (Get-GesherText 'cp_btn_proxy')) {

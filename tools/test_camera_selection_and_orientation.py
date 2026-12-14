@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -26,8 +28,12 @@ def main() -> None:
     constants = re.findall(r'static final String BOTH_PREFIX = [^;]+;', wc_src)
     if len(constants) != 1:
         raise ValueError('production camera selection prefix boundary changed')
-    wc_parts = '\n'.join(constants + [
+    device_cache = re.findall(r'private static volatile List<Device> sDevices;', wc_src)
+    if len(device_cache) != 1:
+        raise ValueError('production camera device cache boundary changed')
+    wc_parts = '\n'.join(constants + device_cache + [
         method(wc_src, 'public static final class Device'),
+        method(wc_src, 'public static List<Device> devices()'),
         method(wc_src, 'static List<Device> resolveDevices('),
         method(wc_src, 'static String selectionKey(String windowsId)'),
     ])
@@ -67,17 +73,54 @@ def main() -> None:
             # javac's start-up alone can take most of a minute on a loaded runner.
             timeout=300,
         )
-        subprocess.run(
-            [
-                str(args.java_home / 'bin/java'),
-                '-XX:-UsePerfData',
-                '-Xmx24m',
-                '-cp', str(work),
-                'com.gesher.server.CameraSelectionOrientationHost',
-            ],
-            check=True,
-            timeout=60,
-        )
+        run = [
+            str(args.java_home / 'bin/java'),
+            '-XX:-UsePerfData',
+            '-Xmx24m',
+            '-cp', str(work),
+            'com.gesher.server.CameraSelectionOrientationHost',
+        ]
+        subprocess.run(run, check=True, timeout=60)
+
+        # A fresh VM reads the real settings file through production devices(),
+        # preserving getenv and the per-process cache instead of bypassing the reader.
+        desktop = work / 'desktop'
+        desktop.mkdir()
+        setting = desktop / 'camera-rear'
+        key = base64.urlsafe_b64encode(b'saved-camera').decode('ascii').rstrip('=')
+        both = 'both:' + key
+        cases = [
+            ('missing setting', None, None, 'front'),
+            ('saved rear', key, None, 'rear'),
+            ('saved both', both, None, 'both'),
+            ('BOM and whitespace', '\ufeff  ' + both + '\r\n', None, 'both'),
+            ('prefix without key', 'both:', None, 'front'),
+            ('repeated prefix', 'both:' + both, None, 'front'),
+            ('invalid key', both + '!', None, 'front'),
+            ('size limit', both.ljust(65536), None, 'both'),
+            ('oversize setting', both.ljust(65537), None, 'front'),
+            ('rear environment wins', both, key, 'rear'),
+            ('both environment wins', key, both, 'both'),
+            ('empty environment falls back', both, '', 'both'),
+        ]
+        for name, saved, selected, expected in cases:
+            if saved is None:
+                setting.unlink(missing_ok=True)
+            else:
+                setting.write_bytes(saved.encode('utf-8'))
+            env = os.environ.copy()
+            env.pop('GESHER_CAMERA_REAR_ID', None)
+            env.pop('GESHER_CAMERA_TEST', None)
+            env['GESHER_DESKTOP_RESOURCES'] = str(desktop)
+            if selected is not None:
+                env['GESHER_CAMERA_REAR_ID'] = selected
+            result = subprocess.run(
+                run + ['persisted', expected], env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            )
+            if result.returncode:
+                raise AssertionError(f'Camera setting case {name!r} failed:\n{result.stdout}')
+        print(f'Saved camera selection PASS: {len(cases)} cases')
 
 
 if __name__ == '__main__':

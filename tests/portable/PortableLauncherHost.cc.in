@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <iostream>
@@ -9,47 +10,108 @@
 #include <string>
 #include <vector>
 
-// Host-only Win32 boundaries, not a replacement Windows filesystem.
+// Host-only platform boundaries, not a replacement Windows filesystem or UI.
 using DWORD = uint32_t;
 constexpr DWORD INVALID_FILE_ATTRIBUTES = 0xffffffffu, FILE_ATTRIBUTE_DIRECTORY = 16;
-static std::map<std::wstring, std::wstring> environment;
+constexpr DWORD MAX_PATH = 260, CP_UTF8 = 65001;
+constexpr int GetFileExInfoStandard = 0;
+struct WIN32_FILE_ATTRIBUTE_DATA {
+  DWORD nFileSizeHigh = 0, nFileSizeLow = 0;
+  struct { DWORD dwHighDateTime = 0, dwLowDateTime = 0; } ftLastWriteTime;
+};
+struct Splash { std::wstring app_id, label, icon; };
+static std::map<std::wstring, std::wstring> environment, full_paths;
 static std::map<std::wstring, DWORD> attributes;
+static std::map<std::wstring, WIN32_FILE_ATTRIBUTE_DATA> file_info;
+static std::map<std::wstring, std::string> contents;
+static std::vector<std::wstring> reads;
 static std::wstring expanded;
-static int expansions = 0;
+static int expansions = 0, shortcut_checks = 0;
 static std::wstring Env(const wchar_t* name) { return environment[name]; }
 static DWORD GetFileAttributesW(const wchar_t* path) {
   auto found = attributes.find(path);
   return found == attributes.end() ? INVALID_FILE_ATTRIBUTES : found->second;
+}
+static bool GetFileAttributesExW(const wchar_t* path, int kind, WIN32_FILE_ATTRIBUTE_DATA* output) {
+  if (kind != GetFileExInfoStandard) throw std::runtime_error("unexpected attributes request");
+  auto found = file_info.find(path);
+  if (found == file_info.end()) return false;
+  *output = found->second; return true;
 }
 static void CharLowerBuffW(wchar_t* value, DWORD count) {
   for (DWORD i = 0; i < count; ++i) value[i] = std::towlower(value[i]);
 }
 static DWORD GetFullPathNameW(const wchar_t* path, DWORD size, wchar_t* output, void*) {
   ++expansions;
-  if (environment[L"GESHER_PROFILE"] != path) throw std::runtime_error("wrong profile expanded");
-  if (expanded.empty()) return 0;
-  if (size <= expanded.size()) return static_cast<DWORD>(expanded.size() + 1);
-  std::copy(expanded.begin(), expanded.end(), output); output[expanded.size()] = 0;
-  return static_cast<DWORD>(expanded.size());
+  const auto full = environment[L"GESHER_PROFILE"] == path ? expanded : full_paths.at(path);
+  if (full.empty()) return 0;
+  if (size <= full.size()) return static_cast<DWORD>(full.size() + 1);
+  std::copy(full.begin(), full.end(), output); output[full.size()] = 0;
+  return static_cast<DWORD>(full.size());
+}
+static int MultiByteToWideChar(DWORD page, DWORD flags, const char* input, int count,
+                               wchar_t* output, int size) {
+  if (page != CP_UTF8 || flags != 0 || (output && size < count))
+    throw std::runtime_error("unexpected conversion request");
+  // APK-index paths in this fixture are ASCII. Non-ASCII application labels
+  // exercise the actual Properties.store escape parser below.
+  for (int i = 0; i < count; ++i) {
+    if (static_cast<unsigned char>(input[i]) >= 128) throw std::runtime_error("non-ASCII index fixture");
+    if (output) output[i] = input[i];
+  }
+  return count;
+}
+static bool ReadBytes(const std::wstring& path, std::string* output) {
+  reads.push_back(path);
+  auto found = contents.find(path);
+  if (found == contents.end()) return false;
+  *output = found->second; return true;
+}
+static int GesherUiCurrentLanguage() { return 0; }
+static const wchar_t* GesherUiText(int, const char* key) {
+  if (std::strcmp(key, "brand") != 0) throw std::runtime_error("unexpected UI text");
+  return L"Gesher";
+}
+namespace gesher::shell {
+bool CheckDesktopShortcut(const wchar_t* link, const std::wstring& receipt, bool remove) {
+  ++shortcut_checks;
+  if (remove) throw std::runtime_error("record lookup must not remove a shortcut");
+  return std::wstring(link) == L"C:\\Desktop\\Gesher UI.lnk" && receipt == std::wstring(64, L'a');
+}
 }
 @PRODUCTION_METHODS@
 static int checks = 0;
-static void expect(const std::wstring& here, const std::wstring& expected, const char* message) {
-  if (GetDataDirectory(here) != expected) throw std::runtime_error(message);
+static const std::wstring kInstalled = L"C:\\Program Files\\Gesher";
+static const std::wstring kProfile = L"C:\\User\\Local\\Gesher";
+static const std::wstring kPackage = L"com.gesher.uiapp";
+static void require(bool value, const char* message) {
+  if (!value) throw std::runtime_error(message);
   ++checks;
 }
-int main() {
+static void file(const std::wstring& path, const std::string& bytes = {}) {
+  attributes[path] = 0; contents[path] = bytes;
+}
+static void reset() {
+  environment.clear(); attributes.clear(); contents.clear(); reads.clear();
+  file_info.clear(); full_paths.clear(); expanded.clear(); expansions = shortcut_checks = 0;
   environment[L"LOCALAPPDATA"] = L"C:\\User\\Local";
-  expect(L"U:\\Portable", L"C:\\User\\Local\\Gesher\\data", "ordinary profile");
+  file(kInstalled + L"\\gesher.ico");
+}
+static void expect(const std::wstring& here, const std::wstring& expected, const char* message) {
+  require(GetDataDirectory(here) == expected, message);
+}
+static void profile_selection() {
+  reset();
+  expect(L"U:\\Portable", kProfile + L"\\data", "ordinary profile");
   attributes[L"U:\\Portable\\Data"] = FILE_ATTRIBUTE_DIRECTORY;
-  expect(L"U:\\Portable", L"C:\\User\\Local\\Gesher\\data", "bare Data is not portable");
+  expect(L"U:\\Portable", kProfile + L"\\data", "bare Data is not portable");
   attributes[L"U:\\Portable\\portable.marker"] = FILE_ATTRIBUTE_DIRECTORY;
-  expect(L"U:\\Portable", L"C:\\User\\Local\\Gesher\\data", "marker directory is not a file");
+  expect(L"U:\\Portable", kProfile + L"\\data", "marker directory is not a file");
   attributes[L"U:\\Portable\\portable.marker"] = 0;
   expect(L"U:\\Portable", L"U:\\Portable\\Data\\data", "flat portable root");
   expect(L"U:\\Portable\\App", L"U:\\Portable\\Data\\data", "archive runtime App layout");
   expect(L"U:\\Portable\\aPP", L"U:\\Portable\\Data\\data", "App is case insensitive");
-  expect(L"U:\\Portable\\Other", L"C:\\User\\Local\\Gesher\\data", "parent marker requires App layout");
+  expect(L"U:\\Portable\\Other", kProfile + L"\\data", "parent marker requires App layout");
   attributes[L"U:\\Portable\\App\\portable.marker"] = 0;
   expect(L"U:\\Portable\\App", L"U:\\Portable\\App\\Data\\data", "own marker takes precedence");
   environment[L"ANDROID_DATA"] = L"/mnt/z/old-profile/data";
@@ -57,9 +119,119 @@ int main() {
   environment[L"GESHER_PROFILE"] = L"..\\new-profile";
   expanded = L"C:\\Caller\\new-profile";
   expect(L"U:\\Portable", expanded + L"\\data", "explicit new profile takes precedence");
-  if (expansions != 2) throw std::runtime_error("explicit profile did not use Win32 full path API");
-  ++checks;
+  require(expansions == 2, "explicit profile did not use Win32 full path API");
   expanded.clear();
   expect(L"U:\\Portable", L"", "invalid profile must not use another profile");
-  std::cout << "PASS: production native profile selection (" << checks << " checks)\n";
+}
+static void expect_splash(const std::wstring& here, const std::wstring& label,
+                         const std::wstring& icon, const char* message,
+                         const std::vector<std::wstring>& args = {L"launch", kPackage},
+                         const std::wstring& app_id = L"Gesher.App.com.gesher.uiapp") {
+  Splash splash;
+  require(SplashFor(here, args, &splash), message);
+  require(splash.label == label, message);
+  require(splash.icon == icon, message);
+  require(splash.app_id == app_id, message);
+}
+static void published_presentation() {
+  struct Profile { const wchar_t* here; const wchar_t* profile; const wchar_t* marker; bool explicit_profile; };
+  const Profile cases[] = {
+      {L"C:\\Program Files\\Gesher", L"C:\\User\\Local\\Gesher", L"", false},
+      {L"U:\\Portable", L"U:\\Portable\\Data", L"U:\\Portable\\portable.marker", false},
+      {L"U:\\Portable\\App", L"U:\\Portable\\Data", L"U:\\Portable\\portable.marker", false},
+      {L"U:\\Portable\\App", L"C:\\Caller\\chosen", L"U:\\Portable\\portable.marker", true}};
+  for (const auto& choice : cases) {
+    reset();
+    if (*choice.marker) file(choice.marker);
+    if (choice.explicit_profile) { environment[L"GESHER_PROFILE"] = L"..\\chosen"; expanded = choice.profile; }
+    environment[L"ANDROID_DATA"] = L"Z:\\unrelated\\data";
+    environment[L"GESHER_SHORTCUTS"] = L"0";
+    const auto published = std::wstring(choice.profile) + L"\\public-shell\\" + kPackage;
+    const auto legacy = std::wstring(choice.profile) + L"\\data\\data\\" + kPackage + L"\\gesher-shell";
+    file(kProfile + L"\\public-shell\\" + kPackage + L"\\metadata.properties", "label=Other profile\n");
+    file(legacy + L"\\shortcut.properties", "label=Stale private label\n");
+    file(legacy + L"\\icon.ico");
+    // The producer uses Properties.store(OutputStream), including for Unicode.
+    file(published + L"\\metadata.properties", "format=Gesher public shell v1\npackage=com.gesher.uiapp\nlabel=Gesher UI \\u00e9\nlauncher=true\n");
+    file(published + L"\\icon.ico");
+    expect_splash(choice.here, L"Gesher UI \u00e9", published + L"\\icon.ico", "published profile presentation");
+    require(reads == std::vector<std::wstring>{published + L"\\metadata.properties"},
+            "public presentation must not read legacy or another profile");
+    file(published + L"\\shortcut.properties", "label=Stale shortcut label\n");
+    expect_splash(choice.here, L"Gesher UI \u00e9", published + L"\\icon.ico", "presentation takes precedence over shortcut label");
+  }
+}
+static void presentation_fallbacks() {
+  reset();
+  const auto published = kProfile + L"\\public-shell\\" + kPackage;
+  const auto legacy = kProfile + L"\\data\\data\\" + kPackage + L"\\gesher-shell";
+  file(published + L"\\shortcut.properties", "label=Public shortcut\n");
+  file(published + L"\\icon.ico");
+  expect_splash(kInstalled, L"Public shortcut", published + L"\\icon.ico", "public shortcut compatibility");
+  attributes.erase(published + L"\\shortcut.properties"); contents.erase(published + L"\\shortcut.properties");
+  file(legacy + L"\\shortcut.properties", "label=Legacy \\u00e9\n"); file(legacy + L"\\icon.ico");
+  expect_splash(kInstalled, L"Legacy \u00e9", legacy + L"\\icon.ico", "standalone shortcut compatibility");
+  file(published + L"\\metadata.properties", "label=\n");
+  expect_splash(kInstalled, kPackage, published + L"\\icon.ico", "empty public label cannot adopt stale private label");
+  reset();
+  expect_splash(kInstalled, kPackage, kInstalled + L"\\gesher.ico", "missing presentation retains package and brand icon");
+  environment[L"GESHER_PROFILE"] = L"..\\invalid";
+  reads.clear();
+  expect_splash(kInstalled, kPackage, kInstalled + L"\\gesher.ico", "invalid profile cannot select another cache");
+  require(reads.empty(), "invalid profile must not read relative or ordinary metadata");
+  for (const auto& args : std::vector<std::vector<std::wstring>>{
+           {L"install", L"uiapp.apk"}, {L"launch", kPackage, L"--headless"},
+           {L"launch", kPackage, L"--single-process"}}) {
+    Splash splash;
+    require(!SplashFor(kInstalled, args, &splash), "non-window command must not show a splash");
+  }
+}
+static void apk_presentation() {
+  reset();
+  const std::wstring apk = L"C:\\Downloads\\ui app.apk", cache_icon = L"C:\\icon.ico";
+  const auto published = kProfile + L"\\public-shell\\" + kPackage;
+  file(apk); file(cache_icon); full_paths[apk] = apk;
+  WIN32_FILE_ATTRIBUTE_DATA info; info.nFileSizeLow = 17;
+  constexpr uint64_t ticks = 116444736000000000ULL + 1000 * 10000ULL;
+  info.ftLastWriteTime.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+  info.ftLastWriteTime.dwLowDateTime = static_cast<DWORD>(ticks);
+  file_info[apk] = info;
+  const auto index = kProfile + L"\\data\\system\\apk-icons.list";
+  file(index, "17\t1000\tC:\\icon.ico\tcom.gesher.uiapp\n");
+  file(published + L"\\metadata.properties", "label=Gesher UI\n"); file(published + L"\\icon.ico");
+  expect_splash(kInstalled, L"Gesher UI", published + L"\\icon.ico", "known APK uses published application presentation", {L"launch", apk});
+  file(index, "17\t1000\tC:\\icon.ico\t-\n");
+  expect_splash(kInstalled, L"ui app", cache_icon, "unknown APK retains file label and cached icon", {L"launch", apk}, L"");
+  file(index, "18\t1000\tC:\\icon.ico\tcom.gesher.uiapp\n");
+  expect_splash(kInstalled, L"ui app", kInstalled + L"\\gesher.ico", "mismatched APK index is ignored", {L"launch", apk}, L"");
+}
+static void desktop_receipts() {
+  reset();
+  const auto data = kProfile + L"\\data", published = kProfile + L"\\public-shell\\" + kPackage;
+  const auto legacy = data + L"\\data\\" + kPackage + L"\\gesher-shell";
+  const auto valid = "desktop_link=C:\\\\Desktop\\\\Gesher UI.lnk\ndesktop_link_receipt=" + std::string(64, 'a') + "\n";
+  file(published + L"\\metadata.properties", "label=Gesher UI\n");
+  file(published + L"\\shortcut.properties", valid);
+  require(DesktopLinkRecorded(data, kPackage), "public desktop receipt must reach existing identity verifier");
+  require(shortcut_checks == 1, "public desktop receipt was not verified");
+  file(published + L"\\shortcut.properties", "desktop_link=C:\\\\Desktop\\\\Gesher UI.lnk\ndesktop_link_receipt=wrong\n");
+  require(!DesktopLinkRecorded(data, kPackage), "invalid public shortcut receipt must remain rejected");
+  file(legacy + L"\\shortcut.properties", valid);
+  attributes.erase(published + L"\\shortcut.properties"); contents.erase(published + L"\\shortcut.properties");
+  require(!DesktopLinkRecorded(data, kPackage), "public package must not adopt a stale private shortcut receipt");
+  require(shortcut_checks == 2, "missing public receipt unexpectedly reached shortcut verifier");
+  attributes.erase(published + L"\\metadata.properties"); contents.erase(published + L"\\metadata.properties");
+  require(DesktopLinkRecorded(data, kPackage), "standalone desktop receipt compatibility");
+  require(!DesktopLinkRecorded(L"", kPackage), "invalid profile cannot verify another desktop shortcut");
+}
+int main() {
+  try {
+    profile_selection(); published_presentation(); presentation_fallbacks();
+    apk_presentation(); desktop_receipts();
+    std::cout << "PASS: production native profile and splash selection (" << checks << " checks)\n";
+    return 0;
+  } catch (const std::exception& failure) {
+    std::cerr << "FAIL: " << failure.what() << '\n';
+    return 1;
+  }
 }

@@ -40,6 +40,7 @@ def main() -> None:
         (args.output / (path.name + ".imports.txt")).write_text(imports)
     selected = ["compat/posix", "compat/binder", "probes/binder",
                 "compat/framework/app_container.cc", "compat/framework/app_container.h",
+                "compat/usb_storage/native_network_policy.cc", "compat/usb_storage/native_network_policy.h",
                 "tests/native/unix_rights_process_test.cc", "tests/native/unix_rights_test.c",
                 "tests/native/unix_seqpacket_test.c", "tests/native/unix_seqpacket_contract.inc",
                 "tools/unix-rights-retirement", "tools/revocable-component/job_runner.cc",

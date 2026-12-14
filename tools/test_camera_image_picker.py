@@ -223,6 +223,7 @@ public final class ParcelFileDescriptor implements java.io.Closeable {
     final File file;
     private boolean closed;
     private ParcelFileDescriptor(File file) { this.file = file; OPEN.incrementAndGet(); }
+    public static ParcelFileDescriptor adoptFd(int fd) { throw new AssertionError("Unexpected native descriptor in host fixture"); }
     public static ParcelFileDescriptor open(File file, int mode) throws FileNotFoundException {
         if (mode != MODE_READ_ONLY) throw new IllegalArgumentException("read-only expected");
         if (!file.isFile()) throw new FileNotFoundException(file.getPath());
@@ -344,6 +345,7 @@ final class ActivityManagerService {
 }
 
 PRODUCTION = [
+    ROOT / 'app/java/com/gesher/server/DesktopFiles.java',
     SERVER / 'CameraImageFallback.java',
     SERVER / 'CameraImageSource.java',
     SERVER / 'CameraSourceService.java',

@@ -268,8 +268,9 @@ public final class AccountSecurityTest {
         Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
         Object atm = construct(atmType, new Class<?>[] {pm}, packageManager);
         Object created = construct(Class.forName("com.gesher.server.Services$Created"),
-                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"), Map.class},
-                packageManager, atm, null, null, new java.util.HashMap<>());
+                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"),
+                        Class.forName("com.gesher.server.UsbService"), Map.class},
+                packageManager, atm, null, null, null, new java.util.HashMap<>());
         java.lang.reflect.Field sLast = servicesType.getDeclaredField("sLast");
         sLast.setAccessible(true);
         Object previousCreated = sLast.get(null);
@@ -355,8 +356,16 @@ public final class AccountSecurityTest {
     }
 
     private static void remoteDenied(String[] args) throws Exception {
-        IAccountManager manager = IAccountManager.Stub.asInterface(ServiceManager.getService("account"));
+        require(android.os.Process.myUid() >= android.os.Process.FIRST_APPLICATION_UID
+                        && android.os.Binder.getCallingUid() == android.os.Process.myUid(),
+                "Remote denial requires the enrolled ordinary application UID");
+        android.os.IBinder accountBinder = ServiceManager.getService("account");
+        require(accountBinder != null && accountBinder.getClass().getName().equals("android.os.BinderProxy"),
+                "Actual remote account service required");
+        IAccountManager manager = IAccountManager.Stub.asInterface(accountBinder);
         require(manager != null, "A real system server is required");
+        System.out.println("AccountSecurityTest: remote caller uid=" + android.os.Process.myUid()
+                + " pid=" + android.os.Process.myPid());
         Account account = new Account(args.length > 1 ? args[1] : "retained-account@example.test",
                 args.length > 2 ? args[2] : "com.gesher.devsvc.account");
         denied(() -> manager.getPassword(account));
@@ -794,6 +803,7 @@ public final class AccountSecurityTest {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
+        args = FixtureProtectedOperator.prepare(args);
         if (args.length > 0 && args[0].equals("grant-probe")) {
             android.content.pm.IPackageManager packages = android.content.pm.IPackageManager.Stub.asInterface(
                     ServiceManager.getService("package"));

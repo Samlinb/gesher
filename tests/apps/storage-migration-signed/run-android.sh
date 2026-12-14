@@ -20,7 +20,7 @@ shasum -a 256 "$apk"
 device install "$apk"
 trap 'device uninstall "$package" >/dev/null' EXIT
 started=$(device shell date '+%m-%d\ %H:%M:%S.000' | tr -d '\r')
-pids=" "
+processes=" "
 token=
 for step in ce-to-de de-to-ce verified; do
     device shell am start -W -n "$package/.MigrationActivity"
@@ -33,15 +33,16 @@ for step in ce-to-de de-to-ce verified; do
     printf '%s\n' "$output"
     [[ $output != *'StorageMigration: FAIL '* ]] || exit 1
     result=$(printf '%s\n' "$output" |
-        sed -n "s/.*StorageMigration: PASS step=$step pid=\([0-9]*\) fixture-id=\([a-f0-9-]*\).*/\1 \2/p")
-    if [[ ! $result =~ ^([0-9]+)\ ([a-f0-9-]+)$ ]]; then
+        sed -n "s/.*StorageMigration: PASS step=$step pid=\([0-9]*\) fixture-id=\([a-f0-9-]*\) process-start=\([0-9]*\).*/\1 \2 \3/p")
+    if [[ ! $result =~ ^([0-9]+)\ ([a-f0-9-]+)\ ([1-9][0-9]*)$ ]]; then
         echo "Missing or duplicate result for $step" >&2
         exit 1
     fi
     pid=${BASH_REMATCH[1]}
     current_token=${BASH_REMATCH[2]}
-    [[ $pids != *" $pid "* && ( -z $token || $token == "$current_token" ) ]] || exit 1
-    pids+="$pid "
+    process="$pid:${BASH_REMATCH[3]}"
+    [[ $processes != *" $process "* && ( -z $token || $token == "$current_token" ) ]] || exit 1
+    processes+="$process "
     token=$current_token
     device shell am force-stop "$package"
 done

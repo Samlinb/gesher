@@ -48,6 +48,7 @@ final class Shell {
     static String urlProtocolOwner(String scheme) { ++calls; return null; }
 }
 final class AppShell {
+    private static File publicShellCache;
     static final String FOLDER = "Gesher Apps", ENV_SHORTCUTS = "GESHER_SHORTCUTS";
     static final String RECORD = "shortcut.properties", ICON = "icon.ico";
     static final String PROTOCOLS = "url-protocols.properties", NO_LAUNCHER = "no-launcher-activity";

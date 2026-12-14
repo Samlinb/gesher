@@ -16,8 +16,10 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "gesher_window.h"
 #include "layered_bitmap.h"
@@ -25,6 +27,9 @@
 #include "touchpad_pinch.h"
 #include "drop_target.h"
 #include "window_frame.h"
+#include "../../locale/ui_locale.h"
+#include <gesher/binder_endpoint.h>
+#include <gesher/drop_mount.h>
 
 namespace gesher {
 namespace {
@@ -32,6 +37,12 @@ namespace {
 std::atomic<Window::RetireCallback> g_retire_callback{nullptr};
 
 constexpr wchar_t kClassName[] = L"GesherWindow";
+
+void TaskMenuTrace(const char* phase, int items, DWORD error = ERROR_SUCCESS, bool failure = false) {
+  wchar_t enabled[2]{};
+  if (!failure && (GetEnvironmentVariableW(L"GESHER_TASK_MENU_TRACE", enabled, 2) != 1 || enabled[0] != L'1')) return;
+  std::fprintf(stderr, "Gesher task-menu: %s items=%d win32=%lu\n", phase, items, static_cast<unsigned long>(error));
+}
 
 std::wstring Widen(const std::string& s) {
   if (s.empty()) return std::wstring();
@@ -188,12 +199,13 @@ std::string Narrow(const std::wstring& w) {
 }
 
 constexpr wchar_t kBackStateProp[] = L"GesherBackState";  // 1 hot, 2 pressed
+constexpr wchar_t kRtlFrameProp[] = L"GesherRtlFrame";
 int BackState(HWND hwnd) {
   return static_cast<int>(reinterpret_cast<intptr_t>(GetPropW(hwnd, kBackStateProp)));
 }
 
 void PaintBackBar(HWND hwnd) {
-  window_presentation::PaintBackBar(hwnd, BackState(hwnd));
+  window_presentation::PaintBackBar(hwnd, BackState(hwnd), GetPropW(hwnd, kRtlFrameProp) != nullptr);
 }
 
 void SetBackState(HWND hwnd, int state) {
@@ -400,13 +412,43 @@ void Window::Run(std::wstring title, int width, int height) {
                               GetModuleHandleW(nullptr), this);
   const DWORD create_error = hwnd == nullptr ? GetLastError() : 0;
   if (hwnd != nullptr && !popup_) {
+    // GetSystemMenu creates the window's mutable menu on first use. Initialize
+    // it on its own UI thread before publishing the HWND to desktop observers;
+    // an external observer must only borrow the already-created native menu.
+    HMENU menu = GetSystemMenu(hwnd, FALSE);
+    const bool valid_menu = menu != nullptr && IsMenu(menu);
+    TaskMenuTrace("initialized", valid_menu ? GetMenuItemCount(menu) : 0,
+        valid_menu ? ERROR_SUCCESS : ERROR_INVALID_MENU_HANDLE, !valid_menu);
+    if (GesherDesktopRtl()) {
+      GesherSetNonclientRtl(hwnd, TRUE);
+      SetPropW(hwnd, kRtlFrameProp, reinterpret_cast<HANDLE>(1));
+    }
     std::wstring id = ProcessAppUserModelId();
     if (!id.empty() && SUCCEEDED(SetWindowAppUserModelId(hwnd, id))) {
       app_user_model_id_ = Narrow(id);
     }
   }
+  std::shared_ptr<gesher::drop_mount::Channel> hosted_drop;
+  std::thread hosted_poll;
   if (hwnd != nullptr) {
-    gesher::windows::RegisterWindowDropTarget(hwnd);
+    const bool guest = gesher::binder_endpoint::Current().IsGuest();
+    if (guest) hosted_drop = gesher::drop_mount::Channel::Attach(hwnd);
+    if (!guest) {
+      gesher::windows::RegisterWindowDropTarget(hwnd);
+    } else if (hosted_drop) {
+      hosted_poll = std::thread([hosted_drop, hwnd] {
+        gesher::drop_mount::Event event;
+        while (hosted_drop->Poll(&event)) {
+          if (event.action) {
+            gesher::windows::DispatchDragToSession(hwnd, static_cast<int>(event.action), event.x, event.y,
+                event.paths.empty() ? nullptr : &event.paths, event.text, event.file_drag, true);
+          } else {
+            Sleep(22);
+          }
+        }
+        if (!hosted_drop->Detached()) hosted_drop->Close();
+      });
+    }
   }
   {
     std::lock_guard<std::mutex> lock(create_mutex_);
@@ -456,7 +498,10 @@ void Window::Run(std::wstring title, int width, int height) {
   }
   layered_bitmap_.reset();
   DetachTouchpadPinch();
-  if (hwnd != nullptr) {
+  if (hosted_drop) {
+    hosted_drop->Detach();
+    hosted_poll.join();
+  } else if (hwnd != nullptr) {
     gesher::windows::RevokeWindowDropTarget(hwnd);
   }
   if (SUCCEEDED(ole)) {
@@ -590,12 +635,15 @@ void Window::SetTaskMenu(const std::vector<std::string>& labels_utf8, int checke
     }
     task_menu_checked_ = checked;
   }
-  if (hwnd_ != nullptr) PostMessageW(static_cast<HWND>(hwnd_), kMsgTaskMenu, 0, 0);
+  if (hwnd_ != nullptr) {
+    const BOOL posted = PostMessageW(static_cast<HWND>(hwnd_), kMsgTaskMenu, 0, 0);
+    TaskMenuTrace("post", static_cast<int>(labels_utf8.size()), posted ? ERROR_SUCCESS : GetLastError(), !posted);
+  }
 }
 
 void Window::ApplyTaskMenu() {
   HMENU menu = GetSystemMenu(static_cast<HWND>(hwnd_), FALSE);
-  if (menu == nullptr) return;
+  if (menu == nullptr) { TaskMenuTrace("system-menu-unavailable", 0, GetLastError(), true); return; }
   for (int i = 0; i < task_menu_shown_; i++) {
     DeleteMenu(menu, kTaskMenuFirst + 16 * i, MF_BYCOMMAND);
   }
@@ -608,14 +656,18 @@ void Window::ApplyTaskMenu() {
     labels = task_menu_;
     checked = task_menu_checked_;
   }
-  if (labels.empty()) return;
+  if (labels.empty()) { TaskMenuTrace("cleared", GetMenuItemCount(menu)); return; }
   int n = static_cast<int>(labels.size());
   for (int i = 0; i < n; i++) {
     UINT flags = MF_BYPOSITION | MF_STRING | (i == checked ? MF_CHECKED : MF_UNCHECKED);
-    InsertMenuW(menu, i, flags, kTaskMenuFirst + 16 * i, labels[i].c_str());
+    if (!InsertMenuW(menu, i, flags, kTaskMenuFirst + 16 * i, labels[i].c_str())) {
+      TaskMenuTrace("insert-failed", i, GetLastError(), true); return;
+    }
+    task_menu_shown_++;
   }
-  InsertMenuW(menu, n, MF_BYPOSITION | MF_SEPARATOR, kTaskMenuSeparator, nullptr);
-  task_menu_shown_ = n;
+  if (!InsertMenuW(menu, n, MF_BYPOSITION | MF_SEPARATOR, kTaskMenuSeparator, nullptr))
+    TaskMenuTrace("separator-failed", n, GetLastError(), true);
+  TaskMenuTrace("applied", GetMenuItemCount(menu));
 }
 
 void Window::ResizeBuffer(int width, int height) {
@@ -825,6 +877,13 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       PaintBackBar(hwnd);
       return r;
     }
+    case WM_SYSCOLORCHANGE:
+    case WM_SETTINGCHANGE:
+      if (!popup_) PaintBackBar(hwnd);
+      return -1;
+    case WM_NCDESTROY:
+      RemovePropW(hwnd, kRtlFrameProp);
+      return -1;
     case WM_NCMOUSEMOVE:
       if (popup_) return -1;
       if (wparam == static_cast<WPARAM>(window_presentation::kHitBack)) {

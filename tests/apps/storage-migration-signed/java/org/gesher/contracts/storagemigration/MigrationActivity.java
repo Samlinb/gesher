@@ -68,7 +68,21 @@ public final class MigrationActivity extends Activity {
                 step = "verified";
             }
         }
-        Log.i(TAG, "PASS step=" + step + " pid=" + Process.myPid() + " fixture-id=" + token);
+        long pid = Process.myPid();
+        String stat;
+        try (var input = new java.io.RandomAccessFile("/proc/self/stat", "r")) {
+            stat = input.readLine();
+        }
+        require(stat != null && stat.startsWith(pid + " ("), "own process stat");
+        // comm may contain spaces or parentheses; field 3 starts after its final ')'.
+        int close = stat.lastIndexOf(')');
+        require(close > stat.indexOf('('), "process comm field");
+        String[] fields = stat.substring(close + 1).trim().split("\\s+");
+        require(fields.length > 19, "process start-time field");
+        long started = Long.parseLong(fields[19]); // proc(5) field 22, real OS birth ticks.
+        require(started > 0, "positive process birth");
+        Log.i(TAG, "PASS step=" + step + " pid=" + pid + " fixture-id=" + token
+                + " process-start=" + started);
     }
 
     private void writeState(String state) throws Exception {

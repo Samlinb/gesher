@@ -21,6 +21,8 @@ public final class Camera2CaptureDispatchHost {
     private final CountingMap mStreams = new CountingMap();
     private final ArrayDeque<Frame> frames = new ArrayDeque<>();
     private final String mCameraId = "test";
+    private static final String ATTRIBUTION_TAG = "dispatch-host";
+    private final String mAttributionTag = ATTRIBUTION_TAG;
     private final Device mDevice = new Device();
     private final CameraService mService = new CameraService();
     private final Callbacks mCallbacks = new Callbacks();
@@ -197,6 +199,14 @@ public final class Camera2CaptureDispatchHost {
             }
         }
         static Capture open(String device, int width, int height) throws OpenException {
+            if (@REQUIRE_ATTRIBUTION@) throw new AssertionError("camera open lost attribution");
+            return recordOpen(width, height);
+        }
+        static Capture open(String device, int width, int height, String attributionTag) throws OpenException {
+            if (!ATTRIBUTION_TAG.equals(attributionTag)) throw new AssertionError("camera open changed attribution");
+            return recordOpen(width, height);
+        }
+        private static Capture recordOpen(int width, int height) throws OpenException {
             opens++; openWidth = width; openHeight = height;
             event("open:" + width + "x" + height);
             if (openFails) { openFails = false; throw new OpenException(); }
@@ -213,6 +223,10 @@ public final class Camera2CaptureDispatchHost {
         static WindowsCamera.Capture open(String device, int width, int height, Choice choice)
                 throws WindowsCamera.OpenException {
             return WindowsCamera.open(device, width, height);
+        }
+        static WindowsCamera.Capture open(String device, int width, int height, Choice choice,
+                String attributionTag) throws WindowsCamera.OpenException {
+            return WindowsCamera.open(device, width, height, attributionTag);
         }
     }
     private static final class CameraFrames {

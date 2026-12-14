@@ -310,9 +310,21 @@ Check 'services: real activity options, specific intent ordering and manifest fi
 
 # A real installed base plus two isolated feature APKs, including an inter-feature
 # dependency. Reject malformed updates before publishing or stopping the old app.
-$splitPackageOut = FixesRun ($dvmFixes + 'gesher.services.SplitPackageContractTest' +
-  (NoDrive "$Dir/split-package-fixtures.zip")) 150
+$splitPackageArguments = $dvmFixes + 'gesher.services.SplitPackageContractTest' +
+  (NoDrive "$Dir/split-package-fixtures.zip")
+$splitPackageOut = FixesRun $splitPackageArguments 150
 $splitPackageCode = $LASTEXITCODE
+if ($splitPackageCode -ne 0) {
+  # Retain the original untraced failure as the verdict. A fresh synthetic
+  # diagnostic process can reveal the swallowed I/O cause without replacing it.
+  $previousInstallTrace = $env:GESHER_TRACE_INSTALL_SESSION
+  try {
+    $env:GESHER_TRACE_INSTALL_SESSION = '1'
+    $splitPackageDiagnostic = FixesRun $splitPackageArguments 150
+    Write-Host 'Split package failure diagnostic (original untraced result retained):'
+    Write-Host $splitPackageDiagnostic
+  } finally { $env:GESHER_TRACE_INSTALL_SESSION = $previousInstallTrace }
+}
 Check 'services: installed feature manifests, isolated split DEX/resources and failed-update preservation' {
   $global:LASTEXITCODE = $splitPackageCode
   $splitPackageOut
@@ -472,7 +484,7 @@ $appOpsCode = $LASTEXITCODE
 Check 'services: AppOps defaults, authority, attributed delivery, foreground lifecycle and signed persistence' {
   $global:LASTEXITCODE = $appOpsCode
   $appOpsOut
-} @('AppOpsContractTest all passed: 670 checks; binder=true')
+} @('AppOpsContractTest all passed: 674 checks; binder=true')
 
 $specialAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'SpecialAccessTest') 90
 $specialAccessCode = $LASTEXITCODE

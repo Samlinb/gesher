@@ -230,10 +230,17 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
      * autofocus (null for a fixed-focus one); the capture thread's alone.
      */
     private CameraAutoFocus mAutoFocus;
+    private final String mAttributionTag;
 
     CameraDeviceUser(CameraService service, String cameraId, WindowsCamera.Device device,
             ICameraDeviceCallbacks callbacks) {
+        this(service, cameraId, device, callbacks, null);
+    }
+
+    CameraDeviceUser(CameraService service, String cameraId, WindowsCamera.Device device,
+            ICameraDeviceCallbacks callbacks, String attributionTag) {
         mService = service;
+        mAttributionTag = attributionTag;
         mCameraId = cameraId;
         mDevice = device;
         mCallbackQueue = new CameraCallbacks(cameraId, callbacks, () -> {
@@ -985,6 +992,8 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** Opens the device at its offered size nearest to {@code size}, as mCapture. */
     private void open(Size size) throws WindowsCamera.OpenException {
         long start = SystemClock.elapsedRealtime();
+        final boolean trace = "1".equals(System.getenv("GESHER_MEDIA_TRACE_RECORD"));
+        if (trace) CameraService.log("open phase trace: access-begin");
         if (!mService.startCapture(mCameraId, this)) {
             disabled();
             throw new ServiceSpecificException(ICameraService.ERROR_DISABLED,
@@ -1000,7 +1009,9 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         WindowsCamera.Capture capture = null;
         boolean disconnected;
         try {
-            capture = CameraImageSource.open(mDevice.id, size.getWidth(), size.getHeight(), mSourceChoice);
+            if (trace) CameraService.log("open phase trace: source-begin");
+            capture = CameraImageSource.open(mDevice.id, size.getWidth(), size.getHeight(), mSourceChoice, mAttributionTag);
+            if (trace) CameraService.log("open phase trace: source-complete");
         } catch (WindowsCamera.OpenException | RuntimeException | Error e) {
             mService.captureFailedToOpen(mCameraId, this);
             throw e;

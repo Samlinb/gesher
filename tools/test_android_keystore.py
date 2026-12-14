@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from test_keystore_fallback import build_crypto_library
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,6 +34,7 @@ def main() -> None:
     java = args.java_home / "bin/java"
     with tempfile.TemporaryDirectory(prefix="gesher-android-keystore-") as directory:
         work = Path(directory)
+        build_crypto_library(args.java_home, work)
         classes = work / "classes"
         classes.mkdir()
         library = work / "libandroid_keystore_host.so"
@@ -41,7 +43,8 @@ def main() -> None:
                         str(ROOT / "tests/component-caller/framework_host.c"), "-o", str(library)], check=True)
         subprocess.run([str(args.java_home / "bin/javac"), "-encoding", "UTF-8", "-cp", classpath,
                         "-d", str(classes),
-                        str(ROOT / "tests/keystore/com/gesher/app/AndroidKeyStoreContractTest.java")], check=True)
+                        str(ROOT / "tests/keystore/com/gesher/app/AndroidKeyStoreContractTest.java"),
+                        str(ROOT / "tests/biometrics/keystore/ProtectionFixture.java")], check=True)
         keys = work / "imports.p12"
         for alias, algorithm in (("rsa", ["-keyalg", "RSA", "-keysize", "2048"]),
                                  ("ec", ["-keyalg", "EC", "-groupname", "secp256r1"]),

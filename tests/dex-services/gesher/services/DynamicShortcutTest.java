@@ -13,6 +13,7 @@ import com.gesher.app.shell.AppShell;
 import com.gesher.app.shell.Shell;
 import com.gesher.server.ApkPackage;
 import com.gesher.server.CallerIdentity;
+import com.gesher.server.Device;
 import com.gesher.server.PackageManagerService;
 import com.gesher.server.Zygote;
 import java.lang.reflect.Constructor;
@@ -60,6 +61,13 @@ public final class DynamicShortcutTest {
     public static void main(String[] args) throws Exception {
         if(args.length==2 && args[0].equals("--publish")) {
             System.loadLibrary("android_runtime");
+            java.util.Properties state=Device.read(Device.stateFile());
+            require(state!=null && "true".equals(state.getProperty(Device.STATE_PROTECTED))
+                    && java.util.Objects.equals(System.getenv("GESHER_BINDER"),state.getProperty(Device.STATE_DEVICE))
+                    && Device.alive(state,Device.BINDERD) && Device.alive(state,Device.SYSTEM_SERVER),
+                    "CLI shortcut fixture requires the actual owner-authenticated device");
+            require(Zygote.nativePrepareProtectedOperator(Device.pid(state,Device.BINDERD),
+                    Device.startTime(state,Device.BINDERD)),"CLI shortcut owner-shell admission failed");
             android.content.pm.IPackageManager pm=android.content.pm.IPackageManager.Stub.asInterface(android.os.ServiceManager.getService("package"));
             android.content.pm.PackageInfo installed=pm.getPackageInfo(args[1],android.content.pm.PackageManager.GET_ACTIVITIES,0);
             require(installed!=null && installed.activities!=null && installed.activities.length>0,"CLI fixture has no activity");

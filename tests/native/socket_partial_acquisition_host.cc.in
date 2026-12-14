@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -111,6 +112,10 @@ HANDLE CreateThread(void*, size_t, DWORD (*entry)(void*), void*, DWORD, void*) {
   return fixture::H(fixture::kWorker);
 }
 void Sleep(DWORD) {}
+// Only the protected endpoint inspects ApplicationSharedMemory; this client
+// is never that endpoint, so the file-type probe is unreachable.
+constexpr DWORD FILE_TYPE_DISK = 1;
+DWORD GetFileType(HANDLE) { std::abort(); }
 
 namespace gesher {
 int ErrnoFromWin32(DWORD error) {
@@ -164,6 +169,12 @@ class Gate {
 };
 void RunAfterGates(void (*callback)()) { callback(); }
 }
+// Loopback relays are never attached to these canonical shared sockets; the
+// relay and datagram close paths have their own fixtures.
+namespace loopback_relay {
+class Client { public: void Close() { std::abort(); } };
+class DatagramClient { public: int CommitClose() { std::abort(); } void Close() { std::abort(); } };
+}
 @OWNER_DECL@
 @PIN_DECL@
 int PinSocketTransfer(const SocketFd&, std::shared_ptr<SocketTransferPin>*);
@@ -185,6 +196,15 @@ bool NativeSocketKind(Socket, uint32_t* family, uint32_t* type) {
 int SetLinger(Socket, bool, int) { return fixture::linger_error ? (errno = fixture::linger_error, -1) : 0; }
 void SeqpacketBeforeCloseImpl(Socket, SocketDescription&) { std::abort(); }
 void UnixPairBeforeClose(Socket, SocketDescription&) {}
+int ErrnoFromWsa(int) { std::abort(); }
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->datagram_relay : nullptr;
+}
+std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
+  return description ? description->relay : nullptr;
+}
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
 @QUARANTINE@
 @CLOSE@
 @BIND@
@@ -194,7 +214,7 @@ void UnixPairBeforeClose(Socket, SocketDescription&) {}
 namespace ws = gesher::ws;
 namespace shared = gesher::socket_shared;
 @PREPARE@
-uint64_t LegacySocketMetadata(const ws::SocketDescription&) { return 1; }
+uint64_t LegacySocketMetadata(const ws::SocketDescription&, bool) { return 1; }
 @PIN@
 @PIN_DESTRUCTOR@
 
@@ -203,6 +223,7 @@ namespace wire = binder_wire;
 struct DeliveredHandle {
   uint64_t native = 0, metadata = 0, section = 0;
   uint32_t kind = 0;
+  uint64_t gate = 0;
 };
 @DELIVERED@
 struct binder_fd_object { uint32_t pad_flags = 0; uint64_t pad_binder = 0, cookie = 0; uint32_t fd = 0; };
@@ -214,7 +235,13 @@ template<class F> void ForEachFdObject(uint8_t* data, size_t size, const void*, 
 }
 enum class DescriptorKind { kFile, kZero, kRandom, kUnshareable };
 int AdoptNativeFence(HANDLE, uint32_t) { std::abort(); }
-int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool) { std::abort(); }
+int AdoptFileDescription(HANDLE, HANDLE, DescriptorKind, bool, HANDLE = nullptr) { std::abort(); }
+// The protected ApplicationSharedMemory path is unreachable for this client.
+const void* ProtectedBinderEndpoint() { return nullptr; }
+struct FileSnapshot {};
+std::shared_ptr<FileSnapshot> CaptureFileHandle(HANDLE) { std::abort(); }
+int FileDescriptionIoFlags(const std::shared_ptr<FileSnapshot>&) { std::abort(); }
+int AttachFileDescription(const std::shared_ptr<FileSnapshot>&, bool) { std::abort(); }
 std::vector<std::pair<uintptr_t, std::shared_ptr<ws::SocketDescription>>> adopted;
 int AdoptSocket(uintptr_t socket, uint64_t gate, uintptr_t section) {
   ++fixture::adoptions;

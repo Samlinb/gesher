@@ -92,6 +92,7 @@ public static class GesherWebTestServer {
           string[] parts = line.Split(' ');
           string method = parts[0], path = parts.Length > 1 ? parts[1] : "/";
           string auth = null; int length = 0;
+          bool expectContinue = false, chunked = false;
           string h;
           while (!string.IsNullOrEmpty(h = ReadLine(s))) {
             int colon = h.IndexOf(':');
@@ -99,7 +100,11 @@ public static class GesherWebTestServer {
             string name = h.Substring(0, colon).Trim().ToLowerInvariant(), value = h.Substring(colon + 1).Trim();
             if (name == "authorization") auth = value;
             if (name == "content-length") int.TryParse(value, out length);
+            if (name == "expect") expectContinue = value.Equals("100-continue", StringComparison.OrdinalIgnoreCase);
+            if (name == "transfer-encoding") chunked = value.IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0;
           }
+          if (path == "/auth-download/largepost") Say("auth fixture largepost headers " + method
+              + " length=" + length + " expect_continue=" + expectContinue + " chunked=" + chunked);
           var body = new byte[length];
           for (int read = 0; read < length;) { int n = s.Read(body, read, length - read); if (n <= 0) break; read += n; }
           Say((tls ? "https " : "http ") + method + " " + path + (auth != null ? " (authorization)" : "") + (length > 0 ? (path == "/auth-download/largepost" ? " body_bytes " + length : " body " + Encoding.UTF8.GetString(body)) : ""));

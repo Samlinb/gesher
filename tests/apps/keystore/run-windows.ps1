@@ -25,6 +25,7 @@ $profile = Join-Path $work 'profile'
 $logs = Join-Path $profile 'logs'
 $log = Join-Path $logs "$package.log"
 $serverLog = Join-Path $logs 'system_server.log'
+. (Join-Path $PSScriptRoot '../../windows/shell/PrivateRuntimeLogs.ps1')
 $environment = @{
     GESHER_PROFILE = $profile
     GESHER_LOGS = $null
@@ -56,6 +57,7 @@ function Invoke-Launcher([string] $Command, [string] $Label, [int] $Seconds = 12
         }
     } catch {
         Get-Content -LiteralPath $out,$err -Tail 30 -ErrorAction SilentlyContinue | Write-Host
+        Write-GesherPrivateOperatorFailureForTest $profile
         throw
     } finally {
         $process.Dispose()
@@ -64,6 +66,8 @@ function Invoke-Launcher([string] $Command, [string] $Label, [int] $Seconds = 12
 
 try {
     Invoke-Launcher ('install "' + $fixture + '"') 'install'
+    $log = Get-GesherPrivateAppLogForTest $package $profile
+    $serverLog = Join-Path (Get-GesherPrivateRealmForTest $profile) 'logs\system_server.log'
     Invoke-Launcher "launch $package --headless --keep-task --detach" 'launch'
     $deadline = [DateTime]::UtcNow.AddSeconds(120)
     $text = ''
@@ -80,13 +84,12 @@ try {
     }
     'Windows signed AndroidKeyStore checks verified'
 } catch {
+    Write-GesherPrivateOperatorFailureForTest $profile
     if (Test-Path -LiteralPath $serverLog) { Get-Content -LiteralPath $serverLog -Tail 60 | Write-Host }
     throw
 } finally {
     try {
-        if (Test-Path -LiteralPath (Join-Path $profile 'data\system\gesher-device')) {
-            Invoke-Launcher 'shutdown' 'shutdown' 45
-        }
+        Invoke-Launcher 'shutdown' 'shutdown' 45
     } finally {
         foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
         Pop-Location

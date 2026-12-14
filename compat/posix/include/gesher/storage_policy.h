@@ -30,6 +30,7 @@ bool PcStorageVolumeExposed(std::string_view volume);
 // thread: the next policy check of that name applies the PC storage rules
 // (docs/pc-storage.md). Other paths keep the ordinary policy.
 void NotePcStorageMapping(const std::wstring& windows_path);
+bool HasPcStorageMapping(const std::wstring& windows_path);
 
 // Records that `windows_path` was just mapped from a path other than
 // /storage/PC-*: a stale PC mapping of the same name no longer applies.

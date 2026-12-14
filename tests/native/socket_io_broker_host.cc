@@ -261,6 +261,7 @@ void DeliverRights(RightsDeliverySession* session, uint64_t delivery, RightsGrou
     reply->Put<uint64_t>(entry.metadata);
     reply->Put<uint64_t>(reinterpret_cast<uintptr_t>(shared));
     reply->Put<uint32_t>(entry.kind);
+    reply->Put<uint64_t>(0);  // no pipe gate travels in these fixtures
   }
   if (consume) CloseRightsGroup(group);
 }
@@ -408,6 +409,28 @@ struct ManagedListener {
   bool listening = false;
 };
 std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
+// Declared broker rights-import boundary. Production ImportRightsEntry (with
+// its managed-sender policy) is exercised by the binderd rights fixtures; this
+// adapter keeps the unmanaged sender's validation and handle duplication.
+struct RightsCaller { HANDLE client = nullptr; DWORD pid = 0; bool managed = false; };
+int32_t ImportRightsEntry(const RightsCaller& caller, uint64_t handle, uint64_t metadata, uint64_t shared_handle,
+                          uint32_t kind, uint64_t gate, RightsGroup* group) {
+  if (!handle || handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX || gate ||
+      (kind == wire::kSocketFileDescription ? shared_handle != 0 || (metadata & 1) == 0
+       : kind == wire::kNativeFenceFileDescription
+       ? shared_handle != 0 || metadata != wire::kCompletedNativeFenceMetadata
+       : kind > 2 || shared_handle == 0 || metadata != 0)) return -EINVAL;
+  HANDLE native = nullptr, shared = nullptr;
+  if (shared_handle && !DuplicateHandle(caller.client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_handle)),
+                                        GetCurrentProcess(), &shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -EBADF;
+  if (!DuplicateHandle(caller.client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)), GetCurrentProcess(),
+                       &native, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    if (shared) CloseHandle(shared);
+    return -EBADF;
+  }
+  group->entries.push_back({native, metadata, shared, kind});
+  return 0;
+}
 #include "socket_bound_control_production.inc"
 #include "socket_io_broker.inc"
 
@@ -520,7 +543,9 @@ void PutSocket(Out& request, SocketHandles h) { request.Put<uint64_t>(uintptr_t(
 WireReply Call(uint32_t op, Out& request, RightsDeliverySession& session) {
   In in{request.bytes.data(), request.bytes.data() + request.bytes.size()};
   WireReply reply;
-  Check(ProcessSocketIo(op, in, &reply, reinterpret_cast<HANDLE>(2), 402, 77, &session), "valid request parsed by production dispatcher");
+  const RightsCaller caller{reinterpret_cast<HANDLE>(2), 402, false};
+  Check(ProcessSocketIo(op, in, &reply, reinterpret_cast<HANDLE>(2), 402, 77, &session, caller),
+        "valid request parsed by production dispatcher");
   return reply;
 }
 WireReply Send(SocketHandles socket, const std::string& payload, RightsDeliverySession& session, bool rights = false,
@@ -532,6 +557,7 @@ WireReply Send(SocketHandles socket, const std::string& payload, RightsDeliveryS
   if (rights) {
     file = Make({Kind::kFile, {}, 0}); section = Make({Kind::kCapability, {}, 0});
     request.Put<uint64_t>(uintptr_t(file)); request.Put<uint64_t>(0); request.Put<uint64_t>(uintptr_t(section)); request.Put<uint32_t>(0);
+    request.Put<uint64_t>(0);  // no pipe gate
   }
   request.Put<uint32_t>(payload.size()); request.Write(payload.data(), payload.size());
   auto reply = Call(wire::kSocketSend, request, session);
@@ -546,7 +572,7 @@ Received Receive(SocketHandles socket, uint32_t capacity, RightsDeliverySession&
   Received result{Read<int32_t>(reply.bytes, 4), Read<int64_t>(reply.bytes, 8), Read<uint32_t>(reply.bytes, 16),
                   Read<int32_t>(reply.bytes, 20), Read<uint32_t>(reply.bytes, 24), Read<uint32_t>(reply.bytes, 28),
                   Read<uint32_t>(reply.bytes, 40), Read<uint64_t>(reply.bytes, 32), {}};
-  const size_t at = 44 + 28 * result.count;
+  const size_t at = 44 + 36 * result.count;
   const auto length = Read<uint32_t>(reply.bytes, at);
   Check(at + 4 + length == reply.bytes.size(), "receive reply exactly frames its entries and payload");
   if (at + 4 + length == reply.bytes.size()) result.payload.assign(reinterpret_cast<const char*>(reply.bytes.data() + at + 4), length);

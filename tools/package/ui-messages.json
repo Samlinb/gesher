@@ -8,6 +8,46 @@
     }
   },
   "messages": {
+    "portable_setup_title": {
+      "en": "Encrypt portable data",
+      "he": "הצפנת נתונים ניידים"
+    },
+    "portable_unlock_title": {
+      "en": "Unlock portable data",
+      "he": "פתיחת הנתונים הניידים"
+    },
+    "portable_setup_note": {
+      "en": "Choose a password to open these apps and their data on another PC. Keep it safe: Gesher cannot recover it.",
+      "he": "בחר סיסמה לפתיחת האפליקציות והנתונים שלהן גם במחשב אחר. שמור אותה: גשר אינו יכול לשחזר אותה."
+    },
+    "portable_unlock_note": {
+      "en": "Enter the password for these apps and their data. In a copied profile, grant Windows file access and isolation exceptions again.",
+      "he": "הזן את הסיסמה לאפליקציות ולנתונים שלהן. בפרופיל מועתק יש לאשר מחדש גישה לקובצי Windows וחריגות בידוד."
+    },
+    "portable_password": {
+      "en": "Password",
+      "he": "סיסמה"
+    },
+    "portable_confirm_password": {
+      "en": "Confirm password",
+      "he": "אימות הסיסמה"
+    },
+    "portable_password_mismatch": {
+      "en": "The passwords do not match.",
+      "he": "הסיסמאות אינן זהות."
+    },
+    "portable_password_empty": {
+      "en": "Enter a password.",
+      "he": "יש להזין סיסמה."
+    },
+    "portable_password_invalid": {
+      "en": "The password is too long or contains invalid text.",
+      "he": "הסיסמה ארוכה מדי או מכילה טקסט לא תקין."
+    },
+    "portable_unlock_failed": {
+      "en": "The data could not be authenticated. Check the password and the portable data file.",
+      "he": "לא ניתן לאמת את הנתונים. בדוק את הסיסמה ואת קובץ הנתונים הניידים."
+    },
     "device_admin_app_explanation": {
       "en": "Information supplied by the app:",
       "he": "מידע שנמסר על ידי האפליקציה:"
@@ -112,9 +152,65 @@
       "en": "Allow",
       "he": "לאפשר"
     },
+    "sandbox_override_title": {
+      "en": "Disable isolation for this app?",
+      "he": "לבטל את הבידוד עבור היישום?"
+    },
+    "sandbox_override_warning": {
+      "en": "The next time you open this app, it and its child processes will have the full access of your Windows account. They can read or change your files and use credentials, devices, and other apps that you can access. Android permissions will not restrict this Windows access. Only continue if you trust this app. Any running instances will close.",
+      "he": "בפתיחה הבאה, ליישום ולתהליכי הבת שלו תהיה גישה מלאה כמו לחשבון Windows שלך. הם יוכלו לקרוא או לשנות את הקבצים שלך ולהשתמש בפרטי גישה, בהתקנים וביישומים אחרים הנגישים לך. הרשאות Android לא יגבילו את הגישה הזאת ב־Windows. יש להמשיך רק אם היישום מהימן. אם היישום פתוח, הוא ייסגר."
+    },
+    "sandbox_override_accept": {
+      "en": "Disable isolation",
+      "he": "לבטל את הבידוד"
+    },
+    "cp_btn_app_isolation": {
+      "en": "Isolation",
+      "he": "בידוד"
+    },
+    "cp_app_isolation_restore": {
+      "en": "Restore isolation and close app",
+      "he": "להחזיר את הבידוד ולסגור את היישום"
+    },
+    "cp_app_isolation_unisolated": {
+      "en": "Disable isolation…",
+      "he": "לבטל את הבידוד…"
+    },
     "permission_deny": {
       "en": "Don't allow",
       "he": "לא לאפשר"
+    },
+    "review_permission_title": {
+      "en": "Gesher permission review",
+      "he": "גשר — סקירת הרשאות"
+    },
+    "review_permission_heading": {
+      "en": "Review app permissions",
+      "he": "סקירת הרשאות היישום"
+    },
+    "review_permission_requested": {
+      "en": "This app was built for an older version of Android. Choose which permissions it may use:",
+      "he": "יישום זה נבנה עבור גרסה ישנה יותר של Android. בחר באילו הרשאות הוא יוכל להשתמש:"
+    },
+    "review_permission_adjustable": {
+      "en": "{0} (adjustable permissions)",
+      "he": "{0} (הרשאות הניתנות לשינוי)"
+    },
+    "review_permission_managed_allowed": {
+      "en": "Allowed by system policy",
+      "he": "מאושר לפי מדיניות המערכת"
+    },
+    "review_permission_managed_denied": {
+      "en": "Blocked by system policy",
+      "he": "חסום לפי מדיניות המערכת"
+    },
+    "review_permission_confirm": {
+      "en": "Continue",
+      "he": "המשך"
+    },
+    "review_permission_cancel": {
+      "en": "Cancel",
+      "he": "ביטול"
     },
     "background_permission_title": {
       "en": "Gesher background permission request",

@@ -169,11 +169,30 @@ public final class SystemServer {
         for (ApkPackage current : selected) log(current.describe());
     }
 
+    private static void archiveLegacyKeyStores(List<ApkPackage> packages) {
+        // A desktop process that attaches after startup uses these published
+        // package records without calling the ordinary process starter.
+        packages.removeIf(owner -> {
+            try {
+                LegacyKeyStoreArchive.prepare(owner);
+                return false;
+            } catch (IOException failure) {
+                log("not admitting " + owner.packageName + ": " + failure.getMessage());
+                return true;
+            }
+        });
+    }
+
     public static void main(String[] args) {
+        main(args, SystemServer.class);
+    }
+
+    /** Internal supervisors retain their real VM entry token and the same server lifecycle. */
+    static void main(String[] args, Class<?> entryClass) {
         // stdout/stderr are system_server.log: no credentials (docs/logging.md).
         com.gesher.app.LogRedaction.installStandardStreams();
         try {
-            run(args);
+            run(args, java.util.Objects.requireNonNull(entryClass));
         } catch (Throwable t) {
             System.out.flush();
             System.err.println(TAG + ": failed: " + t);
@@ -183,10 +202,18 @@ public final class SystemServer {
         }
     }
 
-    private static void run(String[] args) throws Exception {
+    private static volatile boolean protectedDevice;
+
+    static boolean isProtectedDevice() {
+        return protectedDevice;
+    }
+
+    private static void run(String[] args, Class<?> entryClass) throws Exception {
         String buildProp = null;
         String frameworkRes = null;
         boolean persistent = false;
+        boolean launchInitialApk = false;
+        boolean cohostOwner = false;
         String adopt = null;
         long idleTimeoutS = 600;
         List<String> apks = new ArrayList<>();
@@ -197,6 +224,9 @@ public final class SystemServer {
                 case "--framework-res": frameworkRes = args[++i]; break;
                 case "--strict-services": StandIn.setStrict(true); break;
                 case "--persistent": persistent = true; break;
+                case "--launch-initial-apk": launchInitialApk = true; break;
+                case "--protected-launch": protectedDevice = true; break;
+                case "--cohost-owner": cohostOwner = true; break;
                 case "--adopt": adopt = args[++i]; break;
                 case "--idle-timeout": idleTimeoutS = Long.parseLong(args[++i]); break;
                 default:
@@ -212,6 +242,16 @@ public final class SystemServer {
             throw new IllegalStateException("$GESHER_BINDER is not set: the system server"
                     + " registers its services with servicemanager over binderd");
         }
+        if (cohostOwner && (!persistent || !protectedDevice || !apks.isEmpty())) {
+            throw new IllegalArgumentException("A cohost policy owner must be an empty protected host launch");
+        }
+        if (protectedDevice) {
+            System.loadLibrary("android_runtime");
+            if (adopt != null || !(Zygote.nativeProtectedSystemServer()
+                    || Zygote.nativeHasProtectedLaunchAuthority(!persistent))) {
+                throw new IllegalStateException("Protected system server requires a live launch authority");
+            }
+        }
         StandIn.setTag(TAG);
         // Binder calls from this process carry the system uid, as system_server's do
         // (gesher-base's /dev/binder reads it when the process opens the driver, below):
@@ -223,13 +263,21 @@ public final class SystemServer {
         if (frameworkRes == null) frameworkRes = androidRoot + "/framework/framework-res.apk";
 
         Main.bootstrap(TAG, buildProp, frameworkRes);
+        final String vmCommandLine = Zygote.vmCommandLine(entryClass.getName());
+        if (ProtectedRuntime.enabled()) ExternalStorageAccess.configureProtectedRuntime();
+        if (launchInitialApk && (!ProtectedRuntime.enabled() || apks.size() != 1)) {
+            throw new SecurityException("Initial protected launch needs one authority-staged APK");
+        }
+        // The Windows runtime does not supply display vsync yet. Publish the
+        // frame scheduling setting before contained apps read system properties.
+        android.os.SystemProperties.set("debug.choreographer.vsync", "false");
 
         if (persistent) {
             // The device goes as a whole: binderd, servicemanager and the app processes
             // end with this process (a kill-on-close job; app processes join it as its
             // children).
-            boolean job = Zygote.joinJob(0);
-            if (adopt != null) {
+            boolean job = protectedDevice || Zygote.joinJob(0);
+            if (!protectedDevice && adopt != null) {
                 for (String pid : adopt.split(",")) {
                     if (!pid.isEmpty()) job &= Zygote.joinJob(Integer.parseInt(pid.trim()));
                 }
@@ -289,32 +337,87 @@ public final class SystemServer {
                 log("microg addon: " + p.describe());
             }
         }
-        for (String apk : apks) {
-            ApkPackage p = ApkPackage.parse(com.gesher.app.ApkCode.snapshot(apk).getPath());
-            selectCommandLinePackage(packages, p);
+        Map<ApkPackage, Zygote.StandaloneInput> pinnedInputs;
+        if (ProtectedRuntime.enabled()) {
+            for (String apk : apks) {
+                ApkPackage p = ApkPackage.parse(apk);
+                ProtectedRuntime.verify(p);
+                selectCommandLinePackage(packages, p);
+            }
+            pinnedInputs = Map.of();
+        } else {
+            pinnedInputs = selectExplicitPackages(packages, apks, protectedDevice);
         }
         try (PackageUids.Admission identity = PackageUids.prepare(packages, committed)) {
             identity.commit();
-            preparePackageStorage(committed, packages);
+            if (!cohostOwner) {
+                preparePackageStorage(committed, packages);
+                archiveLegacyKeyStores(packages);
+            }
             identity.accept();
         }
 
+        // Keep one PackageManager and policy writer for this root. An owner-only
+        // process starts without publishing an Android device. On request it
+        // publishes the usual services on these same live objects.
+        PackageManagerService ownerPm = cohostOwner ? new PackageManagerService(packages) : null;
+        PermissionRequests ownerPermissions = cohostOwner ? new PermissionRequests(ownerPm) : null;
+        CohostOwnerService cohostControl = null;
+        if (cohostOwner) {
+            // The hidden policy owner can authorize clipboard for the actually
+            // configured IME before the rest of the device services are published.
+            new SettingsProvider();
+            cohostControl = new CohostOwnerService(ownerPm, ownerPermissions,
+                    vmCommandLine);
+            cohostControl.publish();
+            startBinderThreads(TAG, 31);
+            DeviceControl.writeReady(Device.cohostOwnerReadyFile());
+            while (!cohostControl.awaitPromotion()) {
+                if (cohostControl.retirementRequested() || (idleTimeoutS > 0
+                        && SystemClock.uptimeMillis() - cohostControl.lastUse() >= idleTimeoutS * 1000
+                        && cohostControl.closeIfIdle())) {
+                    return;
+                }
+            }
+            if (cohostControl.retirementRequested()) return;
+            preparePackageStorage(committed, packages);
+        }
+
         // The services, published with servicemanager.
-        Map<String, IBinder> services = Services.create(packages);
+        Map<String, IBinder> services = cohostOwner ? Services.create(ownerPm, true, ownerPermissions).services
+                : Services.create(packages);
         Services.Created created = Services.sLast;
+        // No application process can observe a half-cleared installation after
+        // a private authority restart. Recovery precedes on-demand admission.
+        if (ProtectedRuntime.enabled()) {
+            PrivateDataActions.recover(created.pm);
+            // A clear may commit and remove its Java journal just before the
+            // authority exits. Reconcile the durable native directory identities
+            // after Java rollback/cleanup, while no application can be admitted.
+            for (ApkPackage pkg : created.pm.packages()) {
+                if (pkg.uid() >= android.os.Process.FIRST_APPLICATION_UID &&
+                        !created.pm.isRemovalPending(pkg.packageName) &&
+                        !Zygote.changeProtectedInstallation(pkg, false))
+                    throw new IOException("Cannot recover private installation: " + pkg.packageName);
+            }
+        }
+        if (persistent && protectedDevice && cohostControl == null) {
+            cohostControl = new CohostOwnerService(created.pm, created.atm.permissionRequests(),
+                    vmCommandLine);
+            cohostControl.publish();
+        }
         // Host installation can precede the first application bind. Initialize the
         // server's writable region and real package-cache nonce before publishing APIs.
         created.am.invalidatePermissionCaches();
         ExternalStorageAccess.syncAll(created.pm);
-        startAppProcessesOnDemand(created.atm, created.pm);
-        PersistentDevice device = null;
-        if (persistent) {
-            device = new PersistentDevice(created, Installer.create(created.pm, created.atm),
-                    idleTimeoutS);
-            services.put(GesherService.NAME, new GesherService(device));
-        } else {
+        startAppProcessesOnDemand(created.atm, created.pm, pinnedInputs, vmCommandLine);
+        Installer installer = persistent ? Installer.create(created.pm, created.atm) : null;
+        if (!persistent) {
             Installer.attachMetadata(created.pm, created.atm);
         }
+        DeviceControl device = persistent || protectedDevice
+                ? new DeviceControl(created, installer, cohostControl, idleTimeoutS) : null;
+        if (device != null) services.put(GesherService.NAME, new GesherService(device));
         for (Map.Entry<String, IBinder> e : services.entrySet()) {
             ServiceManager.addService(e.getKey(), e.getValue());
         }
@@ -326,8 +429,25 @@ public final class SystemServer {
         // activityPaused), and startActivityAndWait and getContentProvider hold a thread
         // until an activity is idle or a provider is published. system_server runs up to
         // 31 (BinderInternal.setMaxThreads).
-        startBinderThreads(TAG, 31);
-        if (device != null) device.start();
+        if (!cohostOwner) startBinderThreads(TAG, 31);
+        if (persistent) device.startPersistent();
+        else if (protectedDevice) DeviceControl.writeReady(new File(Device.logsDir(), "ready"));
+        created.usb.startHost();
+        if (launchInitialApk) {
+            ApkPackage initial = packages.stream().filter(p -> p.apkPath.equals(apks.get(0)))
+                    .findFirst().orElseThrow(() -> new IllegalStateException("Initial APK was not admitted"));
+            android.content.pm.ActivityInfo activity = initial.launcherActivity(null);
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    .setComponent(new android.content.ComponentName(initial.packageName, activity.name))
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            GesherService.LaunchResult launched = created.atm.startActivityForHost(intent);
+            if (launched.result.result < 0 || launched.result.timeout) {
+                throw new IllegalStateException("Protected initial activity did not become ready: result="
+                        + launched.result.result + ", timeout=" + launched.result.timeout);
+            }
+            log("protected initial activity ready: " + initial.packageName);
+        }
         if (persistent && GmsSignatureSpoofing.isEnabled() && device != null) {
             ApkPackage gms = created.pm.get(GmsPackageSupport.PACKAGE_GMS);
             if (gms != null && gms.hasVerifiedMicrogSigner()) {
@@ -340,17 +460,51 @@ public final class SystemServer {
         Binder.joinThreadPool();
     }
 
+    private static Map<ApkPackage, Zygote.StandaloneInput> selectExplicitPackages(
+            List<ApkPackage> packages, List<String> apks, boolean pinCode) throws Exception {
+        // Keep the actual selected code pinned for this temporary device's lifetime,
+        // including subsequent process starts from the same package publication.
+        Map<ApkPackage, Zygote.StandaloneInput> pinned = new java.util.IdentityHashMap<>();
+        try {
+            for (String apk : apks) {
+                if (!pinCode) {
+                    selectCommandLinePackage(packages, ApkPackage.parse(com.gesher.app.ApkCode.snapshot(apk).getPath()));
+                    continue;
+                }
+                Zygote.StandaloneInput input = new Zygote.StandaloneInput(apk);
+                try {
+                    ApkPackage pkg = ApkPackage.parseStandaloneInput(input);
+                    selectCommandLinePackage(packages, pkg);
+                    pinned.put(pkg, input);
+                } catch (Exception failure) {
+                    input.close();
+                    throw failure;
+                }
+            }
+            pinned.entrySet().removeIf(entry -> {
+                if (packages.contains(entry.getKey())) return false;
+                entry.getValue().close();
+                return true;
+            });
+            return Map.copyOf(pinned);
+        } catch (Exception failure) {
+            pinned.values().forEach(Zygote.StandaloneInput::close);
+            throw failure;
+        }
+    }
+
     /**
      * App processes on demand: a dalvikvm like this one (its runtime options) running
      * android.app.GesherAppProcess for the package, its output appended to the package's
      * log.
      */
     private static void startAppProcessesOnDemand(ActivityTaskManagerService atm,
-            PackageManagerService pm) {
+            PackageManagerService pm, Map<ApkPackage, Zygote.StandaloneInput> pinnedInputs,
+            String vmCommandLine) {
         final String vm;
         try {
             // With the JIT and its profile saver, as Android's app processes (ADR 0054).
-            vm = Dexopt.appVmOptions(Zygote.vmCommandLine(SystemServer.class.getName()));
+            vm = Dexopt.appVmOptions(vmCommandLine);
         } catch (Throwable t) {
             log("app processes are not started on demand (" + t + "): they attach by"
                     + " themselves");
@@ -372,6 +526,10 @@ public final class SystemServer {
             logFile.getParentFile().mkdirs();
             ApkPackage pkg = pm.get(packageName);
             if (pkg == null) throw new IllegalStateException("Unknown package " + packageName);
+            if (protectedDevice && !atm.protectedStartCurrent(pkg, startSeq)) {
+                throw new IllegalStateException("Contained start retired for " + packageName);
+            }
+            LegacyKeyStoreArchive.prepare(pkg);
             String uid = String.valueOf(pkg.uid());
             List<String> env = new java.util.ArrayList<>(List.of("GESHER_BINDER=" + binder,
                     "GESHER_UID=" + uid,
@@ -406,10 +564,17 @@ public final class SystemServer {
             String command = Zygote.commandLine(vm, APP_PROCESS, List.of("--package",
                     packageName, "--start-seq", String.valueOf(startSeq), "--target-sdk",
                     String.valueOf(targetSdk), "--runtime-flags", String.valueOf(runtimeFlags)));
+            // There is no DisplayEventReceiver vsync source. Publish the
+            // device-wide setting before the app initializes Choreographer.
+            android.os.SystemProperties.set("debug.choreographer.vsync", "false");
+            if (ProtectedRuntime.enabled()) {
+                return ProtectedRuntime.spawn(pm, pkg, processName, startSeq, targetSdk, env);
+            }
             // Experimental (ADR 0090): the package's own AppContainer.
             if (AppSandbox.enabled()) {
                 return AppSandbox.spawn(command, env, logFile, pm, pkg, packageName,
-                        ConnectivityService.requests(pkg, ConnectivityService.INTERNET));
+                        ConnectivityService.requests(pkg, ConnectivityService.INTERNET), startSeq,
+                        pinnedInputs.get(pkg));
             }
             ExternalStorageAccess.syncPackage(pm, pkg);
             return Zygote.spawn(command, env, logFile.getPath(), false);
@@ -429,18 +594,22 @@ public final class SystemServer {
         }
     }
 
-    /** The persistent device's lifetime: ready, idle, shutdown. */
-    private static final class PersistentDevice implements GesherService.Device {
+    /** Host control for a published persistent or launch-scoped device. */
+    private static final class DeviceControl implements GesherService.Device {
         private final Services.Created mServices;
         private final Installer mInstaller;
+        private final CohostOwnerService mCohostControl;
         private final long mIdleTimeoutMs;
         private final long mStarted = System.currentTimeMillis();
         private volatile long mLastCall = SystemClock.uptimeMillis();
+        private volatile boolean mParked;
         private boolean mShuttingDown;
 
-        PersistentDevice(Services.Created services, Installer installer, long idleTimeoutS) {
+        DeviceControl(Services.Created services, Installer installer,
+                      CohostOwnerService cohostControl, long idleTimeoutS) {
             mServices = services;
             mInstaller = installer;
+            mCohostControl = cohostControl;
             mIdleTimeoutMs = idleTimeoutS * 1000;
         }
 
@@ -478,39 +647,35 @@ public final class SystemServer {
             reaper.start();
         }
 
-        void start() throws Exception {
-            // Settings requests of an earlier device wait for nobody now (SettingsResults).
-            ControlCenter.clearResults(Device.dataDir());
-            // Query Windows hardware endpoints concurrently before exposing readyFile.
-            Thread cameraSync = new Thread(() -> CameraApp.sync(mInstaller, mServices.pm), "camera-sync");
-            Thread ttsSync = new Thread(() -> TtsEngineApp.sync(mInstaller, mServices.pm), "tts-sync");
-            Thread sttSync = new Thread(() -> SttEngineApp.sync(mInstaller, mServices.pm), "stt-sync");
-            cameraSync.setDaemon(true);
-            ttsSync.setDaemon(true);
-            sttSync.setDaemon(true);
-            cameraSync.start();
-            ttsSync.start();
-            sttSync.start();
-            cameraSync.join();
-            ttsSync.join();
-            sttSync.join();
-            // The widget host, Gesher Widgets (docs/app-widgets.md); then the providers that
-            // have widgets get ENABLED and UPDATE, as at a phone's boot.
-            WidgetHostApp.sync(mInstaller, mServices.pm, mServices.widgets);
-            if (mServices.widgets != null) mServices.widgets.systemReady();
-            trackLauncherRecords(mServices.pm);
-            // The launcher waits for this file: the services are registered.
-            File ready = Device.readyFile();
+        static void writeReady(File ready) throws IOException {
             ready.getParentFile().mkdirs();
             try (OutputStream out = new FileOutputStream(ready)) {
                 out.write(String.valueOf(Process.myPid()).getBytes(StandardCharsets.UTF_8));
             }
+        }
+
+        void startPersistent() throws Exception {
+            ControlCenter.clearResults(Device.dataDir());
+            // Query host endpoints before publishing readiness, preserving parallel startup.
+            Thread cameraSync = new Thread(() -> CameraApp.sync(mInstaller, mServices.pm), "camera-sync");
+            Thread ttsSync = new Thread(() -> TtsEngineApp.sync(mInstaller, mServices.pm), "tts-sync");
+            Thread sttSync = new Thread(() -> SttEngineApp.sync(mInstaller, mServices.pm), "stt-sync");
+            cameraSync.setDaemon(true); ttsSync.setDaemon(true); sttSync.setDaemon(true);
+            cameraSync.start(); ttsSync.start(); sttSync.start();
+            cameraSync.join(); ttsSync.join(); sttSync.join();
+            WidgetHostApp.sync(mInstaller, mServices.pm, mServices.widgets);
+            if (mServices.widgets != null) mServices.widgets.systemReady();
+            trackLauncherRecords(mServices.pm);
+            if (mCohostControl != null) mCohostControl.setRepublish(this::republish);
+            // The launcher waits for this file: the services are registered.
+            writeReady(Device.readyFile());
             long event = Zygote.createEvent(Device.shutdownEventName());
             Thread events = new Thread(() -> {
-                while (!Zygote.waitEvent(event, 60_000)) {
-                    // waiting
+                while (true) {
+                    if (Zygote.waitEvent(event, 60_000)) {
+                        shutdown("the shutdown event was set (gesher-app shutdown)");
+                    }
                 }
-                shutdown("the shutdown event was set (gesher-app shutdown)");
             }, "shutdown-event");
             events.setDaemon(true);
             events.start();
@@ -520,14 +685,20 @@ public final class SystemServer {
                         SystemClock.sleep(Math.min(5000, mIdleTimeoutMs));
                         long since = mServices.atm.idleSince();
                         long now = SystemClock.uptimeMillis();
+                        if (mParked) {
+                            if (now - mCohostControl.lastUse() >= mIdleTimeoutMs) {
+                                closeParkedOwner();
+                            }
+                            continue;
+                        }
                         // Scheduled alarms and jobs due within the timeout keep the
                         // device for at most one more timeout (devsvc, DeviceWork).
-                        if (since != 0 && now - since >= mIdleTimeoutMs
+                        if ((mCohostControl == null || !mCohostControl.hasActiveLaunch())
+                                && since != 0 && now - since >= mIdleTimeoutMs
                                 && now - mLastCall >= mIdleTimeoutMs
                                 && !DeviceWork.keepsIdleDevice(now - since, mIdleTimeoutMs)) {
                             shutdown("idle: no app in use for " + (mIdleTimeoutMs / 1000)
                                     + " s");
-                            return;
                         }
                     }
                 }, "idle");
@@ -540,6 +711,40 @@ public final class SystemServer {
             if (notifications != null) notifications.startActivator();
             log("the Gesher device is ready (idle timeout "
                     + (mIdleTimeoutMs > 0 ? (mIdleTimeoutMs / 1000) + " s" : "none") + ")");
+            if (mCohostControl != null) mCohostControl.setRetire(this::retireStandalone);
+        }
+
+        private synchronized void retireStandalone() {
+            if (mParked) closeParkedOwner();
+            else shutdown("the installer is retiring the standalone runtime");
+        }
+
+        private synchronized void closeParkedOwner() {
+            if (mParked && mCohostControl.closeIfIdle()) System.exit(0);
+        }
+
+        private synchronized void republish() {
+            if (!mParked) return;
+            try {
+                mServices.atm.resumeDeviceProcesses();
+                writeReady(Device.readyFile());
+                touch();
+                mParked = false;
+                mShuttingDown = false;
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot publish the protected device", failure);
+            }
+        }
+
+        private synchronized void park(java.util.Properties state) throws IOException {
+            Device.write(Device.cohostOwnerFile(), state);
+            writeReady(Device.cohostOwnerReadyFile());
+            mParked = true;
+            java.nio.file.Files.deleteIfExists(Device.readyFile().toPath());
+            java.nio.file.Files.delete(Device.stateFile().toPath());
+            // Retirement can arrive while ordinary shutdown is finishing its
+            // park operation. Consume it here as well as in the ready callback.
+            if (mCohostControl.retirementRequested()) retireStandalone();
         }
 
         @Override
@@ -555,23 +760,59 @@ public final class SystemServer {
 
         @Override
         public String[] install(String apk) throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Temporary device");
             return mInstaller.install(apk);
         }
 
         @Override
         public String[] install(String apk, boolean explicitInstall) throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Temporary device");
             return mInstaller.install(apk, explicitInstall);
         }
 
         @Override
         public String[] installConfirmed(String apk, String pkg, long version, String digest)
                 throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Temporary device");
             return mInstaller.installConfirmed(apk, pkg, version, digest);
         }
 
         @Override
         public boolean uninstall(String packageName) throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Temporary device");
             return mInstaller.uninstall(packageName);
+        }
+
+        @Override public String privateData(String operation, String value) throws Exception {
+            if (operation.equals("desktop-camera") || operation.equals("desktop-storage")) {
+                List<String> args = new java.util.ArrayList<>();
+                args.add(operation.equals("desktop-camera") ? "camera" : "storage");
+                args.addAll(java.util.Arrays.asList(value.split("\\|", -1)));
+                DesktopControl.command(args);
+                int refreshed = Zygote.nativeRefreshDesktopResources();
+                if (refreshed != 0) throw new java.io.IOException("Desktop settings publication failed: " + refreshed);
+                return "saved";
+            }
+            return PrivateDataActions.execute(operation, value, mInstaller, mServices.pm, mServices.atm);
+        }
+
+        @Override public String networkAccess(String packageName, String operation) throws Exception {
+            return NetworkAccess.change(packageName, operation, mInstaller, mServices.pm, mServices.atm);
+        }
+        @Override public String publicShell(String packageName) throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Installed device required");
+            if (packageName != null && packageName.startsWith("@")) return DesktopControl.publicState(packageName);
+            synchronized (mInstaller) {
+                ApkPackage pkg = mServices.pm.get(packageName);
+                if (pkg == null || mServices.pm.isRemovalPending(packageName))
+                    throw new IllegalArgumentException("No current installed application");
+                return com.gesher.app.shell.AppShell.publicMetadata(pkg, pkg.enabledStateOwner());
+            }
+        }
+
+        @Override
+        public String appIsolation(String packageName, String operation) throws Exception {
+            return SandboxOptOut.change(packageName, operation, mInstaller, mServices.pm, mServices.atm);
         }
 
         @Override
@@ -701,14 +942,32 @@ public final class SystemServer {
             Thread t = new Thread(() -> {
                 SystemClock.sleep(200);
                 log("shutting down: " + reason);
-                mServices.atm.endAllProcesses(5000);
+                boolean stopped = true;
+                try {
+                    if (mCohostControl != null) mServices.atm.stopDeviceProcesses();
+                    else mServices.atm.endAllProcesses(5000);
+                } catch (RuntimeException failure) {
+                    stopped = false;
+                    log("could not stop app processes individually: " + failure);
+                }
                 mServices.atm.flushUsageStats();
                 mServices.am.flushShortcutQuota();
-                java.util.Properties state = Device.read(Device.stateFile());
-                if (state != null && Device.pid(state, Device.SYSTEM_SERVER) == Process.myPid()) {
-                    Device.stateFile().delete();
+                if (mInstaller != null) {
+                    java.util.Properties state = Device.read(Device.stateFile());
+                    if (state != null && Device.pid(state, Device.SYSTEM_SERVER) == Process.myPid()) {
+                        if (stopped && mCohostControl != null && !mCohostControl.closeIfIdle()) {
+                            try {
+                                park(state);
+                                log("the Gesher device stopped; an independent app is still running");
+                                return;
+                            } catch (IOException failure) {
+                                log("could not park the protected policy owner: " + failure);
+                            }
+                        }
+                        Device.stateFile().delete();
+                    }
+                    Device.readyFile().delete();
                 }
-                Device.readyFile().delete();
                 log("the Gesher device stopped");
                 System.out.flush();
                 // binderd and servicemanager are in this process's job: they end with it.

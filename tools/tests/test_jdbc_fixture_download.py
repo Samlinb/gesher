@@ -77,15 +77,18 @@ class JdbcFixtureDownload(unittest.TestCase):
                 self.assertEqual(len(requested), calls)
                 if requested:
                     self.assertEqual(requested[0], primary)
-                if len(requested) == 2:
+                if len(requested) >= 2:
                     self.assertEqual(requested[1], 'https://maven-central.storage-download.googleapis.com/'
                                      'maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
+                if len(requested) == 3:
+                    self.assertEqual(requested[2], 'https://repo1.maven.org/maven2/'
+                                     'org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
 
     def test_primary_success(self):
         self.exercise([(200, PAYLOAD)])
 
     def test_transient_http_uses_verified_mirror(self):
-        for status in (429, 500, 502, 503, 504):
+        for status in (404, 429, 500, 502, 503, 504):
             with self.subTest(status=status):
                 self.exercise([(status, b'unavailable'), (200, PAYLOAD)], calls=2)
 
@@ -98,11 +101,15 @@ class JdbcFixtureDownload(unittest.TestCase):
     def test_corrupt_mirror_is_rejected(self):
         self.exercise([(429, b'unavailable'), (200, b'wrong content')], calls=2, failure=RuntimeError)
 
-    def test_both_transports_fail_without_cache_publication(self):
-        self.exercise([(429, b'unavailable'), (503, b'unavailable')], calls=2, failure=urllib.error.HTTPError)
+    def test_central_rate_limit_and_missing_mirror_use_final_origin(self):
+        self.exercise([(429, b'unavailable'), (404, b'not in mirror'), (200, PAYLOAD)], calls=3)
+
+    def test_all_transports_fail_without_cache_publication(self):
+        self.exercise([(429, b'unavailable'), (503, b'unavailable'), (404, b'missing')],
+                      calls=3, failure=urllib.error.HTTPError)
 
     def test_permanent_failure_does_not_use_mirror(self):
-        for status in (401, 403, 404):
+        for status in (401, 403):
             with self.subTest(status=status):
                 self.exercise([(status, b'failure')], failure=urllib.error.HTTPError)
 

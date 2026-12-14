@@ -2,7 +2,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 using DWORD = unsigned long;
@@ -26,9 +28,34 @@ constexpr wchar_t kRightsDoorbellPrefix[] = L"test-doorbell-";
 constexpr wchar_t kStreamPositionsPrefix[] = L"test-positions-";
 constexpr DWORD kRightsSlots = 2;
 struct StreamPositions { uint64_t sent, received, retired; };
+constexpr wchar_t kStandaloneRecordPipe[] = L"test-record-";
+}
+using ULONG = unsigned long;
+using PSID = void*;
+constexpr DWORD ERROR_BROKEN_PIPE = 109, HANDLE_FLAG_INHERIT = 1;
+constexpr DWORD SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
+namespace launch {
+enum class Endpoint { kBroker, kRecordBroker };
+struct Startup { Endpoint endpoint = Endpoint::kBroker; uint64_t channel = 0; };
+bool ReadStartup(Endpoint, Startup*) { return false; }
+HANDLE DecodeHandle(uint64_t) { return nullptr; }
+}
+namespace gesher::binder_bootstrap {
+bool ReadStartupRecord(launch::Startup*) { return false; }
+}
+namespace gesher::process_identity {
+struct Container { size_t size = 0; };
+struct Principal { Container container; bool restricted = false; DWORD integrity = 0; };
+struct Process { Principal principal; };
+bool ReadLiveProcess(HANDLE, Process*) { return false; }
+}
+namespace peer {
+struct Registry { explicit Registry(const gesher::process_identity::Principal&) {} };
 }
 
-bool g_trace = false, g_sandbox = false;
+bool g_trace = false, g_sandbox = false, g_record_only = false;
+std::unique_ptr<peer::Registry> g_peer_registry;
+struct RecordContainer { bool CopyFrom(PSID) { return false; } } g_record_container;
 volatile LONG64* g_rights_doorbell = nullptr;
 volatile wire::StreamPositions* g_stream_positions = nullptr;
 std::string g_hidden_prefix;
@@ -47,9 +74,18 @@ DWORD GetLastError() { return last_error; }
 HANDLE CreateFileMappingW(HANDLE, void*, DWORD, DWORD, DWORD, const wchar_t*) { return nullptr; }
 void* MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, DWORD) { return nullptr; }
 bool CloseHandle(HANDLE) { return true; }
+DWORD GetCurrentProcessId() { return 1; }
+HANDLE GetCurrentProcess() { return nullptr; }
+bool ConvertStringSidToSidA(const char*, PSID*) { return false; }
+void* LocalFree(void*) { return nullptr; }
+bool GetNamedPipeClientProcessId(HANDLE, ULONG*) { return false; }
+bool SetHandleInformation(HANDLE, DWORD, DWORD) { return false; }
+[[noreturn]] void ExitProcess(DWORD) { std::abort(); }
+void ServeLaunchAuthority(HANDLE, ULONG, const gesher::process_identity::Principal&) {}
 namespace gesher::appcontainer {
 bool Enabled() { return false; }
 DWORD BinderPipeSecurity(void**) { return ERROR_SUCCESS; }
+DWORD AppContainerPipeSecurity(void**, PSID) { return ERROR_ACCESS_DENIED; }
 }
 
 // A failing first creation models an existing broker or an unrelated OS

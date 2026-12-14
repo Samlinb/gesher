@@ -281,6 +281,37 @@ class FakeWebView2 final : public ICoreWebView2 {
   std::vector<NavigationRecord> navigations;
 };
 
+// No browser is created: observe when production dispatch attempts creation.
+class CreationProbe final : public ICoreWebView2Environment {
+ public:
+  bool callback_active = false;
+  unsigned creations = 0;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override {
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG remaining = --refs_;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
+      HWND, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*) override {
+    assert(!callback_active && "creation must leave the SDK completion frame");
+    ++creations;
+    return E_FAIL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateWebResourceResponse(
+      IStream*, int, LPCWSTR, LPCWSTR, ICoreWebView2WebResourceResponse**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_BrowserVersionString(LPWSTR*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE add_NewBrowserVersionAvailable(
+      ICoreWebView2NewBrowserVersionAvailableEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE remove_NewBrowserVersionAvailable(EventRegistrationToken) override { return E_NOTIMPL; }
+ private:
+  ULONG refs_ = 1;
+};
+
 void OnSta(std::function<void()> fn) {
   auto completion = std::make_shared<std::promise<void>>();
   auto done = completion->get_future();
@@ -483,6 +514,110 @@ void ClosingOrFailedDropsWaiters() {
   assert(impl->document_script_id.empty());
 }
 
+void ControllerCompletionLeavesCallback() {
+  for (int mode = 0; mode < 4; ++mode) {
+    auto impl = std::make_shared<Host::Impl>();
+    auto* probe = new CreationProbe();
+    ErrorListener listener;
+    impl->env = Com<ICoreWebView2Environment>(probe, false);
+    impl->listener = &listener;
+    OnSta([&] {
+      assert(!g_controller_busy && g_controller_queue.empty());
+      // Extension completion may arrive during the first controller's setup,
+      // or later. Neither order may start another creation in its SDK frame.
+      g_auth_install = mode == 1 ? AuthInstall::kPending : AuthInstall::kReady;
+      g_auth_install_deadline = GetTickCount64() + 15000;
+      g_controller_busy = true;
+      g_controller_queue.push_back(impl);
+      probe->callback_active = true;
+      HWND tasks = nullptr;
+      if (mode >= 2) {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        if (mode == 2) g_thread_phase = ThreadPhase::kClosing;
+        else { tasks = g_task_window; g_task_window = nullptr; }
+      }
+      auto completed = GESHER_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+          [&](HRESULT, LPCWSTR) -> HRESULT {
+            ControllerDone();
+            // The same lease must cover an arbitrary SDK completion, not
+            // only CreateController/AddBrowserExtension callbacks.
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, kRunTask, kRunTask, PM_REMOVE))
+              DispatchMessageW(&message);
+            assert(!probe->creations && g_controller_busy);
+            return S_OK;
+          });
+      completed->Invoke(S_OK, nullptr);
+      // Model the SDK's tail after Invoke returned: depth is zero, but its
+      // outer dispatch frame is still active and can pump posted messages.
+      MSG tail{};
+      while (PeekMessageW(&tail, nullptr, kRunTask, kRunTask, PM_REMOVE))
+        DispatchMessageW(&tail);
+      assert(!probe->creations);
+      assert(g_controller_busy == (mode != 3));
+      if (mode >= 2) {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        if (mode == 2) g_thread_phase = ThreadPhase::kRunning;
+        else g_task_window = tasks;
+      }
+      probe->callback_active = false;
+    });
+    OnSta([&] {
+      if (mode == 1) {
+        assert(!probe->creations && !g_controller_busy && g_controller_queue.size() == 1);
+        probe->callback_active = true;
+        AuthInstalled(E_FAIL, nullptr);
+        assert(!probe->creations);
+        probe->callback_active = false;
+      }
+    });
+    // A failed creation itself posts a completion. Drain both continuations.
+    OnSta([] {});
+    OnSta([&] {
+      assert(probe->creations == (mode == 3 ? 0u : 1u));
+      assert(listener.failures == 1 && impl->failed);
+      assert(!g_controller_busy && g_controller_queue.empty());
+      g_auth_install = AuthInstall::kNone;
+      g_auth_install_error = S_OK;
+      g_auth_install_deadline = 0;
+    });
+  }
+}
+
+void ControllerWaitsForCompleteSetup() {
+  for (bool failure : {false, true}) {
+    auto first = std::make_shared<Host::Impl>();
+    first->listener = &g_null_listener;
+    auto second = std::make_shared<Host::Impl>();
+    auto* probe = new CreationProbe();
+    ErrorListener listener;
+    second->env = Com<ICoreWebView2Environment>(probe, false);
+    second->listener = &listener;
+    OnSta([&] {
+      assert(!g_controller_busy && g_controller_queue.empty());
+      g_auth_install = AuthInstall::kReady;
+      g_controller_initializing = first;
+      g_controller_busy = true;
+      g_controller_queue.push_back(second);
+      ControllerDone();
+    });
+    OnSta([&] {
+      assert(!g_controller_busy && !probe->creations && g_controller_queue.size() == 1);
+      // Auth extension registration alone is not readiness. Exercise the
+      // production terminal paths once its asynchronous setup actually ends.
+      if (failure) Fail(first.get(), E_FAIL, L"setup failed");
+      else ReadyController(first);
+    });
+    OnSta([] {});
+    OnSta([] {});
+    OnSta([&] {
+      assert(probe->creations == 1 && listener.failures == 1);
+      assert(!g_controller_busy && g_controller_queue.empty() && g_controller_initializing.expired());
+      g_auth_install = AuthInstall::kNone;
+    });
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +626,8 @@ int main() {
   ScriptFailuresBlockDependentNavigation();
   StopCancelsQueuedLoadsAndPreservesSettings();
   ClosingOrFailedDropsWaiters();
+  ControllerCompletionLeavesCallback();
+  ControllerWaitsForCompleteSetup();
   assert(Host::ShutdownIdle(10000) == 1);
   puts("webview_document_script_test: actual startup, script, cancellation, failure, and lifecycle queues passed");
 }

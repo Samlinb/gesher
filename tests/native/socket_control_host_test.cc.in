@@ -31,6 +31,13 @@ UnixCredentials LocalCredentials() {
   return self;
 }
 bool StreamSlots(Socket, SocketDescription&, uint32_t*, uint32_t*) { return errno = EOPNOTSUPP, false; }
+// These real host socketpair ends have no Windows broker relay. Fail loudly if
+// the fixture ever attempts to exercise that unavailable transport boundary.
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) {
+  std::lock_guard lock(description->error_mutex);
+  if (description->datagram_relay) std::abort();
+  return false;
+}
 }
 
 // The host has no descriptor broker ($GESHER_BINDER): SCM_RIGHTS on a

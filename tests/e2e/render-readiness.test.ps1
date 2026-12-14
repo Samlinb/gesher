@@ -19,13 +19,13 @@ $analyzer = [regex]::Match($source, "(?s)Add-Type -TypeDefinition @'\r?\n(using 
 if (-not $analyzer.Success) { throw 'The maintained pixel analyzer was not found' }
 Add-Type -TypeDefinition $analyzer.Groups[1].Value
 foreach ($name in @('Analyze', 'PixelDiff', 'AppLogPath', 'LogMark', 'LogsSince', 'RenderReadiness',
-                    'AssertMeasuredWindow', 'RegisterMeasuredParticipants', 'CaptureSettled', 'RunWindow')) {
+                    'AssertMeasuredWindow', 'RegisterMeasuredParticipants', 'ObservePrivateAppLaunch', 'CaptureSettled', 'RunWindow')) {
   $function = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
     Where-Object Name -eq $name)
   # An old-source negative control lacks the newer helpers; its actual old
   # capture/close functions still run and must fail the same checks.
   if ($function.Count -eq 0 -and $name -in @('RenderReadiness', 'AppLogPath', 'LogMark', 'LogsSince',
-                                            'AssertMeasuredWindow', 'RegisterMeasuredParticipants')) { continue }
+                                            'AssertMeasuredWindow', 'RegisterMeasuredParticipants', 'ObservePrivateAppLaunch')) { continue }
   if ($function.Count -ne 1) { throw "Expected one maintained $name function" }
   Invoke-Expression $function[0].Extent.Text
 }
@@ -220,6 +220,40 @@ foreach ($before in $befores) {
     Check (-not $result.Ready -and @($result.Problems -match 'before the action').Count -gt 0) "rendered content after $($before.Name) is not ready"
   }
   Write-Host "READINESS_CASE $($before.Name): ready=$($result.Ready) $(@($result.Problems) -join ' | ')"
+}
+# Isolated real files exercise the maintained private-log observation, without
+# asserting anything about a real Android process or window in this host test.
+if (Get-Command ObservePrivateAppLaunch -ErrorAction SilentlyContinue) {
+  foreach ($name in @('ReadText', 'AppPid')) {
+    $function = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object Name -eq $name)
+    if ($function.Count -ne 1) { throw "Expected one maintained $name function" }
+    Invoke-Expression $function[0].Extent.Text
+  }
+  $observationRoot = Join-Path ([IO.Path]::GetTempPath()) ('gesher-log-observation-' + [guid]::NewGuid().ToString('N'))
+  [void][IO.Directory]::CreateDirectory($observationRoot)
+  $script:observedAppPath = Join-Path $observationRoot 'app.log'
+  $launcherPath = Join-Path $observationRoot 'launcher.log'
+  $replacementPath = Join-Path $observationRoot 'replacement.log'
+  try {
+    [IO.File]::WriteAllText($script:observedAppPath, "gesher-app: app process for observation.fixture: pid 123`nold first frame drawn`n")
+    [IO.File]::WriteAllText($launcherPath, "public receipt`n")
+    $script:PrivateRuntimeAppLogReader = { param($package) $script:observedAppPath }
+    $script:PrivateRuntimeLauncherLogs = @{}
+    ObservePrivateAppLaunch $launcherPath 'observation.fixture'
+    Check ((ReadText $launcherPath) -notmatch 'old first frame|pid 123') 'old private process and frame cannot qualify a new launch'
+    [IO.File]::AppendAllText($script:observedAppPath, "gesher-app: app process for observation.fixture: pid 456`ncurrent frame`n")
+    Check ((AppPid (ReadText $launcherPath) 'observation.fixture') -eq 456) 'the new private process is observed from actual appended bytes'
+    Check ((ReadText $launcherPath) -match 'public receipt' -and (ReadText $launcherPath) -match 'current frame') 'public receipt and current private output are both retained'
+    [IO.File]::WriteAllText($replacementPath, "gesher-app: app process for observation.fixture: pid 789`n")
+    $script:observedAppPath = $replacementPath
+    Check ((AppPid (ReadText $launcherPath) 'observation.fixture') -eq 789) 'a changed installation log does not inherit an earlier text offset'
+  } finally {
+    Remove-Variable PrivateRuntimeAppLogReader, PrivateRuntimeLauncherLogs, observedAppPath -Scope Script -ErrorAction SilentlyContinue
+    foreach ($path in @((Join-Path $observationRoot 'app.log'), $launcherPath, $replacementPath)) {
+      if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    }
+    [IO.Directory]::Delete($observationRoot)
+  }
 }
 Write-Host "READINESS_DONE checks=$script:checks failures=$script:failures"
 exit $(if ($script:failures) { 1 } else { 0 })

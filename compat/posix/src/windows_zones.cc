@@ -13,6 +13,7 @@
 #include <string>
 
 #include "internal.h"
+#include "../../locale/desktop_locale.h"
 
 namespace {
 
@@ -36,6 +37,10 @@ const char* Find(const std::string& windows_id, const char* region) {
 // The user's region (GetUserDefaultGeoName on Windows 10 1709 and later),
 // "001" if there is none.
 std::string Region() {
+  std::wstring desktop;
+  const auto snapshot = gesher::locale::DesktopValue("homeRegion", &desktop);
+  if (snapshot != gesher::net::desktop_resources::Result::kAbsent)
+    return snapshot == gesher::net::desktop_resources::Result::kReady && desktop.size() == 2 ? gesher::Narrow(desktop.c_str()) : "001";
   using GetUserDefaultGeoNameFn = int(WINAPI*)(LPWSTR, int);
   static auto get_name = reinterpret_cast<GetUserDefaultGeoNameFn>(reinterpret_cast<void*>(
       GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName")));

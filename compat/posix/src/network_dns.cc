@@ -259,10 +259,18 @@ struct Job {
   std::vector<uint8_t> packet;
   uint32_t flags;
   Clock::time_point deadline;
+  bool broker = false;
 };
 
 void QueryWorker(const Job& job) {
   std::vector<uint8_t> answer;
+  if (job.broker) {
+    const int remaining = Remaining(job.deadline);
+    const int error = remaining ? ws::RawDnsQuery(job.index, job.packet.data(), job.packet.size(), job.flags,
+        static_cast<uint32_t>(remaining), job.query->cancelled, &answer) : ETIMEDOUT;
+    Publish(job.query, job.query->cancelled ? -ECANCELED : -error, answer);
+    return;
+  }
   int error = -EIO;
   bool single = (job.flags & 1) != 0;  // ANDROID_RESOLV_NO_RETRY
   size_t count = single ? std::min(job.servers.size(), size_t{1}) : job.servers.size();
@@ -371,9 +379,13 @@ bool ValidQuestion(const char* name) {
 int SendAdmitted(uint32_t index, const uint8_t* bytes, size_t size, uint32_t flags,
                  Admission& admission, Clock::time_point submitted) {
   if (index == 0) index = ws::ProcessInterface();
+  const bool broker = ws::RawDnsUsesBroker();
+  // Preserve synchronous rejection of a missing explicit Android network.
+  // This does not enumerate DNS configuration inside the AppContainer.
+  if (broker && index && ws::ValidateInterface(index) != 0) return -errno;
   std::vector<ws::Address> servers;
-  if (ws::DnsServers(index, &servers, &index) != 0) return -errno;
-  if (servers.empty()) return -ENONET;
+  if (!broker && ws::DnsServers(index, &servers, &index) != 0) return -errno;
+  if (!broker && servers.empty()) return -ENONET;
   if (servers.size() > kMaxServers) servers.resize(kMaxServers);
   size_t count = (flags & 1) != 0 ? 1 : servers.size();
   // The established retry/server budget, including one possible TCP fallback
@@ -381,6 +393,7 @@ int SendAdmitted(uint32_t index, const uint8_t* bytes, size_t size, uint32_t fla
   int deadline_ms = 0;
   for (size_t i = 0; i < count; ++i) deadline_ms += 2 * ServerTimeout(i, count);
   if ((flags & 1) == 0) deadline_ms *= kRetryCount;
+  if (broker) deadline_ms = (flags & 1) ? 10000 : 60000;
   auto query = std::make_shared<Query>();
   query->admitted = true;
   admission.owned = false;
@@ -393,7 +406,7 @@ int SendAdmitted(uint32_t index, const uint8_t* bytes, size_t size, uint32_t fla
     g_queries[pair[0]] = query;
   }
   std::unique_ptr<Job> job(new (std::nothrow) Job{query, std::move(servers), index, std::move(packet), flags,
-      submitted + std::chrono::milliseconds(deadline_ms)});
+      submitted + std::chrono::milliseconds(deadline_ms), broker});
   if (job == nullptr || !Dispatcher::Get().Submit(job)) {
     {
       std::lock_guard<std::mutex> lock(g_queries_mutex);
