@@ -290,7 +290,13 @@ callers fail closed. Job callbacks and persisted records check installed UID/cod
 identity, including when a pending service connection finally delivers job
 parameters after an APK update.
 
-Content observers require URI read access at registration and delivery;
+Content observers use the provider's access gate at registration and delivery:
+the provider owner, an exported provider's read/write/path permission, or any
+active URI grant from that provider (including write-only access). Observation
+does not grant read or write access to additional content. Each delivery rechecks
+the current package identity and provider/grant access, including revocation
+between callbacks. Apps targeting below API 26 may observe an authority before
+its provider exists; a present provider's refusal is still enforced.
 `notifyChange` validates caller attribution and write access for the entire URI
 batch before dispatch. Network-sync notifications retain the original notifier's
 identity and account visibility when deferred, rather than inheriting the
@@ -493,6 +499,12 @@ checks. Every commit requires a fresh default-No host installation dialog.
 Caller flags and claimed package names cannot supply silent-install authority.
 Stale installer sessions release their quota, and callback registrations use
 Binder identity and death cleanup.
+
+Staging permits 8 GiB per APK/file and 32 GiB per session, with at most four
+sessions per owner, 16 sessions overall and 16 active writers. Thus staged data
+can reach 128 GiB for one owner or 512 GiB across owners. These are upper bounds,
+not disk-space reservations; full-volume I/O still fails normally. Streams use
+64 KiB buffers, and the separate 64 MiB dex-metadata limit remains unchanged.
 
 The Android FileBridge protocol uses a small server-only Windows named-pipe JNI
 library. Its actual pipe handles survive Binder transfer. A process-local socket

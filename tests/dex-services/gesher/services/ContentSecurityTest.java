@@ -155,6 +155,11 @@ public final class ContentSecurityTest {
             synchronized (sync) { return new LinkedHashMap<>((Map<?, ?>) field(syncType, name).get(sync)); }
         }
         void grant(int modes) throws Exception { am.grantUriPermission(null, CLIENT, URI, modes, 0); }
+        boolean canRead(Uri uri) throws Exception {
+            Object grants = method(amType, "uriGrants").invoke(am);
+            return (Boolean) grants.getClass().getMethod("canAccess", apkType, Uri.class,
+                    int.class, int.class).invoke(grants, client, uri, READ, 0);
+        }
         void revoke(int modes) throws Exception {
             am.revokeUriPermission(Binder.getCallingPid() == 812301 ? ownerThread : null, CLIENT, URI, modes, 0);
         }
@@ -210,6 +215,16 @@ public final class ContentSecurityTest {
             denied(() -> h.content.registerContentObserver(Uri.parse("content://settings/system"), true, clientObserver, 0, 36));
             denied(() -> h.content.setMasterSyncAutomatically(false));
         });
+        Uri absent = Uri.parse("content://fixture.absent.provider/events");
+        Observer legacy = new Observer(), legacyDenied = new Observer();
+        h.as(CLIENT, () -> {
+            denied(() -> h.content.registerContentObserver(absent, true, new Observer(), 0, 26));
+            h.content.registerContentObserver(absent, true, legacy, 0, 25);
+            h.content.registerContentObserver(URI, true, legacyDenied, 0, 25);
+        });
+        // The trusted host can publish a change before that authority has a provider.
+        h.content.notifyChange(new Uri[]{absent}, null, false, 0, 0, 36, null);
+        require(legacy.changes.get() == 1, "Pre-O missing-provider observation was lost at delivery");
         h.as(OWNER, () -> {
             h.content.setMasterSyncAutomatically(false);
             require(!h.content.getMasterSyncAutomatically(), "Declared sync-settings writer was denied");
@@ -218,23 +233,38 @@ public final class ContentSecurityTest {
         h.noSync();
         h.notify(OWNER, URI, 0);
         require(ownerObserver.changes.get() == 1 && clientObserver.changes.get() == 0, "Provider owner notification failed or leaked");
+        require(legacyDenied.changes.get() == 0, "Pre-O compatibility waived a present provider's refusal");
         h.grant(READ);
         h.as(CLIENT, () -> h.content.registerContentObserver(URI, true, clientObserver, 0, 36));
         h.notify(OWNER, URI, 0);
         require(clientObserver.changes.get() == 1, "Explicit read grant did not authorize observation");
-        h.notify(OWNER, Uri.withAppendedPath(URI, "private-child"), 0);
-        require(clientObserver.changes.get() == 1, "Exact read grant leaked descendant URI changes");
+        Uri child = Uri.withAppendedPath(URI, "private-child");
+        h.notify(OWNER, child, 0);
+        require(clientObserver.changes.get() == 2, "Provider-authorized descendant observation was lost");
+        require(!h.canRead(child), "Observation expanded an exact grant's content read access");
         ownerObserver.beforeDelivery = () -> h.revoke(READ);
         try { h.notify(OWNER, URI, 0); } finally { ownerObserver.beforeDelivery = null; }
-        require(clientObserver.changes.get() == 1, "Earlier observer callback revoked access but later delivery still leaked a URI");
+        require(clientObserver.changes.get() == 2, "Earlier observer callback revoked access but later delivery still leaked a URI");
         h.grant(READ);
         h.grant(WRITE);
         h.notify(CLIENT, URI, 0);
-        require(clientObserver.changes.get() == 2, "Explicit write grant did not authorize notification");
+        require(clientObserver.changes.get() == 3, "Explicit write grant did not authorize notification");
         h.revoke(READ);
         h.notify(OWNER, URI, 0);
-        require(clientObserver.changes.get() == 2, "Revoked read grant still received content URIs");
-        System.out.println("ContentSecurityTest: private observations/notifiers, package spoof, unknown PID, sync-settings and cross-user writes denied; owner and exact URI grants work/revoke");
+        require(clientObserver.changes.get() == 4, "Remaining write grant did not authorize observation");
+        require(!h.canRead(URI), "Write-authorized observation granted content read access");
+        Uri elsewhere = Uri.parse("content://com.gesher.devsvc.notes/elsewhere");
+        Observer writeObserver = new Observer();
+        h.as(CLIENT, () -> h.content.registerContentObserver(elsewhere, false, writeObserver, 0, 36));
+        h.notify(OWNER, elsewhere, 0);
+        require(writeObserver.changes.get() == 1, "Write grant did not admit observation of the provider's other URI");
+        h.revoke(WRITE);
+        h.notify(OWNER, URI, 0);
+        h.notify(OWNER, elsewhere, 0);
+        require(clientObserver.changes.get() == 4 && writeObserver.changes.get() == 1,
+                "Revoked final grant still authorized observation");
+        h.grant(WRITE);
+        System.out.println("ContentSecurityTest: provider observation uses active read/write grants without expanding data access; private callers, revocation and cross-user operations remain denied");
 
         h.notify(CLIENT, URI, ContentResolver.NOTIFY_SYNC_TO_NETWORK);
         require(h.visibilityChecked.await(6, TimeUnit.SECONDS), "Delayed sync lost the originating app account-visibility check");
@@ -254,12 +284,17 @@ public final class ContentSecurityTest {
         h.noSync();
         h.grant(WRITE);
         h.notify(CLIENT, URI, ContentResolver.NOTIFY_SYNC_TO_NETWORK);
+        int beforeReplacement = clientObserver.changes.get();
+        int legacyBeforeReplacement = legacy.changes.get();
         Object replacement = h.apkType.getMethod("parse", String.class).invoke(null, args[1]);
         method(h.pmType, "add", h.apkType).invoke(h.pm, replacement);
         h.flushUpload();
         h.noSync();
         h.notify(OWNER, URI, 0);
-        require(clientObserver.changes.get() == 2, "Replaced observer identity received URI data");
+        require(clientObserver.changes.get() == beforeReplacement, "Replaced observer identity received URI data");
+        h.content.notifyChange(new Uri[]{absent}, null, false, 0, 0, 36, null);
+        require(legacy.changes.get() == legacyBeforeReplacement,
+                "Pre-O missing-provider compatibility waived observer package replacement");
         System.out.println("ContentSecurityTest: queued upload rechecks revoked write grant and replaced notifier code; stale observer identity receives nothing");
         System.out.println("ContentSecurityTest all passed");
     }

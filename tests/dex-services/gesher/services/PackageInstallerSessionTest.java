@@ -840,6 +840,30 @@ public final class PackageInstallerSessionTest {
                 "Default inherited install mode was rejected or changed");
         service.abandonSession(inherited);
         require(service.getSessionInfo(inherited) == null, "Inherited positive control session survived abandonment");
+        Set<String> stagesBeforeLarge = new HashSet<>(Arrays.asList(sessionRoot.list()));
+        int large = create(service, pkg, pkg);
+        try {
+            IPackageInstallerSession largeSession = service.openSession(large);
+            byte[] payload = {3, 1, 4, 1, 5};
+            // Exercise the long-sized APK allowance through the actual writer,
+            // without allocating or writing the declared eight gigabytes.
+            try (PackageInstaller.Session api = new PackageInstaller.Session(largeSession);
+                    OutputStream output = api.openWrite("large.apk", 0, 8L * 1024 * 1024 * 1024)) {
+                output.write(payload); api.fsync(output);
+            }
+            try (android.os.ParcelFileDescriptor read = largeSession.openRead("large.apk");
+                    java.io.InputStream input = new android.os.ParcelFileDescriptor.AutoCloseInputStream(read)) {
+                require(read.getStatSize() == payload.length,
+                        "Declared large APK length allocated or changed staged bytes");
+                require(Arrays.equals(input.readNBytes(payload.length + 1), payload),
+                        "Large declared APK length corrupted the small staged payload");
+            }
+        } finally {
+            service.abandonSession(large);
+        }
+        require(service.getSessionInfo(large) == null, "Large APK positive control session survived abandonment");
+        require(stagesBeforeLarge.equals(new HashSet<>(Arrays.asList(sessionRoot.list()))),
+                "Large APK positive control left staged files after abandonment");
         int first = create(service, pkg, pkg);
         IPackageInstallerSession held = service.openSession(first);
         require(service.getSessionInfo(first).getRequireUserAction()
@@ -858,7 +882,7 @@ public final class PackageInstallerSessionTest {
         rejected(() -> held.openWrite("../outside.apk", 0, 12), IllegalArgumentException.class);
         rejected(() -> held.openWrite("C:\\outside.apk", 0, 12), IllegalArgumentException.class);
         rejected(() -> held.openWrite("base.apk", -1, 12), IllegalArgumentException.class);
-        rejected(() -> held.openWrite("base.apk", 0, 1024L*1024*1024+1), IllegalArgumentException.class);
+        rejected(() -> held.openWrite("base.apk", 0, 8L * 1024 * 1024 * 1024 + 1), IllegalArgumentException.class);
         rejected(() -> held.stageViaHardLink(apk.getPath()), SecurityException.class);
         stage(service, first, apk, "download-3492.apk");
         try (android.os.ParcelFileDescriptor read = held.openRead("download-3492.apk")) {

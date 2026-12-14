@@ -56,16 +56,19 @@ final class ContentService extends IContentService.Default {
         final IContentObserver observer;
         final IBinder binder;
         final ApkPackage owner;
+        final int targetSdkVersion;
         boolean retired;  // guarded by mObservers, including before publication
         long order;
         ObserverNode node;
 
-        Observer(Uri uri, boolean descendants, IContentObserver observer, ApkPackage owner) {
+        Observer(Uri uri, boolean descendants, IContentObserver observer, ApkPackage owner,
+                int targetSdkVersion) {
             this.uri = uri;
             this.descendants = descendants;
             this.observer = observer;
             this.binder = observer.asBinder();
             this.owner = owner;
+            this.targetSdkVersion = targetSdkVersion;
         }
 
         @Override
@@ -255,6 +258,18 @@ final class ContentService extends IContentService.Default {
         return owner == null || mAm.uriGrants().canAccess(owner, uri, mode, 0);
     }
 
+    /** Observation uses provider access, independently from permission to read its content. */
+    private String observationRefusal(ApkPackage owner, Uri uri, int targetSdkVersion) {
+        if (owner == null) return null;
+        String refusal = mAm.uriGrants().observeRefusal(owner, uri, 0);
+        // Older apps may observe an authority before a provider exists. Keep this
+        // compatibility rule at delivery too, but never waive a current owner's
+        // permission refusal or the observer package's retirement.
+        if (targetSdkVersion < android.os.Build.VERSION_CODES.O && refusal != null
+                && refusal.startsWith("Failed to find provider")) return null;
+        return refusal;
+    }
+
     private void requireReadSettings() {
         ApkPackage owner = caller(null, false);
         if (owner != null && mPm.permissions().checkPermission(owner.packageName,
@@ -281,10 +296,13 @@ final class ContentService extends IContentService.Default {
             uri = UriGrants.checkedUri(uri, userHandle);
             owner = authenticatedCaller(null, false);
         }
-        if (!allowed(owner, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) {
-            throw new SecurityException("Observing content requires URI read access");
+        String refusal = observationRefusal(owner, uri, targetSdkVersion);
+        if (refusal != null) {
+            if (targetSdkVersion >= android.os.Build.VERSION_CODES.O) throw new SecurityException(refusal);
+            android.util.Log.w("ContentService", "Ignoring content changes for " + uri + ": " + refusal);
+            return;
         }
-        Observer o = new Observer(uri, notifyForDescendants, observer, owner);
+        Observer o = new Observer(uri, notifyForDescendants, observer, owner, targetSdkVersion);
         try {
             o.binder.linkToDeath(o, 0);
         } catch (RemoteException e) {
@@ -391,8 +409,8 @@ final class ContentService extends IContentService.Default {
                 }
                 for (Observer o : candidates) {
                     if (selection.needsMatch && !matches(o.uri, o.descendants, uri, flags)) continue;
-                    if (!allowed(o.owner, o.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            || !allowed(o.owner, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) continue;
+                    if (observationRefusal(o.owner, o.uri, o.targetSdkVersion) != null
+                            || observationRefusal(o.owner, uri, o.targetSdkVersion) != null) continue;
                     boolean self = notifyingObserver != null && o.binder == notifyingObserver;
                     if (self && !observerWantsSelfNotifications) continue;
                     List<Uri> changes = told.get(o.binder);
@@ -410,8 +428,8 @@ final class ContentService extends IContentService.Default {
             // observer's installed code. Recheck at delivery, after those callbacks.
             List<Uri> authorized = new ArrayList<>();
             for (Uri uri : told.get(o.binder)) {
-                if (allowed(o.owner, o.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        && allowed(o.owner, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)) authorized.add(uri);
+                if (observationRefusal(o.owner, o.uri, o.targetSdkVersion) == null
+                        && observationRefusal(o.owner, uri, o.targetSdkVersion) == null) authorized.add(uri);
             }
             if (authorized.isEmpty()) continue;
             boolean self = notifyingObserver != null && o.binder == notifyingObserver;

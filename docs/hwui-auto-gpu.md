@@ -2,14 +2,23 @@
 
 Gesher already contains the SkiaGL -> ANGLE -> D3D11 renderer. Explicit
 `GESHER_HWUI_RENDERER=auto` selects it on recognized hardware, including
-Intel UHD/Iris Xe/Arc, after qualification. SkiaCpu remains the default
-for all processes until the physical acceptance below is recorded.
+Intel UHD/Iris Xe/Arc, after startup qualification. The selector's own fallback (no
+environment variable, no property) is still SkiaCpu with no probe; the shipped
+`app/build.prop` sets `debug.hwui.renderer=auto`, so an installed Gesher draws its
+windows on qualified recognized hardware and on the CPU elsewhere. The contributor
+reported CubeStation full-screen output on Intel UHD 0x9BCC improving from 8 to 32
+frames a second with an identical frame. PR #793 does not attach raw samples or
+binary/driver provenance for that report; it is not an independently reproduced
+benchmark or qualification of other applications and adapters.
 No WSA proprietary code is copied.
 
 ## Selection
 
-- Default, windowed/hidden/headless/services/CLI: stay on SkiaCpu with
-  **zero GPU probes**. Window presence alone never enables GPU rendering.
+- Installed default: `debug.hwui.renderer=auto` runs qualification when graphics
+  natives initialize, including in windowed, hidden, headless, service and CLI
+  processes. Window presence is not an input to selection.
+- With both the environment override and the property absent: SkiaCpu with
+  **zero GPU probes**.
 - GESHER_HWUI_RENDERER=skiacpu: always SkiaCpu, even if an iGPU is present.
 - GESHER_HWUI_RENDERER=skiagl: explicit GL, including D3D11 WARP for tests.
 - GESHER_HWUI_RENDERER=auto: qualify hardware, otherwise fallback to SkiaCpu.
@@ -41,7 +50,8 @@ context, and destroys the probe surface/context. Missing ANGLE, failed EGL
 setup, invalid GL interface, rejected software GPU, and failed MakeGL all
 return an explicit diagnostic and use CPU. An auto mode run on WARP rejects
 the adapter before allocating a Ganesh context; explicit skiagl still tests
-WARP. EGL initialization is process-scoped and is deliberately not terminated.
+WARP. The probe balances its EGL initialization reference with `eglTerminate`
+and restores any previously current context and surfaces.
 
 This prevents the specific reproduced startup failure described in PR #55.
 It is not a guarantee of recovery from a **later GPU device loss**: the
@@ -52,8 +62,8 @@ pipeline cannot safely change after HWUI windows and surfaces are created.
 Run `python3 tools/test_hwui_renderer_policy.py --sanitize` on a host with
 C++20, ASan and UBSan. Tests include:
 
-1. Production hardware/vendor matching, zero-probe defaults for windowed,
-   hidden and headless processes, explicit auto selection and CPU override.
+1. Production hardware/vendor matching, zero-probe selection when no environment
+   or property is set, auto selection and CPU override.
 2. Production selector and exact production ANGLE qualification function
    extracted from angle_gl.cc with deterministic EGL/Ganesh adapters.
 3. Successful Intel qualification; failed GrDirectContexts::MakeGL; invalid
@@ -67,13 +77,15 @@ C++20, ASan and UBSan. Tests include:
 These isolated controls do not test actual Intel drivers. Windows track 31
 also exercises SkiaGL over WARP, the software auto/CPU fallback, window
 composition and GLES rendering. Full AOSP/ART/Windows CI is mandatory before
-merge, and both canonical build suppliers must be verified. Physical acceptance
-is required before changing the default; it is not established by these fixtures.
+merge, and both canonical build suppliers must be verified. These fixtures establish
+startup qualification and cleanup, not complete physical-driver acceptance of the
+installed default.
 
-## Physical acceptance needed before default use
+## Physical acceptance and remaining coverage
 
-On physical Windows machines with Intel UHD and Iris Xe, a discrete GPU,
-and Basic Render Driver/WARP:
+The installed default uses the startup gates above. The broader validation below
+remains necessary to assess application correctness, performance and resources
+across Intel UHD and Iris Xe, discrete GPUs, and Basic Render Driver/WARP:
 
 - Run the same diverse APKs with auto, skiacpu and explicit skiagl. Confirm
   first frame correctness, startup time and correct adapter selection.
@@ -87,8 +99,10 @@ and Basic Render Driver/WARP:
   Automatic idle cache budgeting remains separate work.
 - Compare boot-to-first-frame and per-app startup cost; the preflight creates
   and tears down a short-lived Ganesh context and may cost startup latency.
-- Do not enable GPU by default based only on successful host tests or declare
-  an FPS speedup without this evidence. Explicit auto remains an opt-in path.
+- Record the tested workload, driver, binaries and samples before treating a
+  reported FPS speedup as a benchmark. Successful host tests alone do not establish
+  physical application performance. `GESHER_HWUI_RENDERER=skiacpu` retains an
+  explicit CPU override for the installed default.
 
 Limitations: some TextureView/HardwareBitmap paths are still stand-ins;
 translucent popups and child surfaces may perform glReadPixels; and
@@ -113,5 +127,5 @@ was removed and the ordinary binary rebuilt and retested.
 
 These are local acceptance checks, not a general performance benchmark or
 qualification of other GPUs, device loss, hardware bitmaps or diverse APKs.
-CPU remains the default. The exact-method host regression fails on the old
+CPU was the installed default for that recorded acceptance. The exact-method host regression fails on the old
 no-op implementation and runs in CI alongside the qualification tests.

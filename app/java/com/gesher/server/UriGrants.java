@@ -332,6 +332,44 @@ public final class UriGrants {
         }
     }
 
+    /**
+     * Whether {@code target} may register an observer on {@code original}: AOSP's
+     * ContentService asks ActivityManager's checkContentProviderAccess, which is the provider's
+     * own gate (same UID, or exported with a permission the caller holds on any of read, write
+     * or a path, or any URI grant), not read access to that URI. An app without
+     * READ_MEDIA_IMAGES can watch MediaStore for changes it cannot read. {@code null} when it
+     * may; otherwise why not, "Failed to find provider" first for an authority nobody serves.
+     */
+    String observeRefusal(ApkPackage target, Uri original, int userId) {
+        Uri uri;
+        try { uri = checkedUri(original, userId); }
+        catch (SecurityException invalid) { return "Invalid content URI"; }
+        synchronized (mPm) {
+            if (!current(target)) return "Content caller was removed";
+            if ("settings".equals(uri.getAuthority())) return null;
+            Source source = source(uri.getAuthority());
+            if (source == null) return "Failed to find provider " + uri.getAuthority() + " for user " + userId;
+            int uid = target.uid();
+            if (uid == source.uid()) return null;
+            ProviderInfo info = source.info;
+            if (info.exported) {
+                if (info.readPermission == null || granted(uid, info.readPermission)) return null;
+                if (info.writePermission == null || granted(uid, info.writePermission)) return null;
+                if (info.pathPermissions != null) {
+                    for (android.content.pm.PathPermission path : info.pathPermissions) {
+                        String read = path.getReadPermission(), write = path.getWritePermission();
+                        if ((read != null && granted(uid, read)) || (write != null && granted(uid, write))) return null;
+                    }
+                }
+            }
+            // Provider admission accepts any active grant from this provider,
+            // including write-only access and a grant for a different URI. This
+            // does not grant permission to read or write any additional content.
+            if (hasAny(target, info)) return null;
+            return "Permission Denial: observing provider " + uri.getAuthority() + " from uid " + uid;
+        }
+    }
+
     boolean canAccessForCaller(ApkPackage target, Uri original, int modes, int userId) {
         Uri uri;
         try { uri = checkedUri(original, userId); }

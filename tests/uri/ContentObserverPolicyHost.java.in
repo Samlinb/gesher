@@ -1,0 +1,362 @@
+/* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
+
+/** Host boundaries around the production observer and URI authorization paths. */
+public final class ContentObserverPolicyHost {
+    private static int checks;
+    private static final int READ = 1, WRITE = 2;
+    private static final Uri ITEMS = Uri.parse("content://fixture.notes/items");
+    private static final Uri CHILD = Uri.parse("content://fixture.notes/items/child");
+    private static final Uri GRANTED = Uri.parse("content://fixture.notes/granted");
+
+    private static void check(boolean value, String message) {
+        checks++;
+        if (!value) throw new AssertionError(message);
+    }
+    private static void denied(Runnable action) {
+        checks++;
+        try { action.run(); } catch (SecurityException expected) { return; }
+        throw new AssertionError("Expected observation refusal");
+    }
+
+    // Framework data/IPC boundaries. URI matching and authorization remain production code.
+    static final class Uri {
+        final java.net.URI value;
+        Uri(java.net.URI value) { this.value = value; }
+        static Uri parse(String value) { return new Uri(java.net.URI.create(value)); }
+        String getScheme() { return value.getScheme(); }
+        String getAuthority() { return value.getRawAuthority(); }
+        String getPath() { return value.getPath(); }
+        List<String> getPathSegments() {
+            return Arrays.stream(getPath().split("/")).filter(s -> !s.isEmpty()).toList();
+        }
+        Builder buildUpon() { return new Builder(this); }
+        static final class Builder {
+            final Uri uri;
+            String authority;
+            Builder(Uri uri) { this.uri = uri; authority = uri.getAuthority(); }
+            Builder authority(String value) { authority = value; return this; }
+            Uri build() { return parse(uri.getScheme() + "://" + authority + uri.getPath()); }
+        }
+        @Override public boolean equals(Object other) { return other instanceof Uri uri && value.equals(uri.value); }
+        @Override public int hashCode() { return value.hashCode(); }
+        @Override public String toString() { return value.toString(); }
+    }
+    static final class Intent {
+        static final int FLAG_GRANT_READ_URI_PERMISSION = READ, FLAG_GRANT_WRITE_URI_PERMISSION = WRITE;
+        static final int FLAG_GRANT_PERSISTABLE_URI_PERMISSION = 64, FLAG_GRANT_PREFIX_URI_PERMISSION = 128;
+    }
+    static final class ContentResolver {
+        static final int NOTIFY_SYNC_TO_NETWORK = 1, NOTIFY_SKIP_NOTIFY_FOR_DESCENDANTS = 2;
+    }
+    static final class PackageManager { static final int PERMISSION_GRANTED = 0; }
+    static final class android {
+        static final class os {
+            static final class Build { static final class VERSION_CODES { static final int O = 26; } }
+        }
+        static final class util { static final class Log { static void w(String tag, String message) {} } }
+        static final class content { static final class pm {
+            static final class PathPermission {
+                final String path, read, write;
+                PathPermission(String path, String read, String write) { this.path = path; this.read = read; this.write = write; }
+                String getReadPermission() { return read; }
+                String getWritePermission() { return write; }
+                boolean match(String value) { return path.equals(value); }
+            }
+        } }
+    }
+    static final class RemoteException extends Exception { private static final long serialVersionUID = 1L; }
+    interface IBinder {
+        interface DeathRecipient { void binderDied(); }
+        void linkToDeath(DeathRecipient recipient, int flags) throws RemoteException;
+        boolean unlinkToDeath(DeathRecipient recipient, int flags);
+    }
+    static final class Token implements IBinder {
+        final List<DeathRecipient> links = new ArrayList<>();
+        @Override public void linkToDeath(DeathRecipient recipient, int flags) { links.add(recipient); }
+        @Override public boolean unlinkToDeath(DeathRecipient recipient, int flags) { return links.remove(recipient); }
+    }
+    interface IContentObserver {
+        IBinder asBinder();
+        void onChangeEtc(boolean self, Uri[] uris, int flags, int user) throws RemoteException;
+    }
+    static final class Callback implements IContentObserver {
+        final Token token = new Token();
+        final List<Uri> received = new ArrayList<>();
+        Runnable before;
+        @Override public IBinder asBinder() { return token; }
+        @Override public void onChangeEtc(boolean self, Uri[] uris, int flags, int user) {
+            if (before != null) before.run();
+            received.addAll(Arrays.asList(uris));
+        }
+    }
+    static final class IContentService {
+        static class Default {
+            public void registerContentObserver(Uri uri, boolean descendants, IContentObserver observer, int user, int sdk) {}
+            public void unregisterContentObserver(IContentObserver observer) {}
+            public void notifyChange(Uri[] uris, IContentObserver observer, boolean self, int flags, int user, int sdk, String pkg) {}
+        }
+    }
+    static final class ContentProvider {
+        static String getAuthorityWithoutUserId(String authority) {
+            return authority == null ? null : authority.substring(authority.indexOf('@') + 1);
+        }
+    }
+    static final class ContactsProviderSupport {
+        static boolean isSystemAuthority(String authority) { return "contacts".equals(authority); }
+    }
+    static final class GmsSignatureSpoofing {
+        static boolean enabled = true;
+        static boolean isEnabled() { return enabled; }
+    }
+    static final class SystemServer { static void log(String message) {} }
+
+    // Installed metadata, caller identity and provider registration boundaries.
+    static final class ApkPackage {
+        final String packageName, epoch;
+        final int uid;
+        ApkPackage(String name, int uid, String epoch) { packageName = name; this.uid = uid; this.epoch = epoch; }
+        int uid() { return uid; }
+        String enabledStateOwner() { return epoch; }
+    }
+    static final class ApplicationInfo { int uid; }
+    static final class ProviderInfo {
+        String packageName, name, authority, readPermission = "fixture.READ", writePermission = "fixture.WRITE";
+        boolean exported, forceUriPermissions;
+        ApplicationInfo applicationInfo = new ApplicationInfo();
+        android.content.pm.PathPermission[] pathPermissions;
+    }
+    static final class PermissionPolicy {
+        final Set<String> granted = new HashSet<>();
+        int checkUidPermission(int uid, String permission, int user) {
+            return user == 0 && granted.contains(uid + ":" + permission) ? 0 : -1;
+        }
+        int checkPermission(String pkg, String permission) { return -1; }
+    }
+    static final class PackageManagerService {
+        final Map<String, ApkPackage> packages = new HashMap<>();
+        final Map<String, ProviderInfo> providers = new HashMap<>();
+        final Set<String> removing = new HashSet<>();
+        final PermissionPolicy policy = new PermissionPolicy();
+        ApkPackage get(String name) { return packages.get(name); }
+        boolean isRemovalPending(String name) { return removing.contains(name); }
+        PermissionPolicy permissions() { return policy; }
+    }
+    static final class ContentProviders {
+        static final class RegisteredProvider {
+            final ProviderInfo info;
+            boolean current = true;
+            RegisteredProvider(ProviderInfo info) { this.info = info; }
+        }
+        final Map<String, RegisteredProvider> registrations = new HashMap<>();
+        RegisteredProvider registeredProvider(String authority) { return registrations.get(authority); }
+        boolean isCurrentRegistration(RegisteredProvider provider) { return provider != null && provider.current; }
+        static ProviderInfo declaredProvider(PackageManagerService pm, String authority) { return pm.providers.get(authority); }
+        static boolean hasAuthority(ProviderInfo info, String authority) {
+            return Arrays.asList(info.authority.split(";")).contains(authority);
+        }
+    }
+    static final class CallerIdentity {
+        String caller;
+        boolean isSystem() { return caller == null; }
+        String callerPackage() { return caller; }
+        String requirePackage(String claimed) {
+            if (!Objects.equals(caller, claimed)) throw new SecurityException("Foreign caller");
+            return caller;
+        }
+    }
+    static final class ActivityManagerService {
+        final UriGrants grants;
+        final CallerIdentity identity = new CallerIdentity();
+        ActivityManagerService(UriGrants grants) { this.grants = grants; }
+        UriGrants uriGrants() { return grants; }
+        CallerIdentity callers() { return identity; }
+    }
+    static final class SyncManager {
+        final PackageManagerService pm;
+        final ActivityManagerService am;
+        SyncManager(PackageManagerService pm, ActivityManagerService am) { this.pm = pm; this.am = am; }
+        PackageManagerService packageManager() { return pm; }
+        ActivityManagerService activityManager() { return am; }
+        void localChange(Uri uri, ApkPackage notifier) { throw new AssertionError("Sync not part of this fixture"); }
+    }
+
+    @URI_MODES@
+
+    static final class UriGrants {
+        private static final int ACCESS = READ | WRITE;
+        private final PackageManagerService mPm;
+        private final ContentProviders mProviders;
+        private final Map<Integer, Map<GrantIdentity, Permission>> mGrants = new HashMap<>();
+        private final Map<IBinder, Set<Permission>> mOwned = new HashMap<>();
+        UriGrants(PackageManagerService pm, ContentProviders providers) { mPm = pm; mProviders = providers; }
+
+        @URI_GRANTS@
+    }
+
+    @CONTENT_SERVICE@
+
+    static final class Fixture {
+        final ApkPackage owner = new ApkPackage("fixture.owner", 10001, "owner-install");
+        final ApkPackage client = new ApkPackage("fixture.client", 10002, "client-install");
+        final PackageManagerService pm = new PackageManagerService();
+        final ContentProviders providers = new ContentProviders();
+        final ProviderInfo provider = new ProviderInfo();
+        final UriGrants grants = new UriGrants(pm, providers);
+        final ActivityManagerService am = new ActivityManagerService(grants);
+        final ContentService service = new ContentService(new SyncManager(pm, am));
+        Fixture() {
+            GmsSignatureSpoofing.enabled = true;
+            pm.packages.put(owner.packageName, owner); pm.packages.put(client.packageName, client);
+            provider.packageName = owner.packageName; provider.name = "fixture.Notes";
+            provider.authority = ITEMS.getAuthority(); provider.applicationInfo.uid = owner.uid();
+            pm.providers.put(provider.authority, provider);
+        }
+        void as(ApkPackage caller, Runnable action) {
+            String previous = am.identity.caller;
+            am.identity.caller = caller == null ? null : caller.packageName;
+            try { action.run(); } finally { am.identity.caller = previous; }
+        }
+        Callback observe(ApkPackage caller, Uri uri, int sdk) {
+            Callback callback = new Callback();
+            as(caller, () -> service.registerContentObserver(uri, true, callback, 0, sdk));
+            return callback;
+        }
+        void notify(Uri uri) { as(owner, () -> service.notifyChange(new Uri[]{uri}, null, false, 0, 0, 36, owner.packageName)); }
+        void permission(String value, boolean enabled) {
+            if (enabled) pm.policy.granted.add(client.uid() + ":" + value);
+            else pm.policy.granted.remove(client.uid() + ":" + value);
+        }
+        UriGrants.Permission grant(Uri uri, int modes) {
+            UriGrants.Source source = grants.source(uri.getAuthority());
+            UriGrants.GrantIdentity identity = new UriGrants.GrantIdentity(uri, false);
+            UriGrants.Permission permission = new UriGrants.Permission(source, client, identity);
+            permission.transientSource = source; permission.transientTarget = client;
+            permission.modes.grant(modes, null);
+            grants.mGrants.computeIfAbsent(client.uid(), ignored -> new HashMap<>()).put(identity, permission);
+            return permission;
+        }
+        void revoke(UriGrants.Permission permission) { grants.revokeLocked(permission, READ | WRITE | 64, true); }
+        boolean canRead(Uri uri) { return grants.canAccess(client, uri, READ, 0); }
+    }
+
+    private static void directPermissions() {
+        Fixture f = new Fixture(); f.provider.exported = true;
+        denied(() -> f.observe(f.client, ITEMS, 36));
+        Callback first = f.observe(f.owner, ITEMS, 36);
+        f.permission("fixture.WRITE", true);
+        Callback writer = f.observe(f.client, ITEMS, 36);
+        f.notify(CHILD);
+        check(writer.received.equals(List.of(CHILD)), "Write-authorized observer lost its event");
+        check(!f.canRead(CHILD), "Observation granted content read access");
+        first.before = () -> f.permission("fixture.WRITE", false);
+        f.notify(CHILD);
+        check(writer.received.size() == 1, "Permission revocation between callbacks was ignored");
+        first.before = null;
+        f.notify(CHILD);
+        check(writer.received.size() == 1, "Revoked permission remained in observer selection");
+
+        Fixture path = new Fixture(); path.provider.exported = true;
+        path.provider.pathPermissions = new android.content.pm.PathPermission[]{
+                new android.content.pm.PathPermission("/elsewhere", null, "fixture.PATH_WRITE")};
+        path.permission("fixture.PATH_WRITE", true);
+        Callback observer = path.observe(path.client, ITEMS, 36);
+        path.notify(CHILD);
+        check(observer.received.size() == 1 && !path.canRead(CHILD),
+                "Provider path permission did not authorize observation independently from reading");
+        path.permission("fixture.PATH_WRITE", false); path.notify(CHILD);
+        check(observer.received.size() == 1, "Path permission revocation was ignored");
+    }
+
+    private static void providerGrants() {
+        for (int mode : new int[]{READ, WRITE}) {
+            Fixture f = new Fixture();
+            Callback first = f.observe(f.owner, ITEMS, 36);
+            UriGrants.Permission grant = f.grant(GRANTED, mode);
+            Callback observer = f.observe(f.client, ITEMS, 36);
+            f.notify(CHILD);
+            check(observer.received.equals(List.of(CHILD)), "Another URI's grant did not admit provider observation: " + mode);
+            check(!f.canRead(CHILD), "Provider observation expanded the content grant: " + mode);
+            first.before = () -> f.revoke(grant); f.notify(CHILD);
+            check(observer.received.size() == 1, "Final delivery ignored revoked provider grant: " + mode);
+            first.before = null; f.notify(CHILD);
+            check(observer.received.size() == 1, "Selection ignored revoked provider grant: " + mode);
+            denied(() -> f.observe(f.client, ITEMS, 36));
+        }
+        Fixture exact = new Fixture(); exact.grant(ITEMS, READ);
+        Callback descendant = exact.observe(exact.client, ITEMS, 36); exact.notify(CHILD);
+        check(descendant.received.size() == 1 && !exact.canRead(CHILD),
+                "Exact read grant confused observation with descendant data access");
+
+        Fixture offer = new Fixture(); UriGrants.Permission inactive = offer.grant(GRANTED, READ | 64);
+        inactive.modes.revoke(READ, true);
+        check(inactive.modes.persistable == READ && inactive.modes.active() == 0, "Invalid inactive-offer fixture");
+        denied(() -> offer.observe(offer.client, ITEMS, 36));
+    }
+
+    private static void identities() {
+        Fixture f = new Fixture(); f.grant(GRANTED, WRITE);
+        Callback observer = f.observe(f.client, ITEMS, 36);
+        f.pm.packages.put(f.client.packageName, new ApkPackage(f.client.packageName, f.client.uid(), "replacement"));
+        f.notify(CHILD);
+        check(observer.received.isEmpty(), "Replaced observer package received a change");
+
+        Fixture source = new Fixture(); source.grant(GRANTED, WRITE);
+        Callback sourceObserver = source.observe(source.client, ITEMS, 36);
+        source.pm.packages.put(source.owner.packageName,
+                new ApkPackage(source.owner.packageName, source.owner.uid(), "owner-install"));
+        source.notify(CHILD);
+        check(sourceObserver.received.isEmpty(), "Transient grant survived source code replacement");
+
+        Fixture removing = new Fixture(); removing.grant(GRANTED, WRITE);
+        Callback pending = removing.observe(removing.client, ITEMS, 36);
+        removing.pm.removing.add(removing.client.packageName); removing.notify(CHILD);
+        check(pending.received.isEmpty(), "Removing observer package received a change");
+
+        Fixture registered = new Fixture(); registered.pm.providers.clear();
+        ContentProviders.RegisteredProvider old = new ContentProviders.RegisteredProvider(registered.provider);
+        registered.providers.registrations.put(registered.provider.authority, old);
+        registered.grant(GRANTED, WRITE);
+        Callback hosted = registered.observe(registered.client, ITEMS, 36);
+        old.current = false;
+        registered.providers.registrations.put(registered.provider.authority,
+                new ContentProviders.RegisteredProvider(registered.provider));
+        registered.notify(CHILD);
+        check(hosted.received.isEmpty(), "Retired provider registration retained its transient grant");
+    }
+
+    private static void legacyAndBoundaries() {
+        Fixture f = new Fixture(); Uri absent = Uri.parse("content://fixture.absent/events");
+        denied(() -> f.observe(f.client, absent, 26));
+        Callback legacy = f.observe(f.client, absent, 25);
+        f.service.notifyChange(new Uri[]{absent}, null, false, 0, 0, 36, null);
+        check(legacy.received.equals(List.of(absent)), "Pre-O missing-provider delivery was lost");
+        Callback legacyDenied = f.observe(f.client, ITEMS, 25);
+        check(legacyDenied.token.links.isEmpty(), "Pre-O refused provider retained a registration");
+        f.notify(CHILD);
+        check(legacyDenied.received.isEmpty(), "Pre-O compatibility waived a present provider refusal");
+        f.pm.providers.put(absent.getAuthority(), f.provider);
+        f.service.notifyChange(new Uri[]{absent}, null, false, 0, 0, 36, null);
+        check(legacy.received.size() == 1, "Newly present provider's refusal was waived");
+        f.pm.providers.remove(absent.getAuthority());
+        f.pm.packages.put(f.client.packageName, new ApkPackage(f.client.packageName, f.client.uid(), "replacement"));
+        f.service.notifyChange(new Uri[]{absent}, null, false, 0, 0, 36, null);
+        check(legacy.received.size() == 1, "Missing-provider compatibility waived package retirement");
+
+        Fixture boundaries = new Fixture(); boundaries.grant(GRANTED, WRITE);
+        denied(() -> boundaries.as(boundaries.client, () -> boundaries.service.registerContentObserver(
+                ITEMS, true, new Callback(), 10, 36)));
+        denied(() -> boundaries.observe(boundaries.client, Uri.parse("content://10@fixture.notes/items"), 36));
+        Callback normal = boundaries.observe(boundaries.client, ITEMS, 36);
+        boundaries.as(boundaries.client, () -> boundaries.service.unregisterContentObserver(normal));
+        check(normal.token.links.isEmpty(), "Unregister retained the observer's Binder death link");
+        boundaries.notify(CHILD); check(normal.received.isEmpty(), "Unregistered observer received a change");
+    }
+
+    public static void main(String[] args) {
+        directPermissions(); providerGrants(); identities(); legacyAndBoundaries();
+        System.out.println("Content observer production policy PASS: " + checks + " checks");
+    }
+}

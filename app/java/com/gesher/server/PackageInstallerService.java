@@ -60,8 +60,13 @@ import java.util.function.Supplier;
 
 /** APK sessions with fresh host consent for every commit. No store receives silent-install authority. */
 public final class PackageInstallerService extends IPackageInstaller.Default {
-    static final long MAX_FILE_BYTES = 1024L * 1024 * 1024;
-    static final long MAX_SESSION_BYTES = 2 * MAX_FILE_BYTES;
+    /**
+     * Bounds on one session's staged data. A large game is several gigabytes over its
+     * asset-pack splits, one of which alone passes 1 GiB. These quotas do not reserve free
+     * disk space; normal I/O failure still applies when the host volume is full.
+     */
+    static final long MAX_FILE_BYTES = 8L * 1024 * 1024 * 1024;
+    static final long MAX_SESSION_BYTES = 4 * MAX_FILE_BYTES;
     static final long MAX_DEX_METADATA_BYTES = 64L * 1024 * 1024;
     private static final AtomicInteger TRACE_WRITES = new AtomicInteger();
     private static final AtomicInteger TRACE_REMOVALS = new AtomicInteger();
