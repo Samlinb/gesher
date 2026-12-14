@@ -16,6 +16,23 @@
 #define BrokerSource AddBackslash(BuildDir) + BrokerExe
 #define BrokerSha256 GetSHA256OfFile(BrokerSource)
 
+#ifdef SharedRuntimePayload
+  #if VER < EncodeVer(6,5,0)
+    #error Shared runtime payloads require Inno Setup 6.5 or newer for external file Hash verification
+  #endif
+  // These are the source locations in the ordinary installer/portable App
+  // tree, not the protected destination namespaces below. Supplier notices
+  // are the only BuildDir inputs relocated by the ordinary Files manifest.
+  #define SharedBuildPath(str Relative) \
+    (Pos("\", Relative) == 0 && Pos("-NOTICES.txt", Relative) > 0) ? "licenses\" + Relative : Relative
+  #define SharedRuntimePath(str Source) \
+    Pos(AddBackslash(BuildDir), Source) == 1 ? \
+      SharedBuildPath(Copy(Source, Len(AddBackslash(BuildDir)) + 1, Len(Source))) : \
+    (Pos(AddBackslash(SourcePath), Source) == 1 ? \
+      Copy(Source, Len(AddBackslash(SourcePath)) + 1, Len(Source)) : \
+      Error("Unknown shared runtime source: " + Source))
+#endif
+
 [Setup]
 AppId={{D1A18A54-DB1F-44C8-BD7E-1402AF2E9531}
 AppName=Gesher Protected Android Runtime
@@ -37,8 +54,20 @@ SetupIconFile=gesher.ico
 
 [Files]
 Source: "{#BrokerSource}"; DestDir: "{#BrokerDir}"; Flags: ignoreversion
+#ifdef SharedRuntimePayload
+// Keep the authority and its unique filesystem tools/sources embedded. All
+// other inputs already occur in the adjacent App payload. Inno verifies each
+// compiled SHA-256 while copying into a temporary destination, before rename;
+// no executable or digest is trusted merely because it came from that folder.
+#define EmitRuntimeFile(str Source, str Subdir) \
+  Pos(AddBackslash(FilesystemToolsDir), Source) == 1 ? \
+    'Source: "' + Source + '"; DestDir: "' + RuntimeDir + Subdir + '"; Flags: ignoreversion' : \
+    'Source: "{src}\' + SharedRuntimePath(Source) + '"; DestDir: "' + RuntimeDir + Subdir + \
+    '"; Hash: "' + GetSHA256OfFile(Source) + '"; Flags: external ignoreversion'
+#else
 #define EmitRuntimeFile(str Source, str Subdir) \
   'Source: "' + Source + '"; DestDir: "' + RuntimeDir + Subdir + '"; Flags: ignoreversion'
+#endif
 #include "usb-broker-runtime-files.iss"
 #undef EmitRuntimeFile
 
