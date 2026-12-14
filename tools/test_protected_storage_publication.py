@@ -193,8 +193,14 @@ public final class ProtectedStoragePublicationHost {
                 Path.of(args[0], "system", "storage-policy", "fixture.protected", "policy")), "protected per-package layout");
         for (String invalid : new String[]{"../other", "fixture/other", "fixture\\other", "..", "", "fixture\u0000other"})
             check(ExternalStorageAccess.policyFile(invalid) == null, "policy path rejects invalid package");
+        Path legacyFile = Path.of(args[0], "system", "storage-policy", "fixture.protected");
+        Files.createDirectories(legacyFile.getParent());
+        Files.writeString(legacyFile, "v=1\npkg=fixture.protected\nmode=SCOPED\n");
         ApkPackage pkg = new ApkPackage(Path.of(args[0], "base.apk").toString());
         check(spawn(pkg) == 701, "first launch publishes before native admission");
+        check(Files.isDirectory(legacyFile)
+                && Files.isRegularFile(ExternalStorageAccess.policyFile("fixture.protected").toPath()),
+                "legacy regular policy file replaced by protected per-package policy directory");
         ExternalStorageAccess.mode = ExternalStorageAccess.Mode.SCOPED;
         check(spawn(pkg) == 702, "relaunch publishes current downgrade instead of reusing stale policy");
         SandboxOptOut.approved = true;
