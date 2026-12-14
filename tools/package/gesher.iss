@@ -65,8 +65,9 @@ Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"; InfoBeforeFile: "secu
 #include "ui-messages.iss"
 
 [Files]
-; Every installed app uses the protected machine runtime. The separate signed
-; elevation boundary retains its Program Files ACL and stable service profile.
+; Every installed app uses the protected machine runtime. The separate elevated
+; installer verifies the adjacent payload against its compiled file hashes and
+; retains its Program Files ACL and stable service profile.
 Source: "{#BuildDir}\protected-runtime-setup.exe"; Flags: dontcopy
 Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy
 Source: "{#BuildDir}\protected-runtime-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -665,7 +666,7 @@ end;
 // policy owner. Both must retire before the machine runtime or files change.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher, Profile, RuntimeLog: String;
+  Launcher, Profile, RuntimeLog, RuntimeSetup: String;
   RuntimeLines: TArrayOfString;
   Code, I, FirstLine: Integer;
   RuntimeInstalled: Boolean;
@@ -708,10 +709,17 @@ begin
   end;
   if not IsPortableInstall() then
   begin
-    ExtractTemporaryFile('protected-runtime-setup.exe');
+    // Stage this installer's candidate files, not a previous installed version.
+    // Inno preserves the literal {app} directory beneath {tmp}; the elevated
+    // child reads its shared inputs relative to its own source directory and
+    // verifies their compiled hashes while copying. Setup removes this staging
+    // tree on exit, including cancellation/failure. Portable extraction itself
+    // still does not install the machine runtime.
+    ExtractTemporaryFiles('{app}\*');
+    RuntimeSetup := ExpandConstant('{tmp}\') + '{app}\protected-runtime-setup.exe';
     RuntimeLog := ExpandConstant('{tmp}\protected-runtime-setup.log');
     Code := -1;
-    RuntimeInstalled := ShellExec('runas', ExpandConstant('{tmp}\protected-runtime-setup.exe'),
+    RuntimeInstalled := ShellExec('runas', RuntimeSetup,
         '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + RuntimeLog + '"',
         '', SW_HIDE, ewWaitUntilTerminated, Code);
     // Preserve the elevated child's actual failure before Setup removes its
