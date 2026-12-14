@@ -117,8 +117,8 @@ public final class LegacyCamera {
         boolean takingPicture;
         long previewGeneration;
         int sourceUsers;
-        /** The camera-or-image answer (CameraImageSource), kept until the camera's release. */
-        final CameraImageSource.Choice sourceChoice = new CameraImageSource.Choice();
+        /** A PC camera stays selected; each explicit preview start can select a new image. */
+        CameraImageSource.Choice sourceChoice = new CameraImageSource.Choice();
         int audioRestriction;
         /** The AF trigger for the preview's next frame (CONTROL_AF_TRIGGER_*). */
         int afTrigger = AF_TRIGGER_IDLE;
@@ -172,9 +172,10 @@ public final class LegacyCamera {
 
     private static Method sPost;
 
-    /** Camera.postEventFromNative(weakThis, what, arg1, arg2, obj). */
+    /** Camera events; image previews also validate ownership on the app's event Looper. */
     private static void post(Session s, int what, int arg1, int arg2, Object obj) {
         boolean trackInFlight = false;
+        boolean imagePreview = false;
         if (what == MSG_PREVIEW_FRAME) {
             synchronized (s) {
                 if (!s.manualBuffers) {
@@ -184,6 +185,31 @@ public final class LegacyCamera {
             }
         }
         try {
+            if (what == MSG_PREVIEW_FRAME && s.capture != null && s.capture.isFrame()) {
+                imagePreview = true;
+                WindowsCamera.Capture capture = s.capture;
+                long previewGeneration = s.previewGeneration;
+                long callbackGeneration = s.callbackGeneration;
+                boolean manual = s.manualBuffers;
+                CameraImagePreviewEvents.post(s.weakThis, (byte[]) obj, () -> {
+                    synchronized (s) {
+                        return !s.retired && s.previewing && s.capture == capture
+                                && s.previewGeneration == previewGeneration && s.callback
+                                && s.callbackGeneration == callbackGeneration;
+                    }
+                }, () -> {
+                    synchronized (s) {
+                        // This callback never reached the app. A queued manual buffer
+                        // is still ours; return it so the next image can use it. Never
+                        // reclaim a buffer whose callback has already been dispatched.
+                        if (manual && !s.retired && s.manualBuffers
+                                && s.callbackGeneration == callbackGeneration) {
+                            s.buffers.addFirst((byte[]) obj);
+                        }
+                    }
+                });
+                return;
+            }
             Method m = sPost;
             if (m == null) {
                 m = Camera.class.getDeclaredMethod("postEventFromNative", Object.class,
@@ -192,7 +218,7 @@ public final class LegacyCamera {
                 sPost = m;
             }
             m.invoke(null, s.weakThis, what, arg1, arg2, obj);
-        } catch (ReflectiveOperationException e) {
+        } catch (ReflectiveOperationException | RuntimeException e) {
             if (trackInFlight) {
                 synchronized (s) {
                     s.frameInFlight = false;
@@ -201,6 +227,10 @@ public final class LegacyCamera {
             Throwable cause = e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null
                     ? e.getCause() : e;
             log("posting event " + what + " failed: " + cause);
+            if (imagePreview) {
+                post(s, MSG_ERROR, 1, 0, null);
+                throw new IllegalStateException("Cannot queue image preview callback", e);
+            }
         }
     }
 
@@ -503,10 +533,10 @@ public final class LegacyCamera {
         return s != null && s.previewing;
     }
 
-    private static WindowsCamera.Capture open(Session s, Size size) {
+    private static WindowsCamera.Capture open(Session s, Size size, CameraImageSource.Choice choice) {
         try {
             return CameraImageSource.open(s.device.id, size.getWidth(), size.getHeight(),
-                    s.sourceChoice);
+                    choice);
         } catch (WindowsCamera.OpenException e) {
             log(e.getMessage());
             return null;
@@ -515,33 +545,50 @@ public final class LegacyCamera {
 
     public static void startPreview(Camera camera) {
         Session s = session(camera, "startPreview failed");
-        // The camera-or-image question (asked once) waits for the user: not under the
-        // session's lock, which preview frames and the app's other calls take. A cancel
-        // fails this start, as an unavailable camera does, and the app's next start asks again.
-        Size previewSize;
-        synchronized (s) {
-            previewSize = size(s, "preview-size");
-        }
-        if (CameraImageSource.decide(s.device.id, s.sourceChoice,
-                previewSize.getWidth(), previewSize.getHeight()).kind
-                == CameraImageSource.Selection.CANCELLED) {
-            s.sourceChoice.resetCancelled();
-            throw new RuntimeException("startPreview failed");
-        }
         Size size;
         long generation;
+        CameraImageSource.Choice choice;
+        WindowsCamera.Capture previousCapture;
+        Thread previousPreview;
         synchronized (s) {
-            if (s.previewing || s.openingPreview) return;
+            if (s.openingPreview || (s.previewing && !s.sourceChoice.image())) return;
             size = size(s, "preview-size");
             if (!beginSource(s)) throw new RuntimeException("startPreview failed");
             s.openingPreview = true;
             s.opening++;
-            generation = s.previewGeneration;
+            generation = ++s.previewGeneration;
+            // Scanners can start the next side without releasing the Camera, or even
+            // stopping its preview. Retire the old image before asking so it cannot be
+            // scanned as the next side while the user is still choosing. A still capture
+            // keeps its own Choice; reopening it at picture-size must keep that image.
+            if (s.sourceChoice.image()) s.sourceChoice = new CameraImageSource.Choice();
+            choice = s.sourceChoice;
+            previousCapture = s.capture;
+            previousPreview = s.preview;
+            clearPreview(s);
         }
         WindowsCamera.Capture capture = null;
         boolean started = false;
         try {
-            capture = open(s, size);
+            closePreview(previousCapture, previousPreview, true);
+            synchronized (s) {
+                if (s.retired || generation != s.previewGeneration) {
+                    throw new RuntimeException("startPreview failed");
+                }
+            }
+            // The Windows question waits for the user outside the session's lock.
+            if (CameraImageSource.decide(s.device.id, choice,
+                    size.getWidth(), size.getHeight()).kind
+                    == CameraImageSource.Selection.CANCELLED) {
+                choice.resetCancelled();
+                throw new RuntimeException("startPreview failed");
+            }
+            synchronized (s) {
+                if (s.retired || generation != s.previewGeneration) {
+                    throw new RuntimeException("startPreview failed");
+                }
+            }
+            capture = open(s, size, choice);
             synchronized (s) {
                 if (capture == null || s.retired || generation != s.previewGeneration) {
                     throw new RuntimeException("startPreview failed");
@@ -784,6 +831,10 @@ public final class LegacyCamera {
             capture = s.capture;
             clearPreview(s);
         }
+        closePreview(capture, t, waitForPreview);
+    }
+
+    private static void closePreview(WindowsCamera.Capture capture, Thread t, boolean waitForPreview) {
         if (capture == null) return;
         // A blocked read retains its native handle and closes it on exit. Closing
         // here immediately prevents a new read, including during policy revocation.
@@ -845,7 +896,8 @@ public final class LegacyCamera {
             }
             s.takingPicture = true;
             try {
-                Thread t = new Thread(() -> capturePicture(s, picture, quality, msgType),
+                CameraImageSource.Choice choice = s.sourceChoice;
+                Thread t = new Thread(() -> capturePicture(s, picture, quality, msgType, choice),
                         "legacy-camera-picture");
                 t.setDaemon(true);
                 t.start();
@@ -857,7 +909,8 @@ public final class LegacyCamera {
         }
     }
 
-    private static void capturePicture(Session s, Size picture, int quality, int msgType) {
+    private static void capturePicture(Session s, Size picture, int quality, int msgType,
+            CameraImageSource.Choice choice) {
         try {
             boolean keepFocus;
             synchronized (s) {
@@ -869,7 +922,7 @@ public final class LegacyCamera {
                 s.opening++;
             }
             try {
-            try (WindowsCamera.Capture c = open(s, picture)) {
+            try (WindowsCamera.Capture c = open(s, picture, choice)) {
                 if (c == null) {
                     postWhileOpen(s, MSG_ERROR, 1, null);
                     return;

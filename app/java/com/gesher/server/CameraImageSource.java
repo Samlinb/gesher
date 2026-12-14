@@ -36,8 +36,10 @@ import java.util.List;
  * <p>The question and the file picker are the system server's ({@link CameraSourceService}):
  * the app's process neither reads the setting nor opens the PC's files itself, it receives
  * the selected image as a read-only descriptor. A client (one app's open of a camera, until
- * it closes it) is asked once: a new size, a picture or a restarted preview keep its answer,
- * and a cancelled question fails its opens rather than asking again.
+ * it closes it) keeps its answer across internal reopens and picture-size captures.
+ * LegacyCamera starts a new choice for each explicit startPreview after an image was
+ * selected, including when a scanner starts another side without closing the camera.
+ * A cancelled question fails its opens rather than asking again on each frame.
  */
 public final class CameraImageSource {
     /** The selected-image camera's id while the setting is on. */

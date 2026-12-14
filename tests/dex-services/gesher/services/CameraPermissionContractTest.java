@@ -33,6 +33,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -268,7 +269,7 @@ public final class CameraPermissionContractTest {
         }
     }
 
-    private static void installFrameFixture(Object session) throws Exception {
+    private static Object installFrameFixture(Object session) throws Exception {
         Object choice = field(session.getClass(), "sourceChoice").get(session);
         Class<?> selection = Class.forName("com.gesher.server.CameraImageSource$Selection");
         Constructor<?> constructor = selection.getDeclaredConstructor(int.class, byte[].class);
@@ -280,9 +281,36 @@ public final class CameraPermissionContractTest {
         keepFrame.setAccessible(true);
         set.invoke(choice, image);
         keepFrame.invoke(choice, new byte[320 * 240 * 3 / 2], 320, 240);
+        return image;
     }
 
     private static void activeLegacy(Packages packages, CameraOps ops) throws Exception {
+        Class<?> source = Class.forName("com.gesher.server.CameraImageSource");
+        Class<?> host = Class.forName("com.gesher.server.CameraImageSource$Host");
+        Field boundary = field(source, "sHost");
+        Object previous = boundary.get(null);
+        int[] selections = {0};
+        // Supply each new selection at the existing picker boundary, rather than
+        // preloading a Choice that startPreview must retire on the next scan.
+        boundary.set(null, Proxy.newProxyInstance(host.getClassLoader(), new Class<?>[] {host},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("enabled")) return true;
+                    if (method.getName().equals("choose")) {
+                        selections[0]++;
+                        var sessions = (Map<?, ?>) field(LegacyCamera.class, "sSessions").get(null);
+                        return installFrameFixture(sessions.get(null));
+                    }
+                    throw new AssertionError("Unexpected picker boundary call: " + method);
+                }));
+        try {
+            activeLegacyWithFrames(packages, ops);
+            check(selections[0] == 3, "each legacy preview start obtains its own fixture image");
+        } finally {
+            boundary.set(null, previous);
+        }
+    }
+
+    private static void activeLegacyWithFrames(Packages packages, CameraOps ops) throws Exception {
         var sessions = (Map<?, ?>) field(LegacyCamera.class, "sSessions").get(null);
         ops.notifyMode(OWNER, AppOpsManager.MODE_IGNORED);
         check(LegacyCamera.setup(null, new WeakReference<Camera>(null), 0) == -13,
@@ -295,7 +323,6 @@ public final class CameraPermissionContractTest {
         Object active = sessions.get(null);
         try {
             check(ops.watchers.size() == 1 && ops.running.isEmpty(), "legacy access watched before preview");
-            installFrameFixture(active);
             LegacyCamera.startPreview(null);
             Field preview = field(active.getClass(), "capture");
             Object previewCapture = preview.get(active);
@@ -359,7 +386,6 @@ public final class CameraPermissionContractTest {
         check(LegacyCamera.setup(null, new WeakReference<Camera>(null), 0) == 0, "new legacy connection");
         try {
             Object next = sessions.get(null);
-            installFrameFixture(next);
             LegacyCamera.startPreview(null);
             LegacyCamera.takePicture(null, 0);
             Field picture = field(next.getClass(), "picture");
