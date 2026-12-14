@@ -46,8 +46,11 @@ In that job, the existing sequence is:
    Preserve the order and ownership ledger; do not overlay unrelated files.
 4. Run `python tools/web3/host_roles.py verify --dist dist` to reject test-only
    query fixtures in production inputs.
-5. Compute the version with `python tools/ci/release_version.py`. Invoke Inno Setup
-   6 (including its Hebrew language file) as the workflow does:
+5. Compute the version with `python tools/ci/release_version.py`. Use Inno Setup
+   6.5 or newer (including its Hebrew language file). First compile
+   `tools/package/gesher-usb-broker.iss` with `/DSharedRuntimePayload`, the same
+   `/DBuildDir` and `/DAppVersion`, and the verified `/DFilesystemToolsDir`.
+   Copy that result to `dist/protected-runtime-setup.exe`, then compile the main installer:
    `ISCC.exe /Qp /DBuildDir=ABSOLUTE_DIST /DAppVersion=VERSION /OABSOLUTE_INSTALLER tools/package/gesher.iss`.
    Generate `SHA256SUMS.txt` for the resulting executable.
 6. Test that installer in the disposable CI Windows environment: install, verify
@@ -60,6 +63,30 @@ The `gesher-setup` artifact is uploaded before installation tests. Its presence
 alone therefore does **not** mean the package job passed. Check the job and e2e
 outcomes. `publish-release.yml` separately verifies and publishes the exact
 tested installer; do not rebuild a different executable for release.
+
+### Shared protected-runtime payload
+
+The main installer and portable ZIP contain the ordinary App files once. Their
+`protected-runtime-setup.exe` reuses those adjacent files with Inno's `external`
+and compile-time `Hash` parameters. The authority binary and the filesystem
+tools, corresponding sources, licenses and receipts stay embedded because they
+are not part of the ordinary App tree. The separate authority installer built
+without `/DSharedRuntimePayload` remains self-contained.
+
+For a normal installation or update, Setup extracts its candidate App tree into
+its temporary directory before invoking the protected installer with elevation.
+This uses the candidate's files even when an older version is already installed.
+The elevated installer verifies SHA-256 while copying each shared file, then
+retains its existing checks over the protected destination, installed digests
+and service lifecycle. The helper must remain beside its matching App files;
+copying only its EXE elsewhere is not a standalone installation.
+
+This reduces download duplication while requiring temporary disk space for the
+extracted App tree during normal Setup. Inno deletes that tree when Setup exits,
+including failed or cancelled installations. Portable extraction still leaves
+the machine-runtime prerequisite unchanged. CI compiles and checks both modes,
+reports their actual sizes, and exercises normal installation, reinstall and
+portable operation through the existing Windows gates.
 
 ## Requirements and limits of local rebuilding
 
