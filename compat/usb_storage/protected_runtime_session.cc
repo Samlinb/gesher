@@ -911,9 +911,10 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   CoTaskMemFree(raw);
   if (!LocalPath(parent) || GetDriveTypeW(parent.substr(0, 3).c_str()) != DRIVE_FIXED) return ERROR_ACCESS_DENIED;
   parent += L"\\Gesher Protected Android";
-  startup_stage_ = "data.protected-parent";
+  startup_stage_ = "data.protected-parent.validate";
   DWORD status = PrivateDirectory(parent, identity_->sid());
   if (status != ERROR_SUCCESS) return status;
+  startup_stage_ = "data.protected-parent.grant";
   status = container::Grant(parent, identity_->sid(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
   if (status != ERROR_SUCCESS) return status;
   alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};

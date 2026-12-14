@@ -1428,8 +1428,18 @@ int BIONIC_SYSV Sigaltstack(const BionicStack* ss, BionicStack* old) {
   BionicStack previous{};
   self->alt_stack.Report(on, &previous);
   if (ss != nullptr) {
-    const int error = self->alt_stack.Set(on, *ss, MinSigstksz());
+    auto next = self->alt_stack;
+    const int error = next.Set(on, *ss, MinSigstksz());
     if (error != 0) return errno = error, -1;
+    if (next.size != 0 && self->alt_stack.size == 0) {
+      // As for host sigaltstack, Windows must first dispatch an overflow on
+      // the exhausted native stack before we can switch to the supplied one.
+      // Preserve a larger existing guarantee; this does not resize the guest's
+      // alternate stack, and a failed reservation leaves its registration intact.
+      ULONG guarantee = 32 * 1024;
+      if (!SetThreadStackGuarantee(&guarantee)) return errno = kENOMEM, -1;
+    }
+    self->alt_stack = next;
   }
   if (old != nullptr) *old = previous;
   return 0;

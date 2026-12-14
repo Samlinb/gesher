@@ -15,17 +15,33 @@ try {
     $logs = Join-Path $profile 'logs'
     if ((Get-PanelLogsLocation $runtime $profile) -cne $logs) { throw 'Legacy profile resolution changed' }
     $failed = $false
-    try { Open-PanelLogsFolder $logs } catch { $failed = $true }
+    try { Open-PanelLogsFolder $runtime $profile $logs } catch { $failed = $true }
     if (-not $failed -or [IO.Directory]::Exists($logs) -or $script:Started.Count) {
         throw 'Missing active folder must fail, not create/open an obsolete folder'
     }
     [void][IO.Directory]::CreateDirectory($logs)
     [IO.File]::WriteAllText((Join-Path $logs 'system_server.log'), 'kept')
-    Open-PanelLogsFolder $logs
+    if (-not (Open-PanelLogsFolder $runtime $profile $logs)) { throw 'Readable legacy logs must remain browsable' }
     $start = $script:Started[0]
     if ($start.FilePath -ne (Join-Path $env:WINDIR 'explorer.exe') -or
         $start.ArgumentList.Count -ne 1 -or $start.ArgumentList[0] -cne ('"' + $logs + '"')) {
         throw 'Explorer must receive the exact active folder as one quoted argument'
+    }
+    # The protected directory is readable even without elevation in this fixture.
+    # Native mode must still route to export, never Explorer's permission prompt.
+    $protectedLogs = Join-Path $scratch 'protected logs'
+    [void][IO.Directory]::CreateDirectory($protectedLogs)
+    [IO.File]::WriteAllText((Join-Path $protectedLogs 'system_server.log'), 'protected fixture')
+    if (@(Get-ChildItem -LiteralPath $protectedLogs).Count -ne 1) { throw 'Protected-mode fixture must actually be readable' }
+    $native = Join-Path $runtime 'gesher-app.exe'
+    [IO.File]::WriteAllBytes($native, [byte[]]@())
+    if ((Open-PanelLogsFolder $runtime $profile $protectedLogs) -or
+        (Open-PanelLogsFolder $runtime $profile $logs) -or $script:Started.Count -ne 1) {
+        throw 'Native mode must offer export even when its logs can be listed'
+    }
+    Remove-Item -LiteralPath $native
+    if ((Open-PanelLogsFolder $runtime $profile $protectedLogs) -or $script:Started.Count -ne 1) {
+        throw 'A resolved protected location must not become browsable when the native executable disappears'
     }
     $zip = Join-Path $scratch 'diagnostics.zip'
     if (-not (Export-PanelDiagnostics $runtime $profile $zip)) { throw 'Legacy collection failed' }
@@ -47,4 +63,4 @@ try {
     } finally { $locked.Dispose() }
     if ([IO.File]::ReadAllText((Join-Path $logs 'system_server.log')) -cne 'kept') { throw 'Source log modified' }
 } finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
-Write-Host 'PASS: active location, full ZIP, partial results and unchanged source logs'
+Write-Host 'PASS: protected logs export-only, legacy browsing, full ZIP, partial results and unchanged source logs'

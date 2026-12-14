@@ -11,11 +11,26 @@ function Get-PanelLogsLocation([string] $Runtime, [string] $ProfileRoot) {
     }
     return [string]$path[0]
 }
-function Open-PanelLogsFolder([string] $Logs) {
+function Open-PanelLogsFolder(
+    [Parameter(Mandatory=$true)][string] $Runtime,
+    [Parameter(Mandatory=$true)][string] $ProfileRoot,
+    [Parameter(Mandatory=$true)][string] $Logs
+) {
+    # Explorer's Continue prompt can grant the desktop user access to protected
+    # data and make the next runtime launch fail its ACL validation. Protected
+    # logs always use the export path, including when this process can list them.
+    if ([IO.File]::Exists((Join-Path $Runtime 'gesher-app.exe'))) { return $false }
+    # Only the legacy profile folder may be browsed. If a native executable
+    # disappears after location resolution, its protected path stays export-only.
+    $legacy = [IO.Path]::GetFullPath((Join-Path $ProfileRoot 'logs'))
+    if (-not [string]::Equals([IO.Path]::GetFullPath($Logs), $legacy, [StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
     # Enumeration checks actual list access, not only existence. Do not create
     # an obsolete folder when the protected runtime has not started yet.
     $null = Get-ChildItem -LiteralPath $Logs -Force -ErrorAction Stop
     Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $Logs + '"')
+    return $true
 }
 function Write-PanelDiagnosticsZip([string] $Source, [string] $Destination) {
     # Windows PowerShell targets an older .NET Framework whose ZipFile helper
@@ -97,12 +112,13 @@ if ($Action) {
     try {
         if ($Action -eq 'Open') {
             $logs = Get-PanelLogsLocation $PSScriptRoot $ProfileRoot
-            try { Open-PanelLogsFolder $logs; exit 0 }
+            try { if (Open-PanelLogsFolder $PSScriptRoot $ProfileRoot $logs) { exit 0 } }
             catch {
-                $answer = [System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_export_offer' @($logs)),
-                    (Get-GesherText 'cp_title'), 'YesNo', 'Information')
-                if ($answer -ne 'Yes') { exit 0 }
+                # Missing or inaccessible legacy logs use the same export offer.
             }
+            $answer = [System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_export_offer' @($logs)),
+                (Get-GesherText 'cp_title'), 'YesNo', 'Information')
+            if ($answer -ne 'Yes') { exit 0 }
         }
         $picker = [Microsoft.Win32.SaveFileDialog]::new()
         $picker.Filter = 'ZIP (*.zip)|*.zip'

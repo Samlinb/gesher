@@ -698,6 +698,7 @@ jobs:
           tests/windows/shell/ControlPanelLaunchChecks.ps1
           tests/windows/shell/ControlPanelProxyChecks.ps1
           tests/windows/shell/ControlPanelLogsChecks.ps1
+          tests/windows/shell/ProtectedPermissionRepairChecks.ps1
           tests/windows/shell/ControlPanelVirtualizationChecks.ps1
           tests/windows/shell/ControlPanelActionChecks.ps1
           tests/windows/shell/CameraImagePickerChecks.ps1
@@ -719,6 +720,7 @@ jobs:
           tests/windows/shell/PreferredLanguagesChecks.ps1
           tests/windows/shell/ControlPanelStartupChecks.ps1
           tests/windows/shell/ControlPanelNativeCacheChecks.ps1
+          tests/windows/shell/ProtectedPermissionRepairChecks.ps1
       - name: Production modal dialogs on Windows PowerShell 5.1
         if: ${{ !cancelled() }}
         timeout-minutes: 2

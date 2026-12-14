@@ -130,9 +130,12 @@ UTF-16LE (the default profile hashes the empty string). Broker lifecycle records
 Center diagnostics and pre-migration history, but are not the active device logs.
 
 The Control Center's **Open logs location** resolves the current native location
-without booting the device. If Windows denies access, or startup failed before
-that folder was created, it displays the actual path and offers full diagnostics
-export. Explorer is not elevated and protected ACLs are not changed.
+without booting the device. For the protected runtime, it displays the actual
+path and offers full diagnostics export, including when that folder is already
+readable. Explorer selects the resulting desktop-owned ZIP instead of browsing
+the protected directory; this avoids Explorer's permission-changing **Continue**
+flow. Legacy desktop-owned log folders remain directly browsable. Explorer is
+not elevated and protected ACLs are not changed.
 
 **Export full diagnostics**, also available in error dialogs, requests UAC for
 protected collection and saves a ZIP selected by the desktop user. The authority
@@ -155,4 +158,55 @@ CLI: `gesher-app logs-location` prints the active protected log directory;
 `gesher-app export-logs <new-directory>` collects protected logs and a report
 into a new desktop-owned directory. Export requires administrator consent and
 returns a nonzero status on partial collection; inspect `collection.tsv` and
-retain the successful files in that case.
+retain the successful files in that case. Export also writes
+`protected/root-security.txt`: a bounded snapshot of the top-level protected
+container's attributes and owner/DACL SDDL. It does not collect SACLs or private
+application data and does not change any permissions. A failed snapshot is
+recorded in `collection.tsv` and makes the export visibly partial.
+
+### Repair an Explorer-added protected-container grant
+
+Opening `C:\ProgramData\Gesher Protected Android` in Explorer and choosing
+**Continue** can add an inheritable full-control ACE for the desktop user. The
+protected runtime correctly rejects that changed trust boundary, reporting
+a `data.protected-parent` stage with `win32=5`. New diagnostics distinguish
+`data.protected-parent.validate` (directory/owner/DACL trust validation) from
+`data.protected-parent.grant` (adding the exact runtime traversal grant). Export
+diagnostics rather than opening protected log directories through Explorer.
+
+For this specific accidental grant, close Gesher/Explorer windows and open
+Windows PowerShell **as administrator**, then invoke the installed helper with
+the original desktop user's exact SID from the diagnostics ACL report:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Gesher\gesher-repair-protected-permissions.ps1" -DesktopSid 'S-1-5-21-REPLACE-WITH-THE-REPORTED-DESKTOP-SID'
+```
+
+Use the actual installation directory when it differs. When UAC uses a different
+administrator account, keep the affected desktop user's SID; do not substitute
+the administrator's SID. `-ExecutionPolicy Bypass` applies to this process only;
+it does not change the machine or user execution policy.
+
+The helper pins the local ProgramData path and protected container, rejects
+reparse points, and accepts only a SYSTEM-owned protected DACL with the exact
+reported Explorer grant and the expected SYSTEM, Administrators, runtime and
+AppContainer grants. It flushes a create-new, administrator-protected DACL backup
+inside the protected container, using a root-relative native create on the held
+directory handle with reparse refusal, before removing that **one ACE**. The resulting
+DACL is verified on the same held directory object. Owner, SACL, all other ACEs,
+application files and descendant DACLs remain unchanged. The protected
+inheritance boundary is preserved; Windows may normalize the DACL's
+`AUTO_INHERITED` bookkeeping flag. The native startup trust check stays strict;
+this is an explicit repair, never an automatic bypass.
+
+The command prints the backup location and only reports the container repair.
+It does not certify the integrity of data previously exposed through altered
+permissions, repair other directories, or promise that Android will start. If
+another startup failure remains, export diagnostics again. Unknown trustees,
+different grants/ownership, or a DACL change observed before mutation, cause
+refusal rather than a reset. The before/after checks do not provide an atomic
+compare-and-swap against another process already holding `WRITE_DAC`; stop other
+administrative permission changes while running this explicit repair.
+Do not apply a recursive ACL reset or delete application data to address this
+error. Keep the backup for administrator investigation; restoring an insecure
+DACL is not part of this helper.

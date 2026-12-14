@@ -1,6 +1,8 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "private_device_diagnostics.h"
+#include <aclapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <array>
 #include <cstdlib>
@@ -40,12 +42,14 @@ DWORD ProfileHash(const std::u16string& profile, std::wstring* result) {
 }
 // Keep every directory component pinned without delete sharing. Never
 // follow a junction, even if an administrator has replaced part of the tree.
-DWORD PinDirectory(const std::wstring& path, std::vector<std::unique_ptr<Handle>>* pins) {
+DWORD PinDirectory(const std::wstring& path, std::vector<std::unique_ptr<Handle>>* pins,
+                   DWORD final_access = FILE_READ_ATTRIBUTES) {
   if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') return ERROR_INVALID_NAME;
   size_t end = 3;
   while (true) {
     const auto part = path.substr(0, end);
-    auto handle = std::make_unique<Handle>(CreateFileW(part.c_str(), FILE_READ_ATTRIBUTES,
+    auto handle = std::make_unique<Handle>(CreateFileW(part.c_str(),
+        end == path.size() ? final_access : FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (handle->value == INVALID_HANDLE_VALUE) return GetLastError();
@@ -66,6 +70,49 @@ DWORD CreateOutput(HANDLE desktop, const std::wstring& path, HANDLE* output) {
   const DWORD status = *output == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
   if (!RevertToSelf()) std::abort();
   return status;
+}
+// Query only owner/DACL and attributes, never SACLs or private application data.
+// Keep the returned text bounded even when the rejected root has an unusual ACL.
+DWORD RootSecuritySnapshot(const std::wstring& path, std::string* snapshot) {
+  std::vector<std::unique_ptr<Handle>> pins;
+  DWORD status = PinDirectory(path, &pins, FILE_READ_ATTRIBUTES | READ_CONTROL);
+  if (status != ERROR_SUCCESS) return status;
+  const HANDLE directory = pins.back()->value;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(directory, &info)) return GetLastError();
+  if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_CANT_ACCESS_FILE;
+  PSECURITY_DESCRIPTOR raw = nullptr;
+  constexpr SECURITY_INFORMATION fields = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+  status = GetSecurityInfo(directory, SE_FILE_OBJECT, fields, nullptr, nullptr, nullptr, nullptr, &raw);
+  const std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+  if (status != ERROR_SUCCESS) return status;
+  if (!raw || !IsValidSecurityDescriptor(raw)) return ERROR_INVALID_SECURITY_DESCR;
+  if (GetSecurityDescriptorLength(raw) > 128 * 1024) return ERROR_BUFFER_OVERFLOW;
+  LPWSTR text = nullptr;
+  ULONG length = 0;
+  if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(raw, SDDL_REVISION_1, fields, &text, &length))
+    return GetLastError();
+  const std::unique_ptr<void, decltype(&LocalFree)> sddl(text, LocalFree);
+  if (!length || length > 256 * 1024) return ERROR_BUFFER_OVERFLOW;
+  const std::wstring encoded(text);
+  if (encoded.size() > 256 * 1024) return ERROR_BUFFER_OVERFLOW;
+  *snapshot = "path\t" + Utf8(path) + "\nattributes\t" + std::to_string(info.dwFileAttributes) +
+      "\nowner_dacl_sddl\t" + Utf8(encoded) + "\n";
+  return ERROR_SUCCESS;
+}
+DWORD WriteRootSecuritySnapshot(const std::wstring& path, const std::wstring& target, HANDLE desktop) {
+  std::string snapshot;
+  const DWORD status = RootSecuritySnapshot(path, &snapshot);
+  if (status != ERROR_SUCCESS) return status;
+  HANDLE raw = INVALID_HANDLE_VALUE;
+  const DWORD created = CreateOutput(desktop, target, &raw);
+  if (created != ERROR_SUCCESS) return created;
+  Handle output(raw);
+  DWORD written = 0;
+  if (!WriteFile(output.value, snapshot.data(), static_cast<DWORD>(snapshot.size()), &written, nullptr))
+    return GetLastError();
+  return written == snapshot.size() ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
 DWORD CopyLog(const std::wstring& source, const std::wstring& target, HANDLE desktop) {
   Handle input(CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -106,7 +153,8 @@ DWORD PrivateDeviceDiagnostics(const PrivateDeviceRequest& request,
   std::wstring hash;
   DWORD status = ProfileHash(request.profile, &hash);
   if (status != ERROR_SUCCESS) return status;
-  const std::wstring logs = common + L"\\Gesher Protected Android\\" + desktop_sid + L"\\desktop-" + hash + L"\\logs";
+  const std::wstring protected_root = common + L"\\Gesher Protected Android";
+  const std::wstring logs = protected_root + L"\\" + desktop_sid + L"\\desktop-" + hash + L"\\logs";
   if (request.operation == PrivateDeviceOperation::kLogsLocation) {
     *report = Utf8(logs) + "\n"; return ERROR_SUCCESS;
   }
@@ -125,6 +173,8 @@ DWORD PrivateDeviceDiagnostics(const PrivateDeviceRequest& request,
     *report += std::to_string(error) + "\t" + Utf8(name) + "\n";
     if (error != ERROR_SUCCESS && first_error == ERROR_SUCCESS) first_error = error;
   };
+  record(protected_root + L" [owner/DACL]", WriteRootSecuritySnapshot(protected_root,
+      destination + L"\\root-security.txt", desktop_token));
   for (const auto& source : {broker_directory, logs}) {
     const bool broker = source == broker_directory;
     std::vector<std::unique_ptr<Handle>> pins;
