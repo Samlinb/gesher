@@ -21,13 +21,14 @@
 
 #include "bluetooth.h"
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
+
+using gesher::jni::NewJavaString;
+using gesher::jni::SetIntElement;
 
 namespace bt = gesher::devices::bluetooth;
 
@@ -88,12 +89,6 @@ Registry<bt::Server>& Servers() {
 
 std::atomic<bool> gInquiryCancel{false};
 
-void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
-
 void SetLong(JNIEnv* env, jlongArray array, int index, jlong value) {
   if (array != nullptr && env->GetArrayLength(array) > index) {
     env->SetLongArrayRegion(array, index, 1, &value);
@@ -112,9 +107,7 @@ std::string Field(const std::string& s) {
 jstring NewString(JNIEnv* env, const std::string& utf8) {
   // Modified UTF-8 differs from UTF-8 only for NUL and supplementary characters;
   // go through UTF-16 to be exact.
-  std::wstring wide = bt::Wide(utf8);
-  return env->NewString(reinterpret_cast<const jchar*>(wide.data()),
-                        static_cast<jsize>(wide.size()));
+  return NewJavaString(env, bt::Wide(utf8));
 }
 
 jobjectArray Strings(JNIEnv* env, const std::vector<std::string>& lines) {
@@ -180,7 +173,7 @@ jint WindowsBluetooth_setEnabled(JNIEnv*, jclass, jboolean on) {
 jobjectArray WindowsBluetooth_bonded(JNIEnv* env, jclass, jintArray hrOut) {
   std::vector<bt::Device> devices;
   HRESULT hr = bt::Get().Bonded(&devices);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   std::vector<std::string> lines;
   for (const bt::Device& d : devices) lines.push_back(DeviceLine(d));
   return Strings(env, lines);
@@ -192,7 +185,7 @@ jobjectArray WindowsBluetooth_inquiry(JNIEnv* env, jclass, jint seconds, jintArr
   HRESULT hr = bt::Get().Inquiry(seconds, &gInquiryCancel, [&lines](const bt::Device& d) {
     lines.push_back(DeviceLine(d));
   });
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   return Strings(env, lines);
 }
 
@@ -202,7 +195,7 @@ jobjectArray WindowsBluetooth_remoteUuids(JNIEnv* env, jclass, jlong address, jb
                                           jintArray hrOut) {
   std::vector<GUID> uuids;
   HRESULT hr = bt::Get().RemoteUuids(static_cast<uint64_t>(address), refresh == JNI_TRUE, &uuids);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   std::vector<std::string> lines;
   for (const GUID& g : uuids) lines.push_back(bt::GuidText(g));
   return Strings(env, lines);
@@ -214,7 +207,7 @@ jint WindowsBluetooth_pair(JNIEnv* env, jclass, jlong address, jboolean le, jint
   HRESULT hr = bt::Get().Pair(static_cast<uint64_t>(address), le == JNI_TRUE, &result);
   ALOGI("bluetooth: pairing %012llX: HRESULT 0x%08lX, result %d",
         static_cast<unsigned long long>(address), static_cast<unsigned long>(hr), result);
-  SetInt(env, resultOut, 0, result);
+  SetIntElement(env, resultOut, 0, result);
   return static_cast<jint>(hr);
 }
 
@@ -222,7 +215,7 @@ jint WindowsBluetooth_pair(JNIEnv* env, jclass, jlong address, jboolean le, jint
 jint WindowsBluetooth_unpair(JNIEnv* env, jclass, jlong address, jintArray resultOut) {
   int result = 2;
   HRESULT hr = bt::Get().Unpair(static_cast<uint64_t>(address), &result);
-  SetInt(env, resultOut, 0, result);
+  SetIntElement(env, resultOut, 0, result);
   return static_cast<jint>(hr);
 }
 
@@ -235,7 +228,7 @@ jboolean WindowsBluetooth_waitForChange(JNIEnv*, jclass, jint timeoutMs) {
 jlong WindowsBluetooth_scanStart(JNIEnv* env, jclass, jboolean active, jintArray hrOut) {
   HRESULT hr = S_OK;
   std::shared_ptr<bt::Scan> scan = bt::Get().StartScan(active == JNI_TRUE, &hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   ALOGI("bluetooth: LE scan (%s) started: HRESULT 0x%08lX", active ? "active" : "passive",
         static_cast<unsigned long>(hr));
   return scan ? Scans().Add(std::move(scan)) : 0;
@@ -276,7 +269,7 @@ jlong WindowsBluetooth_gattOpen(JNIEnv* env, jclass, jlong address, jint address
   HRESULT hr = S_OK;
   std::shared_ptr<bt::Gatt> gatt = bt::Get().OpenGatt(static_cast<uint64_t>(address),
                                                       addressType, &hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   return gatt ? Gatts().Add(std::move(gatt)) : 0;
 }
 
@@ -286,7 +279,7 @@ jint WindowsBluetooth_gattConnect(JNIEnv* env, jclass, jlong handle, jint timeou
   if (!gatt) return E_HANDLE;
   int mtu = 23;
   HRESULT hr = gatt->Connect(timeoutMs, &mtu);
-  SetInt(env, mtuOut, 0, mtu);
+  SetIntElement(env, mtuOut, 0, mtu);
   return static_cast<jint>(hr);
 }
 
@@ -304,7 +297,7 @@ jobjectArray WindowsBluetooth_gattDiscover(JNIEnv* env, jclass, jlong handle,
                       std::to_string(a.handle) + "\t" + std::to_string(a.properties));
     }
   }
-  SetInt(env, statusOut, 0, status);
+  SetIntElement(env, statusOut, 0, status);
   return Strings(env, lines);
 }
 
@@ -314,7 +307,7 @@ jbyteArray WindowsBluetooth_gattRead(JNIEnv* env, jclass, jlong handle, jint kin
   std::vector<uint8_t> value;
   int status = gatt ? gatt->Read(kind, static_cast<uint16_t>(attribute), &value)
                     : bt::kGattFailure;
-  SetInt(env, statusOut, 0, status);
+  SetIntElement(env, statusOut, 0, status);
   return status == bt::kGattSuccess ? Bytes(env, value) : nullptr;
 }
 
@@ -352,12 +345,12 @@ jbyteArray WindowsBluetooth_gattNext(JNIEnv* env, jclass, jlong handle, jint tim
   if (!gatt) {
     e.type = bt::kClosed;
   } else if (!gatt->NextEvent(&e, timeoutMs)) {
-    SetInt(env, meta, 0, 0);
+    SetIntElement(env, meta, 0, 0);
     return nullptr;
   }
-  SetInt(env, meta, 0, e.type);
-  SetInt(env, meta, 1, e.handle);
-  SetInt(env, meta, 2, e.value);
+  SetIntElement(env, meta, 0, e.type);
+  SetIntElement(env, meta, 1, e.handle);
+  SetIntElement(env, meta, 2, e.value);
   return Bytes(env, e.data);
 }
 
@@ -367,8 +360,8 @@ jint WindowsBluetooth_gattPhy(JNIEnv* env, jclass, jlong handle, jintArray out) 
   if (!gatt) return bt::kGattFailure;
   int tx = 0, rx = 0;
   int status = gatt->Phy(&tx, &rx);
-  SetInt(env, out, 0, tx);
-  SetInt(env, out, 1, rx);
+  SetIntElement(env, out, 0, tx);
+  SetIntElement(env, out, 1, rx);
   return status;
 }
 
@@ -387,7 +380,7 @@ jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uu
   if (uuid != nullptr) {
     ScopedUtfChars chars(env, uuid);
     if (chars.c_str() == nullptr || !bt::ParseGuid(chars.c_str(), &g)) {
-      SetInt(env, out, 0, E_INVALIDARG);
+      SetIntElement(env, out, 0, E_INVALIDARG);
       return 0;
     }
     uuidText = chars.c_str();
@@ -395,7 +388,7 @@ jlong WindowsBluetooth_rfcommOpen(JNIEnv* env, jclass, jlong address, jstring uu
   HRESULT hr = S_OK;
   std::shared_ptr<bt::Socket> socket = bt::Get().OpenRfcomm(
       static_cast<uint64_t>(address), g, channel, secure == JNI_TRUE, &hr);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   jlong handle = socket ? Sockets().Add(std::make_shared<SocketHandle>(std::move(socket))) : 0;
   ALOGI("bluetooth: RFCOMM open #%lld to %012llX (uuid %s, ch %d, %s): HRESULT 0x%08lX",
         static_cast<long long>(handle), static_cast<unsigned long long>(address),
@@ -413,7 +406,7 @@ jint WindowsBluetooth_rfcommConnect(JNIEnv* env, jclass, jlong handle, jintArray
         static_cast<long long>(handle),
         static_cast<unsigned long long>(entry->socket->Remote()),
         entry->socket->Channel(), static_cast<unsigned long>(hr));
-  if (SUCCEEDED(hr)) SetInt(env, out, 0, entry->socket->Channel());
+  if (SUCCEEDED(hr)) SetIntElement(env, out, 0, entry->socket->Channel());
   return static_cast<jint>(hr);
 }
 
@@ -485,7 +478,7 @@ jlong WindowsBluetooth_rfcommListen(JNIEnv* env, jclass, jstring name, jstring u
   {
     ScopedUtfChars chars(env, uuid);
     if (chars.c_str() == nullptr || !bt::ParseGuid(chars.c_str(), &g)) {
-      SetInt(env, out, 0, E_INVALIDARG);
+      SetIntElement(env, out, 0, E_INVALIDARG);
       return 0;
     }
   }
@@ -496,9 +489,9 @@ jlong WindowsBluetooth_rfcommListen(JNIEnv* env, jclass, jstring name, jstring u
   HRESULT hr = S_OK;
   std::shared_ptr<bt::Server> server =
       bt::Get().ListenRfcomm(serviceName, g, secure == JNI_TRUE, &hr);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   if (!server) return 0;
-  SetInt(env, out, 1, server->Channel());
+  SetIntElement(env, out, 1, server->Channel());
   return Servers().Add(std::move(server));
 }
 

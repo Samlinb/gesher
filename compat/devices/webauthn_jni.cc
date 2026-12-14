@@ -15,26 +15,18 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "webauthn_win.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
 
-namespace webauthn = gesher::devices::webauthn;
+using gesher::jni::NewJavaString;
+using gesher::jni::SetIntElement;
+using gesher::jni::WideStringOf;
 
-std::wstring WideString(JNIEnv* env, jstring string) {
-  if (string == nullptr) return std::wstring();
-  const jchar* chars = env->GetStringChars(string, nullptr);
-  if (chars == nullptr) return std::wstring();
-  std::wstring wide(reinterpret_cast<const wchar_t*>(chars),
-                    static_cast<size_t>(env->GetStringLength(string)));
-  env->ReleaseStringChars(string, chars);
-  return wide;
-}
+namespace webauthn = gesher::devices::webauthn;
 
 std::vector<uint8_t> ByteVector(JNIEnv* env, jbyteArray array) {
   std::vector<uint8_t> bytes;
@@ -68,12 +60,6 @@ std::vector<webauthn::Descriptor> Descriptors(JNIEnv* env, jobjectArray ids,
   return descriptors;
 }
 
-void SetInt(JNIEnv* env, jintArray array, jsize index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
-
 void SetBytes(JNIEnv* env, jobjectArray out, jsize index, const std::vector<uint8_t>& bytes) {
   if (out == nullptr || env->GetArrayLength(out) <= index) return;
   jsize length = static_cast<jsize>(bytes.size());
@@ -91,8 +77,7 @@ void SetErrorName(JNIEnv* env, jobjectArray out, jsize index, HRESULT hr) {
   if (out == nullptr || env->GetArrayLength(out) <= index) return;
   std::wstring name = webauthn::ErrorName(hr);
   if (name.empty()) return;
-  jstring string = env->NewString(reinterpret_cast<const jchar*>(name.data()),
-                                  static_cast<jsize>(name.size()));
+  jstring string = NewJavaString(env, name);
   if (string == nullptr) return;
   env->SetObjectArrayElement(out, index, string);
   env->DeleteLocalRef(string);
@@ -121,7 +106,7 @@ jint WindowsWebAuthn_platformAuthenticator(JNIEnv*, jclass) {
 // The platform credential ids of a relying party; null when Windows cannot list them.
 jobjectArray WindowsWebAuthn_platformCredentials(JNIEnv* env, jclass, jstring rpId) {
   if (rpId == nullptr) return nullptr;
-  std::wstring rp = WideString(env, rpId);
+  std::wstring rp = WideStringOf(env, rpId);
   std::vector<webauthn::PlatformCredential> credentials;
   HRESULT hr = webauthn::PlatformCredentials(rp.c_str(), &credentials);
   if (hr != S_OK) return nullptr;
@@ -171,11 +156,11 @@ jint WindowsWebAuthn_makeCredential(JNIEnv* env, jclass, jint pid, jstring rpId,
                                     jint attestation, jbyteArray cancellation, jobjectArray out,
                                     jintArray info) {
   webauthn::MakeCredentialRequest request;
-  request.rp_id = WideString(env, rpId);
-  request.rp_name = WideString(env, rpName);
+  request.rp_id = WideStringOf(env, rpId);
+  request.rp_name = WideStringOf(env, rpName);
   request.user_id = ByteVector(env, userId);
-  request.user_name = WideString(env, userName);
-  request.user_display_name = WideString(env, userDisplayName);
+  request.user_name = WideStringOf(env, userName);
+  request.user_display_name = WideStringOf(env, userDisplayName);
   if (algorithms != nullptr) {
     jsize count = env->GetArrayLength(algorithms);
     std::vector<jint> values(static_cast<size_t>(count));
@@ -194,7 +179,7 @@ jint WindowsWebAuthn_makeCredential(JNIEnv* env, jclass, jint pid, jstring rpId,
 
   HWND owner = webauthn::ForegroundWindowOf(static_cast<DWORD>(pid));
   if (owner == nullptr) {
-    SetInt(env, info, 0, 1);
+    SetIntElement(env, info, 0, 1);
     ALOGW("webauthn: pid %d does not own the foreground window; no credential dialog",
           static_cast<int>(pid));
     return static_cast<jint>(webauthn::kNoOwner);
@@ -210,9 +195,9 @@ jint WindowsWebAuthn_makeCredential(JNIEnv* env, jclass, jint pid, jstring rpId,
   SetBytes(env, out, 0, result.credential_id);
   SetBytes(env, out, 1, result.authenticator_data);
   SetBytes(env, out, 2, result.attestation_object);
-  SetInt(env, info, 1, static_cast<jint>(result.used_transport));
-  SetInt(env, info, 2, static_cast<jint>(result.transports));
-  SetInt(env, info, 3, static_cast<jint>(result.resident_key));
+  SetIntElement(env, info, 1, static_cast<jint>(result.used_transport));
+  SetIntElement(env, info, 2, static_cast<jint>(result.transports));
+  SetIntElement(env, info, 3, static_cast<jint>(result.resident_key));
   return static_cast<jint>(S_OK);
 }
 
@@ -225,7 +210,7 @@ jint WindowsWebAuthn_getAssertion(JNIEnv* env, jclass, jint pid, jstring rpId,
                                   jint userVerification, jbyteArray cancellation,
                                   jobjectArray out, jintArray info) {
   webauthn::GetAssertionRequest request;
-  request.rp_id = WideString(env, rpId);
+  request.rp_id = WideStringOf(env, rpId);
   request.client_data_json = ByteVector(env, clientDataJson);
   request.timeout_ms = static_cast<DWORD>(timeoutMs);
   request.allow = Descriptors(env, allowIds, allowTransports);
@@ -235,7 +220,7 @@ jint WindowsWebAuthn_getAssertion(JNIEnv* env, jclass, jint pid, jstring rpId,
 
   HWND owner = webauthn::ForegroundWindowOf(static_cast<DWORD>(pid));
   if (owner == nullptr) {
-    SetInt(env, info, 0, 1);
+    SetIntElement(env, info, 0, 1);
     ALOGW("webauthn: pid %d does not own the foreground window; no credential dialog",
           static_cast<int>(pid));
     return static_cast<jint>(webauthn::kNoOwner);
@@ -252,7 +237,7 @@ jint WindowsWebAuthn_getAssertion(JNIEnv* env, jclass, jint pid, jstring rpId,
   SetBytes(env, out, 1, result.authenticator_data);
   SetBytes(env, out, 2, result.signature);
   SetBytes(env, out, 3, result.user_id);
-  SetInt(env, info, 1, static_cast<jint>(result.used_transport));
+  SetIntElement(env, info, 1, static_cast<jint>(result.used_transport));
   return static_cast<jint>(S_OK);
 }
 

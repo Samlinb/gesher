@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "camera_frames.h"
 #include "camera_trace.h"
 #include "../media/ndk/image_reader.h"
@@ -61,9 +62,6 @@ int32_t ANativeWindow_unlockAndPost(ANativeWindow* window);
 }
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 

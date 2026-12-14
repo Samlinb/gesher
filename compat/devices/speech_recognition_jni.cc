@@ -16,14 +16,16 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "speech_recognition_win.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
+
+using gesher::jni::NewJavaString;
+using gesher::jni::SetIntElement;
+using gesher::jni::WideStringOf;
 
 namespace sr = gesher::devices::speech_recognition;
 
@@ -35,27 +37,8 @@ constexpr jint kReasonRecognizerFailed = 3;
 // Fields per recognizer in nativeRecognizers' array, as WindowsSpeechRecognition reads them.
 constexpr int kRecognizerFields = 4;
 
-void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
-
 sr::Session* FromHandle(jlong handle) {
   return reinterpret_cast<sr::Session*>(static_cast<intptr_t>(handle));
-}
-
-jstring NewString(JNIEnv* env, const std::wstring& s) {
-  return env->NewString(reinterpret_cast<const jchar*>(s.data()), static_cast<jsize>(s.size()));
-}
-
-std::wstring StringOf(JNIEnv* env, jstring s) {
-  if (s == nullptr) return std::wstring();
-  const jchar* chars = env->GetStringChars(s, nullptr);
-  if (chars == nullptr) return std::wstring();
-  std::wstring value(reinterpret_cast<const wchar_t*>(chars), env->GetStringLength(s));
-  env->ReleaseStringChars(s, chars);
-  return value;
 }
 
 // [tokenId, name, languages (BCP-47, comma-separated), default ("1"/"0")] per
@@ -63,7 +46,7 @@ std::wstring StringOf(JNIEnv* env, jstring s) {
 jobjectArray WSR_nativeRecognizers(JNIEnv* env, jclass, jintArray hrOut) {
   std::vector<sr::Recognizer> recognizers;
   HRESULT hr = sr::EnumerateRecognizers(&recognizers);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   if (FAILED(hr)) {
     ALOGW("SAPI recognizers: HRESULT 0x%08lx", static_cast<unsigned long>(hr));
     return nullptr;
@@ -81,7 +64,7 @@ jobjectArray WSR_nativeRecognizers(JNIEnv* env, jclass, jintArray hrOut) {
     const std::wstring fields[kRecognizerFields] = {r.token_id, r.name, languages,
                                                    r.is_default ? L"1" : L"0"};
     for (const std::wstring& field : fields) {
-      jstring s = NewString(env, field);
+      jstring s = NewJavaString(env, field);
       if (s == nullptr) return nullptr;
       env->SetObjectArrayElement(out, i++, s);
       env->DeleteLocalRef(s);
@@ -94,16 +77,16 @@ jobjectArray WSR_nativeRecognizers(JNIEnv* env, jclass, jintArray hrOut) {
 jlong WSR_nativeStart(JNIEnv* env, jclass, jstring language, jint sampleRate,
                       jboolean hypotheses, jint maxAlternates, jintArray out) {
   sr::SessionOptions options;
-  options.language = StringOf(env, language);
+  options.language = WideStringOf(env, language);
   options.sample_rate = sampleRate;
   options.hypotheses = hypotheses == JNI_TRUE;
   options.max_alternates = maxAlternates;
   std::unique_ptr<sr::Session> session;
   bool recognizer_failed = false;
   HRESULT hr = sr::StartSession(options, &session, &recognizer_failed);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   if (FAILED(hr)) {
-    SetInt(env, out, 1, hr == sr::kSpErrNotFound ? kReasonNoRecognizer
+    SetIntElement(env, out, 1, hr == sr::kSpErrNotFound ? kReasonNoRecognizer
                         : recognizer_failed     ? kReasonRecognizerFailed
                                                 : kReasonWindows);
     return 0;
@@ -139,7 +122,7 @@ jint WSR_nativeNextEvent(JNIEnv* env, jclass, jlong handle, jint timeoutMs, jobj
   sr::Session* session = FromHandle(handle);
   if (session == nullptr) return static_cast<jint>(sr::EventKind::kNone);
   sr::Event e = session->NextEvent(timeoutMs < 0 ? 0 : static_cast<DWORD>(timeoutMs));
-  SetInt(env, hrOut, 0, static_cast<jint>(e.hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(e.hr));
   if (!e.texts.empty() && out != nullptr && env->GetArrayLength(out) >= 2) {
     jclass string_class = env->FindClass("java/lang/String");
     if (string_class == nullptr) return static_cast<jint>(sr::EventKind::kNone);
@@ -149,7 +132,7 @@ jint WSR_nativeNextEvent(JNIEnv* env, jclass, jlong handle, jint timeoutMs, jobj
     jfloatArray confidences = env->NewFloatArray(static_cast<jsize>(e.confidences.size()));
     if (texts == nullptr || confidences == nullptr) return static_cast<jint>(sr::EventKind::kNone);
     for (size_t i = 0; i < e.texts.size(); ++i) {
-      jstring s = NewString(env, e.texts[i]);
+      jstring s = NewJavaString(env, e.texts[i]);
       if (s == nullptr) return static_cast<jint>(sr::EventKind::kNone);
       env->SetObjectArrayElement(texts, static_cast<jsize>(i), s);
       env->DeleteLocalRef(s);

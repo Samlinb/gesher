@@ -191,6 +191,41 @@ class DescriptorTests(unittest.TestCase):
         self.assertFalse(check.descriptors_match("(I)V", "(I)Z"))
 
 
+class RegisterGesherNativesDeclarationTests(unittest.TestCase):
+    DECLARATION = textwrap.dedent("""\
+        namespace android {
+        int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
+                                  int count);  // services_natives.cc
+        }
+        """)
+    DEFINITION = DECLARATION.replace("count);  // services_natives.cc", "count) {\n  return 0;\n}")
+
+    def problems_with(self, name, text):
+        with SourceTree(extra={name: text}) as tree:
+            return tree.report()[1]
+
+    def test_a_source_declaring_it_itself_is_reported(self):
+        [problem] = self.problems_with("compat/thing/other_jni.cc", self.DECLARATION)
+        self.assertIn("compat/thing/other_jni.cc:2: declares RegisterGesherNatives itself; "
+                      "include gesher_jni.h", problem)
+
+    def test_a_second_definition_is_reported(self):
+        [problem] = self.problems_with("compat/thing/other_jni.cc", self.DEFINITION)
+        self.assertIn("compat/thing/other_jni.cc:2: declares RegisterGesherNatives itself", problem)
+
+    def test_the_header_and_the_one_definition_are_allowed(self):
+        extra = {"compat/framework/include/gesher_jni.h": self.DECLARATION,
+                 "compat/framework/services_natives.cc": self.DEFINITION}
+        with SourceTree(extra=extra) as tree:
+            self.assertEqual(tree.report()[1], [])
+
+    def test_calls_and_comments_are_not_declarations(self):
+        text = ("// int RegisterGesherNatives(JNIEnv* env, const char* name);\n"
+                "int r(JNIEnv* env) {\n  int n = RegisterGesherNatives(env, \"a/B\", m, 0);\n"
+                "  return RegisterGesherNatives(env, \"a/B\", m, 0) + n;\n}\n")
+        self.assertEqual(self.problems_with("compat/thing/other_jni.cc", text), [])
+
+
 class CheckoutTests(unittest.TestCase):
     def test_this_checkout_has_no_registration_mismatch(self):
         lines, problems = check.report(check.ROOT)

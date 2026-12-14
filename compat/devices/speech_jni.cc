@@ -14,14 +14,16 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "speech_win.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
+
+using gesher::jni::NewJavaString;
+using gesher::jni::SetIntElement;
+using gesher::jni::WideStringOf;
 
 namespace speech = gesher::devices::speech;
 
@@ -33,27 +35,8 @@ constexpr jint kReasonProsody = 3;
 // Fields per voice in nativeVoices' array, as WindowsSpeech.voicesOf reads them.
 constexpr int kVoiceFields = 5;
 
-void SetInt(JNIEnv* env, jintArray array, int index, jint value) {
-  if (array != nullptr && env->GetArrayLength(array) > index) {
-    env->SetIntArrayRegion(array, index, 1, &value);
-  }
-}
-
 speech::Synthesis* FromHandle(jlong handle) {
   return reinterpret_cast<speech::Synthesis*>(static_cast<intptr_t>(handle));
-}
-
-jstring NewString(JNIEnv* env, const std::wstring& s) {
-  return env->NewString(reinterpret_cast<const jchar*>(s.data()), static_cast<jsize>(s.size()));
-}
-
-std::wstring StringOf(JNIEnv* env, jstring s) {
-  if (s == nullptr) return std::wstring();
-  const jchar* chars = env->GetStringChars(s, nullptr);
-  if (chars == nullptr) return std::wstring();
-  std::wstring value(reinterpret_cast<const wchar_t*>(chars), env->GetStringLength(s));
-  env->ReleaseStringChars(s, chars);
-  return value;
 }
 
 // [id, displayName, language, gender ("0" male, "1" female), default ("1"/"0")] per
@@ -62,7 +45,7 @@ jobjectArray WindowsSpeech_voices(JNIEnv* env, jclass, jintArray hrOut) {
   std::vector<speech::Voice> voices;
   HRESULT hr = S_OK;
   bool ok = speech::Voices(&voices, &hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   if (!ok) {
     ALOGW("speech: no Windows speech synthesis: HRESULT 0x%08lX", static_cast<unsigned long>(hr));
     return nullptr;
@@ -79,7 +62,7 @@ jobjectArray WindowsSpeech_voices(JNIEnv* env, jclass, jintArray hrOut) {
                                                v.gender == 1 ? L"1" : L"0",
                                                v.isDefault ? L"1" : L"0"};
     for (const std::wstring& field : fields) {
-      jstring s = NewString(env, field);
+      jstring s = NewJavaString(env, field);
       if (s == nullptr) return nullptr;
       env->SetObjectArrayElement(result, i++, s);
       env->DeleteLocalRef(s);
@@ -94,18 +77,18 @@ jlong WindowsSpeech_start(JNIEnv* env, jclass, jstring text, jstring voiceId, jd
     jniThrowNullPointerException(env, "text and voiceId");
     return 0;
   }
-  std::wstring input = StringOf(env, text);
-  std::wstring voice = StringOf(env, voiceId);
+  std::wstring input = WideStringOf(env, text);
+  std::wstring voice = WideStringOf(env, voiceId);
   speech::StartFailure failure = speech::StartFailure::kNone;
   HRESULT hr = S_OK;
   speech::Synthesis* s = speech::Start(input.data(), input.size(), voice.c_str(), rate, pitch,
                                        words == JNI_TRUE, &failure, &hr);
-  SetInt(env, out, 0, static_cast<jint>(hr));
+  SetIntElement(env, out, 0, static_cast<jint>(hr));
   if (s == nullptr) {
     jint reason = failure == speech::StartFailure::kNoSuchVoice    ? kReasonNoSuchVoice
                   : failure == speech::StartFailure::kProsodyUnsupported ? kReasonProsody
                                                                          : kReasonWindows;
-    SetInt(env, out, 1, reason);
+    SetIntElement(env, out, 1, reason);
     ALOGW("speech: synthesis did not start: reason %d, HRESULT 0x%08lX", static_cast<int>(reason),
           static_cast<unsigned long>(hr));
     return 0;
@@ -117,7 +100,7 @@ jint WindowsSpeech_await(JNIEnv* env, jclass, jlong handle, jlong timeoutMs, jin
   if (handle == 0) return speech::kFailed;
   HRESULT hr = S_OK;
   int status = speech::Await(FromHandle(handle), timeoutMs, &hr);
-  SetInt(env, hrOut, 0, static_cast<jint>(hr));
+  SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
   return status;
 }
 

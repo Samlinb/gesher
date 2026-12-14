@@ -15,6 +15,7 @@
 #include <cstdio>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "devsvc_win32.h"
 #include "home_region_win.h"
 #include "url_handlers_win.h"
@@ -24,9 +25,6 @@
 extern "C" void __stdcall Sleep(unsigned long dwMilliseconds);
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 

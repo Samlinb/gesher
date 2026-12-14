@@ -20,13 +20,13 @@
 #include <utility>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "usb_storage_observation.h"
 #include "usb_winusb.h"
 #include "../usb_storage/protected_runtime_client.h"
 #include "../usb_storage/protected_usb_observation.h"
 
 namespace android {
-int RegisterGesherNatives(JNIEnv*, const char*, const JNINativeMethod*, int);
 
 namespace {
 using gesher::usb::Connection;

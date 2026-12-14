@@ -9,10 +9,9 @@
 // First: it defines LOG_TAG, which headers included before it would define too.
 #include "android_app_PropertyInvalidatedCache.cpp"
 
-namespace android {
+#include "gesher_jni.h"
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
+namespace android {
 
 static const JNINativeMethod gGesherPropertyInvalidatedCacheMethods[] = {
     {"nativeGetMaxNonce", "(J)I", GESHER_JNI(getMaxNonce)},

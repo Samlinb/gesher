@@ -8,11 +8,9 @@
 
 #include "caption_win.h"
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 

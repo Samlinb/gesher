@@ -37,6 +37,7 @@
 #include <gesher/system_properties.h>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "cohost_permission_server.h"
 #include "../posix/src/standalone_input.h"
 #include "../posix/src/internal.h"

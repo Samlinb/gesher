@@ -11,28 +11,16 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 
 namespace android {
 
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
-
 namespace {
 
+using gesher::jni::NewJavaString;
+using gesher::jni::WideStringOf;
+
 namespace pr = gesher::print;
-
-std::wstring Str(JNIEnv* env, jstring s) {
-  if (s == nullptr) return std::wstring();
-  const jchar* chars = env->GetStringChars(s, nullptr);
-  if (chars == nullptr) return std::wstring();
-  std::wstring result(reinterpret_cast<const wchar_t*>(chars), env->GetStringLength(s));
-  env->ReleaseStringChars(s, chars);
-  return result;
-}
-
-jstring JStr(JNIEnv* env, const std::wstring& s) {
-  return env->NewString(reinterpret_cast<const jchar*>(s.data()), static_cast<jsize>(s.size()));
-}
 
 std::vector<BYTE> Bytes(JNIEnv* env, jbyteArray array) {
   std::vector<BYTE> bytes;
@@ -97,12 +85,12 @@ bool MakeActivity(JNIEnv* env, jobject active, Activity* activity) {
 jstring WindowsPrint_defaultPrinter(JNIEnv* env, jclass) {
   std::wstring name;
   HRESULT hr = pr::DefaultPrinter(&name);
-  return hr == S_OK ? JStr(env, name) : nullptr;
+  return hr == S_OK ? NewJavaString(env, name) : nullptr;
 }
 
 jbyteArray WindowsPrint_defaultSettings(JNIEnv* env, jclass, jstring printer) {
   std::vector<BYTE> devmode;
-  HRESULT hr = pr::DefaultSettings(Str(env, printer), &devmode);
+  HRESULT hr = pr::DefaultSettings(WideStringOf(env, printer), &devmode);
   if (FAILED(hr)) { ThrowIo(env, "DocumentProperties", hr); return nullptr; }
   return JBytes(env, devmode);
 }
@@ -117,14 +105,14 @@ jbyteArray WindowsPrint_apply(JNIEnv* env, jclass, jstring printer, jbyteArray s
   request.color = v[3];
   request.duplex = v[4];
   std::vector<BYTE> devmode = Bytes(env, settings);
-  HRESULT hr = pr::ApplyRequest(Str(env, printer), request, &devmode);
+  HRESULT hr = pr::ApplyRequest(WideStringOf(env, printer), request, &devmode);
   if (FAILED(hr)) { ThrowIo(env, "DocumentProperties", hr); return nullptr; }
   return JBytes(env, devmode);
 }
 
 jobjectArray WindowsPrint_describe(JNIEnv* env, jclass, jstring printer, jbyteArray settings) {
   pr::Description d;
-  HRESULT hr = pr::Describe(Str(env, printer), Bytes(env, settings), &d);
+  HRESULT hr = pr::Describe(WideStringOf(env, printer), Bytes(env, settings), &d);
   if (FAILED(hr)) { ThrowIo(env, "Printer settings", hr); return nullptr; }
   // WindowsPrint.PAPER .. MARGIN_BOTTOM.
   jint values[15] = {d.paper, d.width_mils, d.height_mils, d.landscape, d.color, d.color_capable, d.duplex,
@@ -139,7 +127,7 @@ jobjectArray WindowsPrint_describe(JNIEnv* env, jclass, jstring printer, jbyteAr
   env->DeleteLocalRef(object);
   if (!result) return nullptr;
   env->SetObjectArrayElement(result, 0, ints);
-  jstring name = JStr(env, d.paper_name);
+  jstring name = NewJavaString(env, d.paper_name);
   if (!name) return nullptr;
   env->SetObjectArrayElement(result, 1, name);
   return result;
@@ -150,7 +138,7 @@ jobjectArray WindowsPrint_choose(JNIEnv* env, jclass, jstring printer, jbyteArra
   Activity activity;
   if (!MakeActivity(env, active, &activity)) return nullptr;
   pr::Choice choice;
-  HRESULT hr = pr::ChoosePrinter(Str(env, printer), Bytes(env, settings), page_count,
+  HRESULT hr = pr::ChoosePrinter(WideStringOf(env, printer), Bytes(env, settings), page_count,
                                  static_cast<DWORD>(owner_pid), IsActive, &activity, &choice);
   if (env->ExceptionCheck()) return nullptr;
   if (FAILED(hr)) { ThrowIo(env, "Windows print dialog", hr); return nullptr; }
@@ -160,7 +148,7 @@ jobjectArray WindowsPrint_choose(JNIEnv* env, jclass, jstring printer, jbyteArra
   jobjectArray result = env->NewObjectArray(3, object, nullptr);
   env->DeleteLocalRef(object);
   if (!result) return nullptr;
-  jstring name = JStr(env, choice.printer);
+  jstring name = NewJavaString(env, choice.printer);
   jbyteArray devmode = JBytes(env, choice.devmode);
   jintArray pages = env->NewIntArray(static_cast<jsize>(choice.pages.size()));
   if (!name || !devmode || !pages) return nullptr;
@@ -180,8 +168,9 @@ jint WindowsPrint_print(JNIEnv* env, jclass, jstring printer, jbyteArray setting
   if (!MakeActivity(env, active, &activity)) return 0;
   DWORD job = 0;
   int printed = 0;
-  HRESULT hr = pr::PrintPdf(Str(env, printer), Bytes(env, settings), Str(env, pdf), Ints(env, pages),
-                            Str(env, name), Str(env, output), IsActive, &activity, &job, &printed);
+  HRESULT hr = pr::PrintPdf(WideStringOf(env, printer), Bytes(env, settings),
+                            WideStringOf(env, pdf), Ints(env, pages), WideStringOf(env, name),
+                            WideStringOf(env, output), IsActive, &activity, &job, &printed);
   if (env->ExceptionCheck()) return 0;
   if (hr == E_ABORT) {
     jniThrowException(env, "java/io/InterruptedIOException", "Print job canceled");

@@ -18,6 +18,10 @@ row's. Every other com/gesher/... class literal in compat/ (gRegJNI rows,
 FindClass for callbacks) must name a class that exists. Framework and libcore
 classes are not in app/java and are only listed as out of scope.
 
+It also fails when a compat/ source declares RegisterGesherNatives itself: the
+declaration lives in compat/framework/include/gesher_jni.h, so a signature change
+cannot leave a stale copy behind (RFC #713).
+
 Usage: python3 tools/check_jni_registrations.py [--root REPO] [--verbose]
 """
 import argparse
@@ -31,6 +35,10 @@ NATIVE_SOURCES = Path("compat")
 JAVA_SOURCES = Path("app/java")
 NATIVE_SUFFIXES = {".cc", ".cpp", ".c", ".h", ".inc"}
 CHECKED_PREFIX = "com/gesher/"
+# RegisterGesherNatives is declared in this header and defined in this source; every
+# other compat/ file includes the header instead of declaring it again (RFC #713).
+REGISTER_HEADER = Path("compat/framework/include/gesher_jni.h")
+REGISTER_DEFINITION = Path("compat/framework/services_natives.cc")
 
 PRIMITIVES = {"boolean": "Z", "byte": "B", "char": "C", "short": "S", "int": "I",
               "long": "J", "float": "F", "double": "D", "void": "V"}
@@ -43,6 +51,7 @@ CPP_COMMENT = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|
 TABLE = re.compile(r'\bJNINativeMethod\s+(\w+)\s*\[\s*\w*\s*\]\s*=\s*\{')
 STRING = r'"(?:\\.|[^"\\\n])*"'
 ROW = re.compile(r'\{\s*(' + STRING + r')\s*,\s*([^,{}]*),')
+REGISTER_DECLARATION = re.compile(r'\bint\s+RegisterGesherNatives\s*\(')
 STRING_MACRO = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+((?:' + STRING + r'[ \t]*)+)$',
                           re.M)
 DESCRIPTOR_TOKEN = re.compile(STRING + r'|\w+|\S')
@@ -252,6 +261,25 @@ def scan_natives(root):
         references.extend(class_references_in(code, relative))
         exported.extend(exported_natives_in(code, relative))
     return registrations, unlinked, references, exported
+
+
+def own_register_declarations(root):
+    """Problems for compat/ sources that declare or define RegisterGesherNatives themselves."""
+    problems = []
+    for path in sorted((root / NATIVE_SOURCES).rglob("*")):
+        relative = path.relative_to(root)
+        if (path.suffix not in NATIVE_SUFFIXES or not path.is_file()
+                or relative in (REGISTER_HEADER, REGISTER_DEFINITION)):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "RegisterGesherNatives" not in text:
+            continue
+        code = blank(CPP_COMMENT, text, keep_strings=False)
+        problems += [f"{relative.as_posix()}:{line_of(code, match.start())}: declares "
+                     f"RegisterGesherNatives itself; include {REGISTER_HEADER.name} "
+                     f"({REGISTER_HEADER.as_posix()})"
+                     for match in REGISTER_DECLARATION.finditer(code)]
+    return problems
 
 
 # --- app/java: classes and their native methods ---------------------------------------
@@ -483,7 +511,8 @@ def report(root, verbose=False):
                       if r.class_name.startswith(CHECKED_PREFIX)})
     problems = list(dict.fromkeys([*registration_problems(registrations, java),
                                    *reference_problems(references, checked, java),
-                                   *exported_problems(exported, java)]))
+                                   *exported_problems(exported, java),
+                                   *own_register_declarations(root)]))
     out_of_scope = sorted({r.class_name for r in registrations} - set(checked))
     rows = sum(len(r.table.rows) for r in registrations if r.class_name in checked)
     lines = [f"checked: {len(checked)} com/gesher classes, {rows} registered methods, "

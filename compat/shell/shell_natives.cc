@@ -9,12 +9,10 @@
 #include <string>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "shell_win32.h"
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 static std::u16string ShellString(JNIEnv* env, jstring s) {
     if (s == nullptr) return std::u16string();
