@@ -17,8 +17,27 @@ function Open-PanelLogsFolder([string] $Logs) {
     $null = Get-ChildItem -LiteralPath $Logs -Force -ErrorAction Stop
     Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $Logs + '"')
 }
+function Write-PanelDiagnosticsZip([string] $Source, [string] $Destination) {
+    # Windows PowerShell targets an older .NET Framework whose ZipFile helper
+    # can emit backslashes. ZIP names must use '/' on every supported host.
+    $stream = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($file in Get-ChildItem -LiteralPath $Source -Recurse -File -Force) {
+                $name = $file.FullName.Substring($Source.Length + 1).Replace('\', '/')
+                $entry = $archive.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+                $reader = [IO.File]::OpenRead($file.FullName)
+                try {
+                    $writer = $entry.Open()
+                    try { $reader.CopyTo($writer) } finally { $writer.Dispose() }
+                } finally { $reader.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [string] $Destination) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $staging = Join-Path ([IO.Path]::GetTempPath()) ('Gesher-diagnostics-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($staging)
     $temporaryZip = $Destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
@@ -63,7 +82,7 @@ function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [stri
         $summary = @("Collected UTC: $([DateTime]::UtcNow.ToString('o'))", "Profile: $ProfileRoot", "Runtime: $Runtime",
             'Live files were copied to their initial length; writers may append afterwards.', 'Errors (empty means collection completed):') + @($issues)
         [IO.File]::WriteAllLines((Join-Path $staging 'collection.txt'), [string[]]$summary, [Text.UTF8Encoding]::new($false))
-        [IO.Compression.ZipFile]::CreateFromDirectory($staging, $temporaryZip)
+        Write-PanelDiagnosticsZip $staging $temporaryZip
         Move-Item -LiteralPath $temporaryZip -Destination $Destination -Force
         return $issues.Count -eq 0
     } finally {

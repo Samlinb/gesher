@@ -31,6 +31,9 @@ try {
     if (-not (Export-PanelDiagnostics $runtime $profile $zip)) { throw 'Legacy collection failed' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
+        foreach ($item in $archive.Entries) {
+            if ($item.FullName.Contains('\')) { throw 'ZIP entry names must use forward slashes' }
+        }
         $entry = $archive.GetEntry('desktop/system_server.log')
         if (-not $entry) { throw 'Actual log missing from ZIP' }
         $reader = [IO.StreamReader]::new($entry.Open())
