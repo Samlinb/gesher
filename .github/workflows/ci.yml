@@ -1988,11 +1988,24 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           $hebrew = Join-Path (Split-Path $iscc) 'Languages\Hebrew.isl'
-          if (-not (Test-Path $iscc) -or -not (Test-Path $hebrew)) { choco upgrade innosetup --no-progress -y | Out-Null }
+          function Has-SharedPayloadCompiler {
+            if (-not (Test-Path -LiteralPath $iscc) -or -not (Test-Path -LiteralPath $hebrew)) { return $false }
+            $compilerVersion = (Get-Item -LiteralPath $iscc).VersionInfo
+            return ($compilerVersion.FileMajorPart -gt 6 -or
+              ($compilerVersion.FileMajorPart -eq 6 -and $compilerVersion.FileMinorPart -ge 5))
+          }
+          if (-not (Has-SharedPayloadCompiler)) {
+            choco upgrade innosetup --no-progress -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Has-SharedPayloadCompiler)) { throw 'Inno Setup 6.5 or newer with Hebrew is required for verified shared payloads' }
+          $env:GESHER_ISCC = $iscc
+          python tools/tests/test_shared_runtime_package.py --require-iscc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = python tools/ci/release_version.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "Installer version: $version" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools" "/O$PWD\usb-authority-installer" tools\package\gesher-usb-broker.iss
+          & $iscc /Qp /DSharedRuntimePayload "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools" "/O$PWD\usb-authority-installer" tools\package\gesher-usb-broker.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe" -Destination 'dist\protected-runtime-setup.exe'
           & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/O$PWD\installer" tools\package\gesher.iss
@@ -2070,6 +2083,9 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
+          $sharedSetup = Get-Item -LiteralPath 'dist\protected-runtime-setup.exe'
+          if ($sharedSetup.Length -ge $setup.Length) { throw 'The shared protected-runtime installer did not remove the duplicate runtime payload' }
+          "Protected runtime setup: shared $($sharedSetup.Length) bytes; standalone $($setup.Length) bytes; saved $($setup.Length - $sharedSetup.Length) bytes" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           $checksum = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$checksum  $($setup.Name)" | Set-Content -LiteralPath 'usb-authority-installer\SHA256SUMS.txt' -Encoding ascii
 
