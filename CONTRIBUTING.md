@@ -58,6 +58,7 @@ Examples:
 | --- | --- |
 | Connect Android's camera APIs to a Windows camera. | Within scope. |
 | Let the user select which real Windows camera is used, and describe its physical mounting. | Within scope. |
+| Let the user explicitly select one real Windows camera for both front and rear requests with `gesher-app cameras both CAMERA_ID`. | Within scope: an opt-in desktop adaptation (PR #792, docs/devices.md). Both aliases capture from the chosen real device; no extra physical camera, hardware level or simultaneous-capture capability is claimed. |
 | Report a PC camera not configured as rear as Android's front camera. | Within scope: a desktop default. A PC's camera faces the user; `GESHER_CAMERA_REAR_ID` marks a rear one. |
 | Report a camera's orientation relative to the display rotation of the Activity using it, since Windows delivers frames upright for the monitor. | Within scope: a desktop adaptation. The frames and the capture are real. |
 | Expose Gesher's stationary accelerometer (gravity only) on a PC without motion sensors. | Within scope: a desktop default. Real motion sensors replace it, it is documented and `GESHER_SENSOR_FALLBACK=0` turns it off. It declares no `android.hardware.sensor.*` feature: only real sensors do. |

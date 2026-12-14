@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -22,7 +23,10 @@ def main() -> None:
     cs_src = (ROOT / 'app/java/com/gesher/server/CameraService.java').read_text(encoding='utf-8')
     pm_src = (ROOT / 'app/java/com/gesher/server/PackageManagerService.java').read_text(encoding='utf-8')
 
-    wc_parts = '\n'.join([
+    constants = re.findall(r'static final String BOTH_PREFIX = [^;]+;', wc_src)
+    if len(constants) != 1:
+        raise ValueError('production camera selection prefix boundary changed')
+    wc_parts = '\n'.join(constants + [
         method(wc_src, 'public static final class Device'),
         method(wc_src, 'static List<Device> resolveDevices('),
         method(wc_src, 'static String selectionKey(String windowsId)'),
