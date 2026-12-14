@@ -804,7 +804,11 @@ struct PackageTransaction {
   void VerifyPublished() const {
     for (size_t i = 0; i < 2; ++i) {
       Need(state.step[i] == 3); Chain parent(ParentPath(i), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES); security.Verify(parent.get());
-      auto directory = Directory(parent.get(), spec.package); Need(Same(Id(directory.value), state.published[i]), ERROR_NOT_SAME_OBJECT);
+      // An immutable portable snapshot already pins this directory against
+      // deletion. Verification needs only its identity and owner, not DELETE.
+      Handle directory(Open(parent.get(), spec.package, FILE_READ_ATTRIBUTES | READ_CONTROL,
+          FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+      Info(directory.value, true); Need(Same(Id(directory.value), state.published[i]), ERROR_NOT_SAME_OBJECT);
       // The backend may already have applied the explicitly approved desktop
       // ACL. Object identity and SYSTEM ownership must still match the journal.
       Local descriptor; PSID owner = nullptr; const auto status = GetSecurityInfo(directory.value, SE_FILE_OBJECT,
@@ -1075,7 +1079,10 @@ class PortableTreeSource {
         // before. A desktop-key exception is considered only after that proof
         // fails, and requires the authority's exact committed isolation owner.
         // Missing/invalid journals remain fatal; no data is published here.
-        if (crypto != 1 || !key_identity_ || failure.code != ERROR_INVALID_DATA) throw;
+        // Windows can also report NTE_BAD_KEY_STATE when this private token
+        // cannot decrypt a key rewrapped to the approved desktop identity.
+        if (crypto != 1 || !key_identity_ || (failure.code != ERROR_INVALID_DATA &&
+            failure.code != static_cast<DWORD>(NTE_BAD_KEY_STATE))) throw;
         HANDLE source = nullptr;
         const DWORD status = key_identity_(active_->relative, &source); Need(status == ERROR_SUCCESS, status);
         Need(source != nullptr && source != INVALID_HANDLE_VALUE && source != token_, ERROR_ACCESS_DENIED);

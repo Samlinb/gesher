@@ -7,6 +7,9 @@
 using namespace gesher::usb_storage;
 namespace {
 int checks = 0;
+const char* phase = "privilege-token-and-owned-root";
+size_t phase_index = 0;
+void Phase(const char* name, size_t index = 0) { phase = name; phase_index = index; }
 void Check(bool okay, const std::source_location& where = std::source_location::current()) {
   ++checks;
   if (!okay) std::fprintf(stderr, "Archive assertion: line %u, check %d\n", where.line(), checks);
@@ -51,6 +54,72 @@ std::vector<BYTE> Protected(const char* magic, const std::vector<BYTE>& plain) {
   std::vector<BYTE> result(magic, magic + 4); result.insert(result.end(), encrypted.blob.pbData, encrypted.blob.pbData + encrypted.blob.cbData);
   return result;
 }
+void PinnedPackageTransition(const std::wstring& base, HANDLE token, const Security& security) {
+  const auto root = base + L"\\package-identity";
+  PrivatePackageTransition spec;
+  spec.data_root = root + L"\\data"; spec.journal_directory = root + L"\\journal";
+  spec.package = L"com.gesher.archivefixture"; spec.owner = L"01234567-89ab-cdef-0123-456789abcdef";
+  spec.private_token = token; spec.desktop_token = token;
+  const auto ce = spec.data_root + L"\\data", de = spec.data_root + L"\\user_de";
+  size_t index = 0;
+  for (const auto& path : {root, spec.data_root, spec.journal_directory, ce, de, de + L"\\0",
+                          ce + L"\\" + spec.package, de + L"\\0\\" + spec.package}) {
+    Phase("pinned-create-directory", ++index);
+    auto directory = Directory(path, security);
+  }
+  std::wstring journal_leaf;
+  PackageState state;
+  {
+    // This isolated fixture seals a committed journal with the real objects'
+    // identities. Distinct-user DPAPI approval remains the installed test's job.
+    Phase("pinned-create-journal");
+    PackageTransaction transaction(spec, true);
+    state.generation = 1; state.desktop = 1; state.target_desktop = 1;
+    for (size_t i = 0; i < 2; ++i) {
+      Phase("pinned-capture-published-directory", i);
+      Chain parent(transaction.ParentPath(i), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
+      auto directory = transaction.Directory(parent.get(), spec.package);
+      state.published[i] = Id(directory.value); state.step[i] = 3;
+    }
+    Phase("pinned-write-journal");
+    PackageSave(transaction.journal.value, state);
+    journal_leaf = L"package-identity-" + transaction.suffix + L".journal";
+  }
+  PrivatePackageMode mode{};
+  Phase("pinned-query-before-snapshot");
+  Success(QueryPrivatePackageTransition(spec, &mode)); Check(mode == PrivatePackageMode::kDesktop);
+  {
+    Phase("pinned-open-snapshot-root");
+    Chain data(spec.data_root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
+    Phase("pinned-inventory");
+    const auto pinned = Inventory(data.get(), {}, false, {}, nullptr, true);
+    Check(!pinned.empty());
+    Phase("pinned-query-with-snapshot");
+    Success(QueryPrivatePackageTransition(spec, &mode)); Check(mode == PrivatePackageMode::kDesktop);
+    {
+      Phase("pinned-open-negative-journal");
+      PackageTransaction transaction(spec, false);
+      Phase("pinned-open-negative-parent");
+      Chain parent(transaction.ParentPath(0), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
+      Phase("pinned-refuse-mutating-open");
+      try { auto writer = transaction.Directory(parent.get(), spec.package); Check(false); }
+      catch (const Failure& failure) { Check(failure.code == ERROR_SHARING_VIOLATION); }
+      Phase("pinned-change-recorded-fileid");
+      auto wrong = state; wrong.published[0].FileId.Identifier[0] ^= 1;
+      PackageSave(transaction.journal.value, wrong);
+    }
+    Phase("pinned-reject-recorded-fileid");
+    Check(QueryPrivatePackageTransition(spec, &mode) == ERROR_NOT_SAME_OBJECT);
+  }
+  Phase("pinned-remove-journal");
+  Win(DeleteFileW((spec.journal_directory + L"\\" + journal_leaf).c_str()));
+  index = 0;
+  for (const auto& path : {ce + L"\\" + spec.package, de + L"\\0\\" + spec.package,
+                          ce, de + L"\\0", de, spec.data_root, spec.journal_directory, root}) {
+    Phase("pinned-remove-directory", ++index);
+    Win(RemoveDirectoryW(path.c_str()));
+  }
+}
 }
 int wmain() try {
   RestorePrivilege privilege; // Existing elevated CI privilege, restored on exit.
@@ -60,6 +129,7 @@ int wmain() try {
   const auto base = std::wstring(temporary) + L"gesher-portable-archive-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   auto root = Directory(base, security), source = Directory(base + L"\\source", security);
   {
+    Phase("consent-context");
     // The real consent-metadata operation needs to create/replace its child,
     // never delete the containing system directory. Retained readers must
     // continue to pin that directory against replacement during the operation.
@@ -80,6 +150,7 @@ int wmain() try {
     Win(RemoveDirectoryW((base + L"\\context").c_str()));
   }
   {
+    Phase("immutable-pin-controls");
     auto created = Directory(base + L"\\pin-contract", security); created.close();
     {
       Handle parent(Open(root.value, L"pin-contract", kPortableParentAccess, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
@@ -95,6 +166,7 @@ int wmain() try {
     }
     Check(RemoveDirectoryW((base + L"\\pin-contract").c_str()) != FALSE);
   }
+  Phase("synthetic-stores");
   auto system = Directory(base + L"\\source\\system", security);
   const std::vector<BYTE> payload{0, 1, 255, 17, 19};
   Put(source.value, L"ordinary", payload, security); Put(source.value, L"ordinary:named:$DATA", payload, security);
@@ -102,14 +174,37 @@ int wmain() try {
   Put(system.value, L"accounts.sealed", Protected("GAC2", payload), security); system.close();
   std::vector<BYTE> archive;
   {
-    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw);
+    Phase("private-identity-archive");
+    bool identity_requested = false;
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw,
+        [&](std::wstring_view, HANDLE*) {
+          identity_requested = true; return DWORD(ERROR_ACCESS_DENIED);
+        });
     std::array<std::byte, 137> buffer{};
     for (;;) { size_t count = 0; Success(encoder.Read(buffer, &count));
       if (!count) break;
       const auto* at = reinterpret_cast<const BYTE*>(buffer.data()); archive.insert(archive.end(), at, at + count);
     }
+    Check(!identity_requested); // Private GKP1/GAC2 success never tries another identity.
   }
   {
+    Phase("invalid-token-control");
+    // An actual impersonation failure must not be treated as a wrong-user
+    // DPAPI result or consult the authority's alternate-identity resolver.
+    bool identity_requested = false;
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), nullptr,
+        [&](std::wstring_view, HANDLE*) {
+          identity_requested = true; return DWORD(ERROR_ACCESS_DENIED);
+        });
+    std::array<std::byte, 137> buffer{}; DWORD status = ERROR_SUCCESS;
+    for (;;) {
+      size_t count = 0; status = encoder.Read(buffer, &count);
+      if (status != ERROR_SUCCESS || !count) break;
+    }
+    Check(status == ERROR_INVALID_HANDLE && !identity_requested);
+  }
+  {
+    Phase("archive-roundtrip");
     auto target = Directory(base + L"\\target", security);
     {
       PortableTreeSink decoder(target.value, raw, security);
@@ -126,18 +221,21 @@ int wmain() try {
     }
   }
   {
+    Phase("incomplete-control");
     auto target = Directory(base + L"\\incomplete", security); PortableTreeSink decoder(target.value, raw, security);
     Success(decoder.Feed({reinterpret_cast<const std::byte*>(archive.data()), archive.size() - 12}));
     bool rejected = false; try { decoder.Finish(); } catch (const Failure&) { rejected = true; }
     Check(rejected);
   }
   {
+    Phase("invalid-parent-control");
     auto target = Directory(base + L"\\invalid-parent", security); PortableTreeSink decoder(target.value, raw, security);
     auto corrupt = archive; const size_t second = 20 + static_cast<size_t>(ArchiveValue(archive, 16, 4));
     Check(second + 8 < corrupt.size()); std::fill_n(corrupt.data() + second + 4, 4, BYTE(255));
     Check(decoder.Feed({reinterpret_cast<const std::byte*>(corrupt.data()), corrupt.size()}) != ERROR_SUCCESS);
   }
   // This host fixture does not weaken the role check to exercise the public API.
+  Phase("public-role-control");
   std::unique_ptr<PortableDataKey> key;
   const char password[] = "synthetic fixture password";
   Check(CreatePortableDataKey({reinterpret_cast<const std::byte*>(password), sizeof(password) - 1}, &key) == ERROR_SUCCESS);
@@ -145,6 +243,8 @@ int wmain() try {
   // All paths above are exclusively-created children of this one owned temp
   // root. Remove known leaves only; never enumerate or delete another profile.
   source.close(); root.close();
+  PinnedPackageTransition(base, raw, security);
+  Phase("archive-cleanup");
   for (const auto* directory : {L"source", L"target", L"incomplete", L"invalid-parent"}) {
     const auto path = base + L"\\" + directory;
     for (const auto* leaf : {L"ordinary", L".gesher-keystore", L"system\\accounts.sealed"}) DeleteFileW((path + L"\\" + leaf).c_str());
@@ -153,4 +253,8 @@ int wmain() try {
   Check(RemoveDirectoryW(base.c_str()) != FALSE);
   std::printf("PASS: %d archive checks; real NTFS/DPAPI, byte fragmentation, incomplete/footer/parent refusal, SYS role boundary\n", checks);
   return 0;
-} catch (const Failure& failure) { std::fprintf(stderr, "Portable archive fixture failed: %lu\n", failure.code); return 1; }
+} catch (const Failure& failure) {
+  std::fprintf(stderr, "Portable archive fixture failed: %lu (phase=%s index=%zu checks=%d)\n",
+      failure.code, phase, phase_index, checks);
+  return 1;
+}

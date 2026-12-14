@@ -234,7 +234,7 @@ struct PortableProfile::State {
     else return ERROR_ACCESS_DENIED;
     const auto end = relative.find(L'\\', start); Need(end != relative.npos, ERROR_INVALID_NAME);
     const std::wstring package(relative.substr(start, end - start));
-    auto data = Data(FILE_LIST_DIRECTORY | READ_CONTROL);
+    auto data = Data(FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
     Handle system(gesher::usb_storage::Open(data.value, L"system", FILE_LIST_DIRECTORY | READ_CONTROL,
         FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
     data_security.Verify(system.value, true);

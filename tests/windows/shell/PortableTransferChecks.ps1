@@ -9,6 +9,7 @@ param([Parameter(Mandatory)][ValidateSet('Source','Target')][string] $Mode,
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . $PSScriptRoot/PrivateRuntimeLogs.ps1
+. $PSScriptRoot/../helpers/PortableTransferInventory.ps1
 if (-not ('PortablePasswordAutomation' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortablePasswordAutomation.cs')
 }
@@ -68,14 +69,17 @@ function Invoke-TransferApp([string[]] $Arguments, [string] $Name, [switch] $App
     }
 }
 function Assert-FixtureOnly {
+    param([switch] $AfterIsolationTransition,
+          [AllowNull()][AllowEmptyCollection()][string[]] $ExpectedRetiredDirectories)
     $entries = @(Get-Content -LiteralPath (Join-Path $data 'system/packages.list') | Where-Object { $_ -and -not $_.StartsWith('#') })
     if ($entries.Count -ne 1 -or ($entries[0] -split "`t")[0] -cne $package) {
         throw 'Refusing transfer: the fresh profile contains something other than the single synthetic fixture APK.'
     }
-    $apps = @(Get-ChildItem -LiteralPath (Join-Path $data 'data') -Directory -Force)
-    if ($apps.Count -ne 1 -or $apps[0].Name -cne $package) {
-        throw 'Refusing transfer: unexpected app userdata in the dedicated synthetic profile.'
+    $inventoryArguments = @{ DataDirectory=$data; AfterIsolationTransition=$AfterIsolationTransition.IsPresent }
+    if ($PSBoundParameters.ContainsKey('ExpectedRetiredDirectories')) {
+        $inventoryArguments.ExpectedDirectories = $ExpectedRetiredDirectories
     }
+    $script:retiredDirectories = @(Get-PortableTransferInventory @inventoryArguments)
     $listing = Invoke-TransferApp @('list') 'inspect-current-private-apk-path'
     if ($listing -notmatch "(?m)^package`tcom\.gesher\.portablefixture`t\d+\s*$") {
         throw 'The actual package service did not report the synthetic APK.'
@@ -119,7 +123,9 @@ $text = Get-Content -LiteralPath $appLog -Raw
 $expected = if ($Mode -eq 'Source') { 'SEED PASS: original AES/HMAC and account created through public Android APIs' }
     else { 'VERIFY PASS: original AES/HMAC, authorizations, account password/token/data' }
 if (-not $text.Contains($expected)) { throw "Actual Android $Mode key/account operations did not pass: $text" }
-$apkHash = Assert-FixtureOnly
+$apkHash = if ($Mode -eq 'Target') {
+    Assert-FixtureOnly -AfterIsolationTransition -ExpectedRetiredDirectories $source.RetiredDirectories
+} else { Assert-FixtureOnly }
 if ($Mode -eq 'Source' -and $apkHash -cne (Get-FileHash -LiteralPath $FixtureApk).Hash) { throw 'The private APK is not the synthetic fixture input.' }
 if ($Mode -eq 'Target' -and $apkHash -cne $source.FixtureApkSha256) { throw 'Import substituted another APK.' }
 if ($Mode -eq 'Source') {
@@ -133,6 +139,11 @@ if ($Mode -eq 'Source') {
     $text = Get-Content -LiteralPath $appLog -Raw
     if (-not $text.Contains('VERIFY PASS: original AES/HMAC, authorizations, account password/token/data')) {
         throw 'The actual source desktop identity lost the original keys or account.'
+    }
+    # Check again after the real transition: its scrubbed directory skeletons
+    # must contain no other data, and the exact observed paths bind the import.
+    if ((Assert-FixtureOnly -AfterIsolationTransition) -cne $apkHash) {
+        throw 'The synthetic fixture APK changed during its isolation transition.'
     }
 } else {
     $isolation = Invoke-TransferApp @('app-isolation', $package, 'status') 'require-local-isolation-approval'
@@ -159,6 +170,7 @@ if ($Mode -eq 'Source') {
     [ordered]@{ SourceCommit=$env:GITHUB_SHA; SourceJob=$env:GITHUB_JOB
         SourceOsBuild=[Environment]::OSVersion.Version.Build; FixtureApkSha256=$apkHash
         SnapshotSha256=(Get-FileHash -LiteralPath $snapshot).Hash
+        RetiredDirectories=@($script:retiredDirectories)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination 'source.json') -Encoding utf8NoBOM
 }
 Write-Host "PASS: actual $Mode portable Android AES/HMAC, key authorization and account password/token/data; encrypted shutdown committed."
