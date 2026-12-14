@@ -224,6 +224,17 @@ std::wstring GetDataDirectory(const std::wstring& here) {
   return Env(L"LOCALAPPDATA") + L"\\Gesher\\data";
 }
 
+// Installed and portable devices publish presentation in the desktop profile.
+// Older standalone profiles keep their shortcut record beside the app's data.
+std::wstring PackageShellDirectory(const std::wstring& data, const std::wstring& package) {
+  if (data.empty() || package.empty()) return std::wstring();
+  const std::wstring published = Directory(data.c_str()) + L"\\public-shell\\" + package;
+  if (IsFile(published + L"\\metadata.properties") || IsFile(published + L"\\shortcut.properties")) {
+    return published;
+  }
+  return data + L"\\data\\" + package + L"\\gesher-shell";
+}
+
 // A new empty file in the user's temp directory for the launcher's failure
 // (kErrorFileEnv), or empty.
 std::wstring NewErrorFile() {
@@ -514,13 +525,17 @@ bool SplashFor(const std::wstring& here, const std::vector<std::wstring>& args, 
   }
   if (!package.empty()) {
     splash->app_id = AppUserModelId(package);
-    const std::wstring shell = data + L"\\data\\" + package + L"\\gesher-shell";
-    std::string record;
-    if (ReadBytes(shell + L"\\shortcut.properties", &record)) {
-      std::wstring label = PropertiesValue(record, L"label");
-      if (!label.empty()) splash->label = label;
+    const std::wstring shell = PackageShellDirectory(data, package);
+    if (!shell.empty()) {
+      std::string record;
+      // Presentation exists even when the user disabled host shortcuts.
+      if (ReadBytes(shell + L"\\metadata.properties", &record) ||
+          ReadBytes(shell + L"\\shortcut.properties", &record)) {
+        std::wstring label = PropertiesValue(record, L"label");
+        if (!label.empty()) splash->label = label;
+      }
+      if (IsFile(shell + L"\\icon.ico")) splash->icon = shell + L"\\icon.ico";
     }
-    if (IsFile(shell + L"\\icon.ico")) splash->icon = shell + L"\\icon.ico";
   }
   if (splash->icon.empty() && !apk_icon.empty() && IsFile(apk_icon)) splash->icon = apk_icon;
   if (splash->icon.empty()) splash->icon = GesherIcon(here);
@@ -1497,7 +1512,7 @@ INT_PTR RunInstallDialog(InstallDialog* state, const wchar_t* title) {
 bool DesktopLinkRecorded(const std::wstring& data, const std::wstring& package) {
   if (data.empty() || package.empty()) return false;
   std::string record;
-  if (!ReadBytes(data + L"\\data\\" + package + L"\\gesher-shell\\shortcut.properties", &record)) {
+  if (!ReadBytes(PackageShellDirectory(data, package) + L"\\shortcut.properties", &record)) {
     return false;
   }
   const std::wstring link = PropertiesValue(record, L"desktop_link");

@@ -64,8 +64,11 @@ foreach ($line in [IO.File]::ReadAllLines((Join-Path $packageDir 'gesher.iss')))
         $fields[$key] = $value
     }
     if ($fields.ContainsKey('Languages') -and $fields.Languages -cne 'en') { continue }
-    if ($fields.ContainsKey('Flags') -and $fields.Flags -ceq 'dontcopy' -and
-        $fields.Source -ceq '{#BuildDir}\protected-runtime-setup.exe' -and -not $fields.ContainsKey('DestDir')) { continue }
+    # These exact Source/Flags pairs are extracted only by Setup. They have no
+    # portable destination; other dontcopy entries still require review.
+    if ($fields.Count -eq 2 -and $fields.ContainsKey('Source') -and
+        $fields.ContainsKey('Flags') -and $fields.Flags -ceq 'dontcopy' -and
+        $fields.Source -cin @('{#BuildDir}\protected-runtime-setup.exe', 'gesher-standalone-retirement.ps1')) { continue }
     if (-not $fields.ContainsKey('Source') -or -not $fields.ContainsKey('DestDir') -or
         $fields.DestDir -notmatch '^\{app\}(\\[^{}]*)?$') { throw "Unsupported installer file destination: $line" }
     $destination = $fields.DestDir.Substring(5).TrimStart('\').Replace('\', '/')

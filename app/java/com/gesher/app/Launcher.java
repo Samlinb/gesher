@@ -102,6 +102,9 @@ import java.util.Properties;
  *     start             start the device (if it is not running)
  *     shutdown          stop the device: its app processes, the system server,
  *                       servicemanager and binderd
+ *     shutdown-standalone
+ *                       (installer maintenance) retire an existing desktop runtime
+ *                       only when no independent standalone app is using its owner
  *     toast-activated   (run by COM) a click on an app's toast, given to the device
  *     apk-icon APK      (run by the .apk icon handler, gesher_shellext.dll) draw the APK's
  *                       app icon for Explorer without installing it (AppShell.apkIcon)
@@ -421,6 +424,10 @@ public final class Launcher {
             }
             case "sync-shortcuts": return syncShortcuts();
             case "shutdown": return shutdown();
+            case "shutdown-standalone": {
+                if (!rest.isEmpty() || sAttachedPrivateDevice) return usage();
+                return shutdownStandalone();
+            }
             case "toast-activated": return toastActivated();
             case "apk-icon": {
                 // Not on the device: the APK is read here, not installed.
@@ -1018,6 +1025,65 @@ public final class Launcher {
             Device.stateFile().delete();
             Device.readyFile().delete();
             log(text("device_stopped", name));
+            return 0;
+        } finally {
+            Zygote.unlock(lock);
+        }
+    }
+
+    private static boolean sameStandaloneState(Properties left, Properties right) {
+        if (!java.util.Objects.equals(left.getProperty(Device.STATE_DEVICE),
+                right.getProperty(Device.STATE_DEVICE))) return false;
+        for (String name : List.of(Device.SYSTEM_SERVER, Device.SERVICEMANAGER, Device.BINDERD)) {
+            if (Device.pid(left, name) != Device.pid(right, name)
+                    || Device.startTime(left, name) != Device.startTime(right, name)) return false;
+        }
+        return true;
+    }
+
+    /** Never starts a device or terminates a PID from a desktop-writable state file. */
+    private static int shutdownStandalone() throws Exception {
+        long lock = Zygote.lock(Device.lockName(), (int) (2 * READY_TIMEOUT_MS));
+        if (lock == 0) throw new IllegalStateException(text("cannot_lock", Device.lockName()));
+        try {
+            List<File> records = List.of(Device.stateFile(), Device.cohostOwnerFile());
+            Properties state = null;
+            for (File file : records) {
+                if (!file.exists()) continue;
+                Properties current = Device.read(file);
+                if (current == null) throw new IOException("Cannot read standalone runtime state: " + file);
+                String name = current.getProperty(Device.STATE_DEVICE);
+                if (name == null || name.isEmpty()) throw new IOException("Incomplete standalone runtime state: " + file);
+                for (String process : List.of(Device.SYSTEM_SERVER, Device.SERVICEMANAGER, Device.BINDERD)) {
+                    if (Device.pid(current, process) <= 0 || Device.startTime(current, process) <= 0) {
+                        throw new IOException("Missing standalone process identity: " + process + " in " + file);
+                    }
+                }
+                if (state != null && !sameStandaloneState(state, current)) {
+                    throw new IOException("Conflicting standalone runtime records; neither was stopped");
+                }
+                state = current;
+            }
+            if (state == null) {
+                log(text("no_device"));
+                return 0;
+            }
+            requireProtectedDevice(state);
+            for (String process : List.of(Device.SYSTEM_SERVER, Device.SERVICEMANAGER, Device.BINDERD)) {
+                long observed = Zygote.startTime(Device.pid(state, process));
+                if (observed <= 0 || observed != Device.startTime(state, process)) {
+                    throw new IllegalStateException("Cannot verify the standalone process lifetime: " + process);
+                }
+            }
+            // This authenticates the existing broker by its recorded process
+            // lifetime. Neither ensureDevice nor promotion belongs in maintenance.
+            use(state);
+            com.gesher.server.CohostOwnerService.retire();
+            // StartTime returns zero for inaccessible as well as exited processes.
+            // The installer retains the exact Windows process objects before this
+            // request and waits on them afterward. Do not claim exit or erase its
+            // evidence here merely because a later process query fails.
+            System.out.println("standalone-retirement\taccepted\t" + state.getProperty(Device.STATE_DEVICE));
             return 0;
         } finally {
             Zygote.unlock(lock);

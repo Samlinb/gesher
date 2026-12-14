@@ -47,6 +47,7 @@
 #   gesher-app cameras rear CAMERA_ID  record a physically rear-mounted Windows camera
 #   gesher-app cameras reset           clear the mounting choice (front cameras)
 #   gesher-app shutdown                stop the device
+#   gesher-app shutdown-standalone     retire an idle standalone policy owner before an update
 #   gesher-app toast-activated         (COM runs it: Gesher's toast activator) a click
 #                                      on an app's toast, given to the device (ADR 0051)
 #   gesher-app apk-icon my.apk         (the .apk icon handler runs it) draw my.apk's app
@@ -132,7 +133,7 @@ $root = Set-GesherProfileEnvironment $here
 # The optional addon installer records an explicit per-profile choice. An explicit
 # environment value (including 0) takes precedence for a single invocation.
 $enableMicrogForProfile = -not $env:GESHER_MICROG_SPOOF -and (Test-Path (Join-Path $root 'microg.enabled'))
-$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'launch', 'protected-launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'app-isolation', 'special-access', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
+$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'shutdown-standalone', 'launch', 'protected-launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'app-isolation', 'special-access', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
 if ($Arguments.Count -eq 0) {
   Write-Host ((Get-GesherText 'usage') + 'gesher-app APK [--window | --hidden-window | --headless [--keep-task]] [--activity CLASS] [--ez KEY true|false]... [--proxy host:port|direct|windows] [--detach | --wait | --single-process | --system-server]')
   Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | accounts [list | remove TYPE NAME] | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
@@ -148,6 +149,20 @@ $rest = @($Arguments | Select-Object -Skip 1)
 if ($command -eq 'protected-launch' -and $rest.Count -ne 1) {
   Write-Host ((Get-GesherText 'usage') + 'gesher-app protected-launch APK')
   exit 2
+}
+if ($command -eq 'shutdown-standalone') {
+  if ($rest.Count -ne 0) {
+    Write-Host ((Get-GesherText 'usage') + 'gesher-app shutdown-standalone')
+    exit 2
+  }
+  # This maintenance command never creates an owner or starts a VM when the
+  # selected desktop profile has no standalone state. Existing records must
+  # reach the protected Java operator, including malformed or stale records.
+  if (-not (Test-Path -LiteralPath (Join-Path $root 'data/system/gesher-cohost-owner')) -and
+      -not (Test-Path -LiteralPath (Join-Path $root 'data/system/gesher-device'))) {
+    Write-Host 'gesher-app: no standalone policy owner'
+    exit 0
+  }
 }
 
 if ($command -in 'control-panel', 'settings', 'dashboard', 'gui') {

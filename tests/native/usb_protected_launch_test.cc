@@ -3925,6 +3925,304 @@ DWORD Guest(const wchar_t* profile) {
   }
   return written == 3 ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
+DWORD AdminIdentityRetirementProbe() {
+  DWORD result = ERROR_SUCCESS, cleanup = ERROR_SUCCESS;
+  const char* failed_stage = "complete";
+  Service manager, service;
+  Handle caller, observed_process;
+  std::wstring directory, image;
+  bool own_directory = false, installed = false, restore_debug = false;
+  bool holder_started = false, holder_exit_verified = false;
+  bool production_service_absent = false, retained_windows_profile = false;
+  TOKEN_PRIVILEGES previous_debug{};
+  std::vector<BYTE> original_privileges;
+  const auto query = [](SC_HANDLE value, SERVICE_STATUS_PROCESS* state) {
+    DWORD bytes = 0;
+    return QueryServiceStatusEx(value, SC_STATUS_PROCESS_INFO,
+        reinterpret_cast<BYTE*>(state), sizeof(*state), &bytes) ? ERROR_SUCCESS : GetLastError();
+  };
+  const auto report = [](const char* phase, DWORD error, const SERVICE_STATUS_PROCESS& state) {
+    std::printf("Admin identity retirement: phase=%s query=%lu state=%lu pid=%lu service_win32=%lu service_specific=%lu\n",
+        phase, error, state.dwCurrentState, state.dwProcessId,
+        state.dwWin32ExitCode, state.dwServiceSpecificExitCode);
+  };
+  const auto record_cleanup = [&cleanup](DWORD error, const char* stage) {
+    if (error != ERROR_SUCCESS) {
+      std::fprintf(stderr, "Admin identity retirement: cleanup_stage=%s win32=%lu\n", stage, error);
+      if (cleanup == ERROR_SUCCESS) cleanup = error;
+    }
+  };
+  try {
+    HANDLE raw = nullptr;
+    Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE, &raw),
+        "admin-probe-caller-token");
+    caller.reset(raw);
+    const auto user = User(caller.get());
+    Require(!IsWellKnownSid(const_cast<BYTE*>(user.data()), WinLocalSystemSid),
+        "admin-probe-reject-system", ERROR_ACCESS_DENIED);
+    TOKEN_ELEVATION elevation{};
+    DWORD bytes = 0;
+    Require(GetTokenInformation(caller.get(), TokenElevation, &elevation, sizeof(elevation), &bytes) &&
+        elevation.TokenIsElevated, "admin-probe-require-elevation", ERROR_ELEVATION_REQUIRED);
+    BYTE administrators[SECURITY_MAX_SID_SIZE]{};
+    DWORD sid_bytes = sizeof(administrators);
+    BOOL admin = FALSE;
+    Require(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &sid_bytes) &&
+        CheckTokenMembership(nullptr, administrators, &admin) && admin,
+        "admin-probe-require-administrator", ERROR_ELEVATION_REQUIRED);
+    raw = nullptr;
+    const BOOL impersonating = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD thread_error = impersonating ? ERROR_SUCCESS : GetLastError();
+    const Handle thread_token(raw);
+    Require(!impersonating && thread_error == ERROR_NO_TOKEN,
+        "admin-probe-reject-impersonation", ERROR_ACCESS_DENIED);
+    AbsentRuntimeService();
+    PWSTR program_files = nullptr;
+    const HRESULT root = SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr, &program_files);
+    Require(root == S_OK && program_files, "admin-probe-program-files", HRESULT_CODE(root));
+    directory = std::wstring(program_files) + L"\\Gesher identity-retirement-test-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    CoTaskMemFree(program_files);
+    PrivateDirectory(directory);
+    own_directory = true;
+    image = directory + L"\\probe.exe";
+    const auto binary = Read(Image(), 64 * 1024 * 1024);
+    WriteNew(image, binary.data(), static_cast<DWORD>(binary.size()));
+    Check(storage::InstallRuntimeIdentityService(image), "admin-probe-install-identity");
+    installed = true;
+    manager.reset(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    Require(!!manager, "admin-probe-open-scm");
+    service.reset(OpenServiceW(manager.get(), storage::kRuntimeIdentityService,
+        SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE));
+    Require(!!service, "admin-probe-retain-owned-service");
+    auto sid = RuntimeSid();
+    AbsentRuntimeProfile(sid.data());
+    WriteNew(directory + L"\\profile.sid", sid.data(), static_cast<DWORD>(sid.size()));
+    Check(container::Grant(directory, sid.data(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true),
+        "admin-probe-identity-directory-read");
+    Check(container::Grant(image, sid.data(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false),
+        "admin-probe-identity-image-read");
+    Require(StartServiceW(service.get(), 0, nullptr), "admin-probe-start-identity");
+    holder_started = true;
+    const ULONGLONG deadline = GetTickCount64() + 15000;
+    SERVICE_STATUS_PROCESS state{};
+    for (;;) {
+      Check(query(service.get(), &state), "admin-probe-query-start");
+      if (state.dwCurrentState == SERVICE_RUNNING) break;
+      Require(state.dwCurrentState != SERVICE_STOPPED, "admin-probe-service-start-failed",
+          state.dwWin32ExitCode ? state.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE);
+      Require(GetTickCount64() < deadline, "admin-probe-start-timeout", ERROR_TIMEOUT);
+      Sleep(25);
+    }
+    Require(state.dwProcessId && state.dwServiceType == SERVICE_WIN32_OWN_PROCESS,
+        "admin-probe-running-identity", ERROR_INVALID_DATA);
+    report("before-uninstall", ERROR_SUCCESS, state);
+    original_privileges = CaptureAuthorityPrivilegeBytes(caller.get());
+    TOKEN_PRIVILEGES disabled{};
+    disabled.PrivilegeCount = 1;
+    Require(LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &disabled.Privileges[0].Luid),
+        "admin-probe-debug-luid");
+    const auto debug_attributes = [&disabled](const std::vector<BYTE>& snapshot) -> DWORD {
+      const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(snapshot.data());
+      for (DWORD i = 0; i < privileges->PrivilegeCount; ++i) {
+        const auto& privilege = privileges->Privileges[i];
+        if (privilege.Luid.LowPart == disabled.Privileges[0].Luid.LowPart &&
+            privilege.Luid.HighPart == disabled.Privileges[0].Luid.HighPart) return privilege.Attributes;
+      }
+      return MAXDWORD;
+    };
+    const DWORD incoming_debug = debug_attributes(original_privileges);
+    Require(incoming_debug != MAXDWORD, "admin-probe-debug-not-assigned", ERROR_NOT_ALL_ASSIGNED);
+    SetLastError(ERROR_SUCCESS);
+    const BOOL adjusted = AdjustTokenPrivileges(caller.get(), FALSE, &disabled,
+        sizeof(previous_debug), &previous_debug, &bytes);
+    const DWORD adjusted_error = GetLastError();
+    restore_debug = adjusted != FALSE;
+    Require(adjusted && adjusted_error == ERROR_SUCCESS && bytes <= sizeof(previous_debug) &&
+        previous_debug.PrivilegeCount <= 1, "admin-probe-disable-debug",
+        adjusted_error ? adjusted_error : ERROR_INVALID_DATA);
+    const auto measured_privileges = CaptureAuthorityPrivilegeBytes(caller.get());
+    const DWORD measured_debug = debug_attributes(measured_privileges);
+    Require(measured_debug != MAXDWORD && !(measured_debug & SE_PRIVILEGE_ENABLED),
+        "admin-probe-debug-disabled", ERROR_INVALID_DATA);
+    std::printf("Admin identity retirement: caller=%ls elevated=%lu debug_incoming=0x%lx debug_measured=0x%lx\n",
+        SidText(const_cast<BYTE*>(user.data())).c_str(), elevation.TokenIsElevated, incoming_debug, measured_debug);
+    constexpr DWORD process_access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    {
+      const Handle ordinary_pin(OpenProcess(process_access, FALSE, state.dwProcessId));
+      const DWORD pin_error = ordinary_pin ? ERROR_SUCCESS : GetLastError();
+      std::printf("Admin identity retirement: preflight_process_access=0x%lx win32=%lu\n", process_access, pin_error);
+    }
+    // Independently retain this exact process for exit verification and cleanup.
+    // This observation token is discarded before the measured production call.
+    {
+      raw = nullptr;
+      Require(DuplicateTokenEx(caller.get(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+          nullptr, SecurityImpersonation, TokenImpersonation, &raw), "admin-probe-observer-token");
+      const Handle observer(raw);
+      TOKEN_PRIVILEGES enabled = disabled;
+      enabled.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+      SetLastError(ERROR_SUCCESS);
+      Require(AdjustTokenPrivileges(observer.get(), FALSE, &enabled, 0, nullptr, nullptr) &&
+          GetLastError() == ERROR_SUCCESS, "admin-probe-observer-privilege");
+      Require(SetThreadToken(nullptr, observer.get()), "admin-probe-bind-observer");
+      const HANDLE opened = OpenProcess(process_access, FALSE, state.dwProcessId);
+      const DWORD opened_error = opened ? ERROR_SUCCESS : GetLastError();
+      if (!RevertToSelf()) std::abort();
+      observed_process.reset(opened);
+      std::printf("Admin identity retirement: observer_process_access=0x%lx win32=%lu\n", process_access, opened_error);
+      Check(opened_error, "admin-probe-observe-exact-process");
+    }
+    wchar_t actual_image[32768]{};
+    DWORD actual_size = static_cast<DWORD>(std::size(actual_image));
+    Require(QueryFullProcessImageNameW(observed_process.get(), 0, actual_image, &actual_size) &&
+        CompareStringOrdinal(actual_image, static_cast<int>(actual_size), image.c_str(),
+            static_cast<int>(image.size()), TRUE) == CSTR_EQUAL,
+        "admin-probe-observed-image", ERROR_ACCESS_DENIED);
+    FILETIME birth{}, exited{}, kernel{}, user_time{};
+    Require(GetProcessTimes(observed_process.get(), &birth, &exited, &kernel, &user_time) &&
+        (birth.dwLowDateTime || birth.dwHighDateTime), "admin-probe-observed-birth", ERROR_INVALID_DATA);
+    SERVICE_STATUS_PROCESS pinned{};
+    Check(query(service.get(), &pinned), "admin-probe-recheck-observed-service");
+    Require(pinned.dwCurrentState == SERVICE_RUNNING && pinned.dwProcessId == state.dwProcessId &&
+        WaitForSingleObject(observed_process.get(), 0) == WAIT_TIMEOUT,
+        "admin-probe-observed-live-identity", ERROR_PROCESS_ABORTED);
+    Require(CaptureAuthorityPrivilegeBytes(caller.get()) == measured_privileges,
+        "admin-probe-observer-preserved-privileges", ERROR_INVALID_DATA);
+    raw = nullptr;
+    const BOOL observer_bound = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD observer_context_error = observer_bound ? ERROR_SUCCESS : GetLastError();
+    const Handle observer_context(raw);
+    Require(!observer_bound && observer_context_error == ERROR_NO_TOKEN,
+        "admin-probe-observer-preserved-context", ERROR_ACCESS_DENIED);
+    result = storage::UninstallRuntimeIdentityService(image);
+    std::printf("Admin identity retirement: production_uninstall_win32=%lu\n", result);
+    state = {};
+    const DWORD after_query = query(service.get(), &state);
+    report("after-uninstall", after_query, state);
+    Require(CaptureAuthorityPrivilegeBytes(caller.get()) == measured_privileges,
+        "admin-probe-production-preserved-privileges", ERROR_INVALID_DATA);
+    raw = nullptr;
+    const BOOL after_impersonating = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD after_thread_error = after_impersonating ? ERROR_SUCCESS : GetLastError();
+    const Handle after_thread_token(raw);
+    Require(!after_impersonating && after_thread_error == ERROR_NO_TOKEN,
+        "admin-probe-production-preserved-context", ERROR_ACCESS_DENIED);
+    Check(result, "admin-probe-production-uninstall");
+    Check(after_query, "admin-probe-query-retired-service");
+    Require(state.dwCurrentState == SERVICE_STOPPED, "admin-probe-production-left-running", ERROR_BUSY);
+    holder_exit_verified = WaitForSingleObject(observed_process.get(), 0) == WAIT_OBJECT_0;
+    Require(holder_exit_verified, "admin-probe-production-left-process", ERROR_PROCESS_ABORTED);
+    // DeleteService cannot remove the registration until our observer releases
+    // its own SCM handle. Prove true absence before any failure cleanup runs.
+    service.reset();
+    const ULONGLONG removal_deadline = GetTickCount64() + 5000;
+    for (;;) {
+      Service remaining(OpenServiceW(manager.get(), storage::kRuntimeIdentityService, SERVICE_QUERY_STATUS));
+      const DWORD remaining_error = remaining ? ERROR_SUCCESS : GetLastError();
+      if (!remaining && remaining_error == ERROR_SERVICE_DOES_NOT_EXIST) {
+        production_service_absent = true;
+        break;
+      }
+      Require(remaining || remaining_error == ERROR_SERVICE_MARKED_FOR_DELETE,
+          "admin-probe-query-service-removal", remaining_error);
+      Require(GetTickCount64() < removal_deadline, "admin-probe-production-left-registration",
+          remaining_error ? remaining_error : ERROR_ALREADY_EXISTS);
+      remaining.reset();
+      Sleep(25);
+    }
+    std::puts("Admin identity retirement: production_service_absent=1");
+  } catch (const Failure& failure) {
+    if (result == ERROR_SUCCESS) result = failure.status;
+    failed_stage = failure.stage;
+  } catch (...) { if (result == ERROR_SUCCESS) result = ERROR_NOT_ENOUGH_MEMORY; failed_stage = "allocation"; }
+  // Restore the control before cleanup, even when the measured production call
+  // failed. Cleanup can never turn that result into a passing regression.
+  if (restore_debug) {
+    SetLastError(ERROR_SUCCESS);
+    const BOOL restored = AdjustTokenPrivileges(caller.get(), FALSE, &previous_debug, 0, nullptr, nullptr);
+    const DWORD error = GetLastError();
+    record_cleanup(restored && error == ERROR_SUCCESS ? ERROR_SUCCESS : error ? error : ERROR_GEN_FAILURE,
+        "restore-debug-control");
+    try {
+      Require(CaptureAuthorityPrivilegeBytes(caller.get()) == original_privileges,
+          "admin-probe-original-privileges", ERROR_INVALID_DATA);
+      std::puts("Admin identity retirement: original_privileges_restored=1");
+    } catch (const Failure& failure) { record_cleanup(failure.status, failure.stage); }
+    catch (...) { record_cleanup(ERROR_NOT_ENOUGH_MEMORY, "verify-restored-privileges"); }
+  }
+  if (installed && !service && !production_service_absent) {
+    // The measured failure is already recorded. Revalidate our unique image
+    // through production cleanup; its result cannot satisfy the assertion above.
+    record_cleanup(storage::UninstallRuntimeIdentityService(image), "retire-owned-service-after-failure");
+  }
+  if (service) {
+    SERVICE_STATUS_PROCESS state{};
+    DWORD status = query(service.get(), &state);
+    if (status == ERROR_SUCCESS && state.dwCurrentState != SERVICE_STOPPED) {
+      SERVICE_STATUS stopping{};
+      if (state.dwCurrentState != SERVICE_STOP_PENDING &&
+          !ControlService(service.get(), SERVICE_CONTROL_STOP, &stopping) &&
+          GetLastError() != ERROR_SERVICE_NOT_ACTIVE) status = GetLastError();
+      const ULONGLONG deadline = GetTickCount64() + 15000;
+      while (status == ERROR_SUCCESS && state.dwCurrentState != SERVICE_STOPPED) {
+        if (GetTickCount64() >= deadline) { status = ERROR_TIMEOUT; break; }
+        Sleep(25);
+        status = query(service.get(), &state);
+      }
+    }
+    report("owned-cleanup", status, state);
+    record_cleanup(status, "stop-owned-identity-service");
+    if (status == ERROR_SUCCESS && observed_process && !holder_exit_verified) {
+      const DWORD waited = WaitForSingleObject(observed_process.get(), 5000);
+      holder_exit_verified = waited == WAIT_OBJECT_0;
+      if (!holder_exit_verified) record_cleanup(waited == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT,
+          "join-owned-identity-process");
+    }
+    if (status == ERROR_SUCCESS && !DeleteService(service.get()) && GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE)
+      record_cleanup(GetLastError(), "delete-owned-identity-service");
+    service.reset();
+  }
+  observed_process.reset();
+  bool absent = !installed;
+  if (installed) {
+    try { AbsentRuntimeService(); absent = true; }
+    catch (const Failure& failure) { record_cleanup(failure.status, failure.stage); }
+    catch (...) { record_cleanup(ERROR_NOT_ENOUGH_MEMORY, "verify-retired-service"); }
+  }
+  if (holder_started && !holder_exit_verified) {
+    record_cleanup(ERROR_PROCESS_ABORTED, "unverified-identity-process-exit");
+    std::printf("Admin identity retirement: retained_unverified_process=1 protected_artifacts=%ls\n", directory.c_str());
+  }
+  if (own_directory && absent && cleanup == ERROR_SUCCESS) {
+    ProfileDeletionEvidence observed;
+    const DWORD removed = DeleteOwnedProfile(directory, &observed);
+    // This probe never loads the profile itself. As in the existing SCM-only
+    // control, Windows can retain its own profile reference after process exit.
+    retained_windows_profile = result == ERROR_SUCCESS && production_service_absent && holder_exit_verified &&
+        observed.attempts != 0 && removed == observed.api_status &&
+        (removed == ERROR_SHARING_VIOLATION || removed == ERROR_LOCK_VIOLATION);
+    std::printf("Admin identity retirement: profile_delete_attempts=%lu api=%lu hive=%lu\n",
+        observed.attempts, observed.api_status, observed.hive_status);
+    if (removed == ERROR_SUCCESS) {
+      if (!DeleteFileW(image.c_str())) record_cleanup(GetLastError(), "remove-owned-probe-image");
+      if (!RemoveDirectoryW(directory.c_str())) record_cleanup(GetLastError(), "remove-owned-probe-directory");
+    } else {
+      if (!retained_windows_profile) record_cleanup(removed, "remove-owned-identity-profile");
+      std::printf("Admin identity retirement: retained_profile_win32=%lu protected_artifacts=%ls\n",
+          removed, directory.c_str());
+    }
+  }
+  std::printf("Admin identity retirement: result=%lu stage=%s cleanup=%lu\n", result, failed_stage, cleanup);
+  if (result == ERROR_SUCCESS) result = cleanup;
+  if (result == ERROR_SUCCESS) {
+    std::puts("PASS: elevated non-SYSTEM installer retired the actual live SCM identity with SeDebug disabled and restored its privilege state");
+    if (retained_windows_profile)
+      std::puts("LIMITATION: Windows retained the owned service profile after verified process exit and service removal; its sharing/lock error and protected ownership artifacts remain.");
+  }
+  return result;
+}
+
 DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
   DWORD result = ERROR_SUCCESS;
   Service service;
@@ -4348,6 +4646,8 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--admin-identity-retirement-probe")
+    return static_cast<int>(AdminIdentityRetirementProbe());
   if (argc == 4 && std::wstring_view(argv[1]) == L"--pipe-gate-pair") {
     try { return static_cast<int>(PipeGatePairChild(argv[2], argv[3])); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }

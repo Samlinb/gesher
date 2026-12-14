@@ -68,6 +68,7 @@ Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"; InfoBeforeFile: "secu
 ; Every installed app uses the protected machine runtime. The separate signed
 ; elevation boundary retains its Program Files ACL and stable service profile.
 Source: "{#BuildDir}\protected-runtime-setup.exe"; Flags: dontcopy
+Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy
 Source: "{#BuildDir}\protected-runtime-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\gesher-media-host.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -642,10 +643,29 @@ begin
   end;
 end;
 
-// An update replaces files a running Gesher device uses: it is stopped first.
+// Match the installed launcher's explicit profile and portable-marker rules.
+// No profile is created or inspected recursively during this preflight.
+function LauncherProfile(): String;
+begin
+  Result := GetEnv('GESHER_PROFILE');
+  if Result <> '' then
+    Result := ExpandFileName(Result)
+  else if FileExists(PortableRoot() + '\portable.marker') then
+    Result := PortableRoot() + '\Data'
+  else
+  begin
+    Result := GetEnv('LOCALAPPDATA');
+    if Result = '' then
+      Result := GetEnv('USERPROFILE') + '\AppData\Local';
+    Result := ExpandFileName(Result + '\Gesher');
+  end;
+end;
+
+// An update replaces files used by the private device and any standalone
+// policy owner. Both must retire before the machine runtime or files change.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher, RuntimeLog: String;
+  Launcher, Profile, RuntimeLog: String;
   RuntimeLines: TArrayOfString;
   Code, I, FirstLine: Integer;
   RuntimeInstalled: Boolean;
@@ -663,9 +683,29 @@ begin
   end;
   Launcher := ExpandConstant('{app}\gesher-app.cmd');
   if FileExists(Launcher) then
+  begin
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
-  MoveShellExtAside();
+    Profile := LauncherProfile();
+    // The candidate observer is independent of the previous launcher version.
+    // It skips definitely stale records, retains every exact live generation,
+    // asks the installed authenticated owner to retire, and waits those same
+    // process objects. It never kills a PID or changes a process's permissions.
+    ExtractTemporaryFile('gesher-standalone-retirement.ps1');
+    Code := -1;
+    if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+        ExpandConstant('{tmp}\gesher-standalone-retirement.ps1') +
+        '" -ProfileDirectory "' + Profile + '" -LauncherPath "' + Launcher + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, Code, nil) or (Code <> 0) then
+    begin
+      Result := 'Gesher could not retire the standalone policy owner (Windows/launcher error ' +
+        IntToStr(Code) + '). Close applications started with --single-process and retry. ' +
+        'If the installed version does not support standalone shutdown, wait for its idle owner to exit. ' +
+        'The machine runtime and installed files have not been changed.';
+      Exit;
+    end;
+  end;
   if not IsPortableInstall() then
   begin
     ExtractTemporaryFile('protected-runtime-setup.exe');
@@ -690,6 +730,7 @@ begin
       Exit;
     end;
   end;
+  MoveShellExtAside();
   Result := '';
 end;
 
@@ -856,28 +897,24 @@ begin
   Result := J > Length(S);
 end;
 
-// The desktop shortcuts the user asked for when installing apps (gesher-app install
-// --desktop-shortcut, com.gesher.app.shell.AppShell) go with Gesher: a .lnk directly
-// in the user's Desktop folder that a package's gesher-shell\shortcut.properties
-// records with a matching desktop_link_receipt. Run before [UninstallDelete]
-// removes {localappdata}\Gesher.
-procedure RemoveDesktopLinks();
+// Collect the same identity receipts from the published desktop profile and
+// older standalone app-data layouts. Neither layout authorizes a path by itself.
+procedure ReadDesktopLinkRecords(Data, RecordPath: String; var Links, Receipts: TArrayOfString);
 var
-  Data, Desktop, Link, Receipt, Launcher: String;
-  Lines, Links, Receipts: TArrayOfString;
+  Link, Receipt: String;
+  Lines: TArrayOfString;
   Find: TFindRec;
-  I, J, Count, Code: Integer;
+  I, J, Count: Integer;
   Valid: Boolean;
 begin
-  Data := ExpandConstant('{localappdata}\Gesher\data\data');
-  Count := 0;
+  Count := GetArrayLength(Links);
   if FindFirst(Data + '\*', Find) then
   begin
     try
       repeat
         if ((Find.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
            (Find.Name <> '.') and (Find.Name <> '..') and
-           LoadStringsFromFile(Data + '\' + Find.Name + '\gesher-shell\shortcut.properties', Lines) then
+           LoadStringsFromFile(Data + '\' + Find.Name + '\' + RecordPath, Lines) then
         begin
           Link := '';
           Receipt := '';
@@ -905,6 +942,23 @@ begin
       FindClose(Find);
     end;
   end;
+end;
+
+// The desktop shortcuts the user asked for when installing apps go with Gesher:
+// a .lnk directly in this user's Desktop with its matching recorded identity.
+// Run before [UninstallDelete] removes {localappdata}\Gesher.
+procedure RemoveDesktopLinks();
+var
+  Desktop, Launcher: String;
+  Links, Receipts: TArrayOfString;
+  Find: TFindRec;
+  I, Count, Code: Integer;
+begin
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\public-shell'),
+    'shortcut.properties', Links, Receipts);
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\data\data'),
+    'gesher-shell\shortcut.properties', Links, Receipts);
+  Count := GetArrayLength(Links);
   if Count = 0 then Exit;
   Desktop := ExpandConstant('{userdesktop}');
   Launcher := ExpandConstant('{app}\gesher-launch.exe');

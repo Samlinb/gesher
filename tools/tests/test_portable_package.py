@@ -46,9 +46,9 @@ class PortablePackageTests(unittest.TestCase):
         # This is deliberately outside the installer's production manifest.
         (self.build / 'unshipped-test-fixture.jar').write_bytes(b'never ship this')
 
-    def package(self, *extra, success=True, version=VERSION):
+    def package(self, *extra, success=True, version=VERSION, script=None):
         result = subprocess.run(
-            [SHELL, '-NoProfile', '-File', str(ROOT / 'tools/package/package-portable.ps1'),
+            [SHELL, '-NoProfile', '-File', str(script or ROOT / 'tools/package/package-portable.ps1'),
              '-BuildDir', str(self.build), '-OutDir', str(self.out), '-Version', version, *extra],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         if success:
@@ -81,10 +81,30 @@ class PortablePackageTests(unittest.TestCase):
                          'App/webview-auth-extension/manifest.json', 'App/webview-auth-extension/worker.js'):
                 self.assertIn(prefix + name, names)
             self.assertNotIn(prefix + 'App/unshipped-test-fixture.jar', names)
+            self.assertNotIn(prefix + 'App/gesher-standalone-retirement.ps1', names)
             self.assertEqual(z.read(prefix + 'Gesher.exe'), (self.build / 'gesher-launch.exe').read_bytes())
             self.assertEqual(z.read(prefix + 'App/gesher-launch.exe'), (self.build / 'gesher-launch.exe').read_bytes())
             self.assertIn(b'Version=0.9.1', z.read(prefix + 'App/gesher-version.ini'))
         self.assertFalse(any(p.name.startswith('.portable-') for p in self.out.iterdir()))
+
+    def test_only_exact_installer_payloads_may_omit_destination(self):
+        isolated = self.root / 'isolated package'
+        isolated.mkdir()
+        script = isolated / 'package-portable.ps1'
+        shutil.copy2(ROOT / 'tools/package/package-portable.ps1', script)
+        cases = (
+            ('Source: "unknown-setup-helper.ps1"; Flags: dontcopy', 'destination'),
+            ('Source: "Gesher-standalone-retirement.ps1"; Flags: dontcopy', 'destination'),
+            ('Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy ignoreversion', 'destination'),
+            ('Source: "gesher-standalone-retirement.ps1"; DestName: "other.ps1"; Flags: dontcopy', 'destination'),
+            ('Source: "gesher-standalone-retirement.ps1"; DestDir: "{app}"; Flags: dontcopy', 'flags'),
+        )
+        for entry, refusal in cases:
+            with self.subTest(entry=entry):
+                (isolated / 'gesher.iss').write_text('[Files]\n' + entry + '\n')
+                output = self.package(script=script, success=False)
+                self.assertIn('Unsupported installer file ' + refusal, output)
+                self.assertFalse((self.out / NAME).exists())
 
     def test_missing_required_runtime_never_reports_success(self):
         (self.build / 'libgesher_account_crypto.so').unlink()

@@ -373,12 +373,13 @@ public final class SystemServer {
             startBinderThreads(TAG, 31);
             DeviceControl.writeReady(Device.cohostOwnerReadyFile());
             while (!cohostControl.awaitPromotion()) {
-                if (idleTimeoutS > 0
+                if (cohostControl.retirementRequested() || (idleTimeoutS > 0
                         && SystemClock.uptimeMillis() - cohostControl.lastUse() >= idleTimeoutS * 1000
-                        && cohostControl.closeIfIdle()) {
+                        && cohostControl.closeIfIdle())) {
                     return;
                 }
             }
+            if (cohostControl.retirementRequested()) return;
             preparePackageStorage(committed, packages);
         }
 
@@ -710,6 +711,12 @@ public final class SystemServer {
             if (notifications != null) notifications.startActivator();
             log("the Gesher device is ready (idle timeout "
                     + (mIdleTimeoutMs > 0 ? (mIdleTimeoutMs / 1000) + " s" : "none") + ")");
+            if (mCohostControl != null) mCohostControl.setRetire(this::retireStandalone);
+        }
+
+        private synchronized void retireStandalone() {
+            if (mParked) closeParkedOwner();
+            else shutdown("the installer is retiring the standalone runtime");
         }
 
         private synchronized void closeParkedOwner() {
@@ -735,6 +742,9 @@ public final class SystemServer {
             mParked = true;
             java.nio.file.Files.deleteIfExists(Device.readyFile().toPath());
             java.nio.file.Files.delete(Device.stateFile().toPath());
+            // Retirement can arrive while ordinary shutdown is finishing its
+            // park operation. Consume it here as well as in the ready callback.
+            if (mCohostControl.retirementRequested()) retireStandalone();
         }
 
         @Override

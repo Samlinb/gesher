@@ -37,6 +37,14 @@ using System.IO;
 using System.Text;
 public static class StandInVm {
     public static int Main(string[] args) {
+        var retirementRelease = Environment.GetEnvironmentVariable("GESHER_TEST_RETIREMENT_RELEASE");
+        if (!string.IsNullOrEmpty(retirementRelease)) {
+            while (!File.Exists(retirementRelease)) System.Threading.Thread.Sleep(25);
+            // The accepted command deletes its record before this owned worker
+            // exits. Only a retained process handle can prove completion.
+            System.Threading.Thread.Sleep(1200);
+            return 0;
+        }
         var probe = Environment.GetEnvironmentVariable("GESHER_TEST_PROBE");
         var sb = new StringBuilder();
         foreach (var a in args) sb.Append("arg=").Append(a).Append('\n');
@@ -132,7 +140,7 @@ try {
     $apk = Join-Path $work 'app one.apk'
     [IO.File]::WriteAllText($apk, 'apk')
     foreach ($command in $commands) {
-        if ($command -in 'cameras', 'apk-info' -or $privateCommands -contains $command) { continue }
+        if ($command -in 'cameras', 'apk-info', 'shutdown-standalone' -or $privateCommands -contains $command) { continue }
         $arguments = if ($command -in 'install', 'apk-icon', 'protected-launch') { @($command, $apk) } else { @($command, 'com.example', 'x y') }
         $r = Invoke-NativeApp $exe $arguments
         $main = Get-MainClassArguments $r
@@ -176,11 +184,71 @@ try {
         }
     } finally { Remove-Item -LiteralPath $device }
     $owner = Join-Path $profileDir 'data/system/gesher-cohost-owner'
+    $r = Invoke-NativeApp $exe @('shutdown-standalone') 17
+    Assert-NativeApp ($r.Code -eq 0 -and $r.Args.Count -eq 0 -and -not (Test-Path -LiteralPath $owner)) 'standalone shutdown without state starts no VM or owner'
+    $r = Invoke-NativeApp $exe @('shutdown-standalone', 'unexpected')
+    Assert-NativeApp ($r.Code -eq 2 -and $r.Args.Count -eq 0) 'standalone shutdown rejects extra arguments before starting a VM'
     [IO.File]::WriteAllText($owner, "protected_binder=true`n")
     try {
         $r = Invoke-NativeApp $exe @('apk-icon', $apk)
         Assert-NativeApp ($r.Code -eq 0 -and $r.Env['GESHER_SANDBOX'] -eq 'appcontainer-trusted') 'parked cohost owner retains protected policy without a device record'
+        foreach ($code in 0, 17, 2) {
+            $r = Invoke-NativeApp $exe @('shutdown-standalone') $code
+            $main = Get-MainClassArguments $r
+            Assert-NativeApp (($main -join '|') -eq 'com.gesher.app.Launcher|shutdown-standalone' -and
+                $r.Env['GESHER_SANDBOX'] -eq 'appcontainer-trusted') 'standalone shutdown reaches only the protected Java operator'
+            Assert-NativeApp ($r.Code -eq $code -and (Test-Path -LiteralPath $owner)) "standalone shutdown preserves success/busy/unsupported status $code and leaves record ownership to Java"
+        }
     } finally { Remove-Item -LiteralPath $owner }
+    # The candidate Setup observer must also work with an older installed
+    # launcher. Execute the actual production script under Windows PowerShell
+    # 5.1 against real process generations; the command stub only records or
+    # refuses the request, and never terminates any process.
+    $observer = Join-Path (Split-Path -Parent $ScriptPath) 'gesher-standalone-retirement.ps1'
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $observerProfile = Join-Path $work 'observer-profile'
+    $observerRecord = Join-Path $observerProfile 'data/system/gesher-cohost-owner'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $observerRecord) | Out-Null
+    $observerLauncher = Join-Path $work 'previous-launcher.cmd'
+    $observerInvoked = Join-Path $work 'standalone-command.txt'
+    [IO.File]::WriteAllText($observerLauncher, "@echo off`r`necho %* > `"$observerInvoked`"`r`nexit /b 17`r`n")
+    $observerArguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $observer,
+        '-ProfileDirectory', $observerProfile, '-LauncherPath', $observerLauncher)
+    $r = Invoke-NativeApp $windowsPowerShell $observerArguments
+    Assert-NativeApp ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $observerInvoked)) 'Setup observer accepts absent state without invoking an older launcher'
+    [IO.File]::WriteAllText($observerRecord, "system_server=$PID`n")
+    $r = Invoke-NativeApp $windowsPowerShell $observerArguments
+    Assert-NativeApp ($r.Code -ne 0 -and -not (Test-Path -LiteralPath $observerInvoked)) 'Setup observer refuses malformed state without a mandatory birth'
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    try { $selfBirth = $self.StartTime.ToFileTimeUtc() }
+    finally { $self.Dispose() }
+    $staleRecord = ('system_server', 'servicemanager', 'binderd' | ForEach-Object { "$_=$PID`n$_.start=$($selfBirth + 1)`n" }) -join ''
+    [IO.File]::WriteAllText($observerRecord, $staleRecord)
+    $r = Invoke-NativeApp $windowsPowerShell $observerArguments
+    Assert-NativeApp ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $observerInvoked) -and
+        [IO.File]::ReadAllText($observerRecord) -ceq $staleRecord) 'Setup observer recognizes a different process generation and leaves stale records untouched'
+    $liveRecord = ('system_server', 'servicemanager', 'binderd' | ForEach-Object { "$_=$PID`n$_.start=$selfBirth`n" }) -join ''
+    [IO.File]::WriteAllText($observerRecord, $liveRecord)
+    $r = Invoke-NativeApp $windowsPowerShell $observerArguments
+    Assert-NativeApp ($r.Code -eq 17 -and [IO.File]::ReadAllText($observerInvoked).Trim() -eq 'shutdown-standalone') 'Setup observer invokes the installed command for a live generation and preserves its refusal'
+    Assert-NativeApp ([IO.File]::ReadAllText($observerRecord) -ceq $liveRecord) 'a refused retirement leaves the live state record intact'
+    $release = Join-Path $work 'standalone-worker-release'
+    $childInfo = [Diagnostics.ProcessStartInfo]::new($standIn)
+    $childInfo.UseShellExecute = $false
+    $childInfo.EnvironmentVariables['GESHER_TEST_RETIREMENT_RELEASE'] = $release
+    $child = [Diagnostics.Process]::Start($childInfo)
+    try {
+        $childBirth = $child.StartTime.ToFileTimeUtc()
+        $childRecord = ('system_server', 'servicemanager', 'binderd' | ForEach-Object { "$_=$($child.Id)`n$_.start=$childBirth`n" }) -join ''
+        [IO.File]::WriteAllText($observerRecord, $childRecord)
+        [IO.File]::WriteAllText($observerLauncher, "@echo off`r`necho %* > `"$observerInvoked`"`r`necho release > `"$release`"`r`ndel /q `"$observerRecord`"`r`nexit /b 0`r`n")
+        $r = Invoke-NativeApp $windowsPowerShell $observerArguments
+        Assert-NativeApp ($r.Code -eq 0 -and $child.WaitForExit(0) -and -not (Test-Path -LiteralPath $observerRecord)) 'Setup observer waits its original process handles after the accepted command removes the state record'
+        Assert-NativeApp ($r.Output -match 'confirmed exit pid=') 'Setup observer reports actual retained-process completion'
+    } finally {
+        if (-not $child.HasExited) { $child.Kill(); [void]$child.WaitForExit(5000) }
+        $child.Dispose()
+    }
     [IO.File]::WriteAllText($device, '')
     try {
         $r = Invoke-NativeApp $exe @('apk-icon', $apk)

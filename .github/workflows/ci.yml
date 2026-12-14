@@ -147,12 +147,23 @@ jobs:
   # Both launch modes require a fresh machine: never delete or reuse a prior
   # profile to make the observer-free safety precondition pass.
   windows-protected-launch-unobserved:
+    name: ${{ matrix.check_name }} (${{ matrix.os }})
     needs: [plan, source-identity]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'windows-protected-launch-unobserved') }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        mode: [launch, admin-retirement]
+        include:
+          - mode: launch
+            check_name: windows-protected-launch-unobserved
+            arguments: --scm-profile-control
+            artifact: protected-launch-unobserved-native
+          - mode: admin-retirement
+            check_name: windows-admin-identity-retirement
+            arguments: --admin-identity-retirement-probe
+            artifact: admin-identity-retirement-native
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -161,7 +172,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Actual protected runtime launch without a diagnostic observer
+      - name: Actual protected runtime ${{ matrix.mode }}
         if: ${{ !cancelled() }}
         timeout-minutes: 3
         shell: cmd
@@ -189,16 +200,16 @@ jobs:
             exit /b 1
           )
           python -c "from datetime import datetime, timezone; print('Protected launch: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> usb-protected-launch.log 2>&1
-          usb_protected_launch_test.exe --scm-profile-control >> usb-protected-launch.log 2>&1
+          usb_protected_launch_test.exe ${{ matrix.arguments }} >> usb-protected-launch.log 2>&1
           set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
           >> usb-protected-launch.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
           type usb-protected-launch.log
           exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
-      - name: Preserve observer-free protected launch evidence
+      - name: Preserve native ${{ matrix.mode }} evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: protected-launch-unobserved-native-${{ matrix.os }}
+          name: ${{ matrix.artifact }}-${{ matrix.os }}
           path: usb-protected-launch.log
           if-no-files-found: error
 
@@ -1257,6 +1268,7 @@ jobs:
           python3 tools/test_camera2_capture_dispatch.py --java-home "$JAVA_HOME"
           python3 tools/test_recorder_camera_ready.py --java-home "$JAVA_HOME" --negative-controls
           python3 tools/test_dexopt_work.py --java-home "$JAVA_HOME"
+          python3 tools/test_cohost_retirement.py --java-home "$JAVA_HOME"
 
       - name: Validate user interface translations
         if: matrix.group == 'platform'
@@ -2903,40 +2915,8 @@ jobs:
           # dalvikvm end while the app runs; closing its window still ends it. The device
           # is stopped first, so this launch starts it: the device must not inherit
           # GESHER_LAUNCH_DETACH (read back from the system server's environment block).
-          if (-not ('GesherProcessEnvironment' -as [type])) {
-            Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class GesherProcessEnvironment {
-            [StructLayout(LayoutKind.Sequential)] struct BasicInformation { public IntPtr ExitStatus, Peb, Affinity, Priority, Pid, Parent; }
-            [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, ref BasicInformation info, int size, out int length);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-            [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr at, byte[] buffer, IntPtr size, out IntPtr read);
-            static long Read64(IntPtr h, long at) {
-              var b = new byte[8]; IntPtr n;
-              if (!ReadProcessMemory(h, (IntPtr)at, b, (IntPtr)8, out n)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-              return BitConverter.ToInt64(b, 0);
-            }
-            // A 64-bit process's environment block (x64 PEB -> RTL_USER_PROCESS_PARAMETERS).
-            public static string[] Of(int pid) {
-              IntPtr h = OpenProcess(0x0410, false, pid);  // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
-              if (h == IntPtr.Zero) throw new InvalidOperationException("OpenProcess " + Marshal.GetLastWin32Error());
-              try {
-                var info = new BasicInformation(); int length;
-                int status = NtQueryInformationProcess(h, 0, ref info, Marshal.SizeOf(info), out length);
-                if (status != 0) throw new InvalidOperationException("NtQueryInformationProcess 0x" + status.ToString("x8"));
-                long parameters = Read64(h, (long)info.Peb + 0x20);
-                long environment = Read64(h, parameters + 0x80);
-                long size = Read64(h, parameters + 0x3F0);
-                if (size <= 0 || size > (1 << 24)) throw new InvalidOperationException("environment size " + size);
-                var block = new byte[size]; IntPtr read;
-                if (!ReadProcessMemory(h, (IntPtr)environment, block, (IntPtr)size, out read)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-                return System.Text.Encoding.Unicode.GetString(block, 0, (int)read).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
-              } finally { CloseHandle(h); }
-            }
-          }
-          '@
+          if (-not ('PortableRuntimeProcess' -as [type])) {
+            Add-Type -Path "$PWD/tests/windows/helpers/PortableRuntimeProcess.cs"
           }
           $problems = @()
           $out = & "$app\gesher-app.cmd" shutdown 2>&1 | Out-String
@@ -2959,7 +2939,7 @@ jobs:
           if ($running.Count -ne 3) { $problems += "the device the detached launch started does not run: $running" }
           $serverPid = [int]((Get-Content $device | Where-Object { $_ -match '^system_server=\d+$' }) -replace '^system_server=', '')
           try {
-            $serverEnv = [GesherProcessEnvironment]::Of($serverPid)
+            $serverEnv = [PortableRuntimeProcess]::ReadEnvironment([uint32]$serverPid)
             if (-not ($serverEnv | Where-Object { $_ -like 'GESHER_BINDER=*' })) { $problems += "the system server's environment as read has no GESHER_BINDER ($($serverEnv.Count) variables)" }
             if ($serverEnv | Where-Object { $_ -like 'GESHER_LAUNCH_DETACH=*' }) { $problems += 'the system server inherited GESHER_LAUNCH_DETACH' }
           } catch { $problems += "the system server's environment: $_" }
@@ -3011,14 +2991,77 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $entry.Key) | Out-Null
             [IO.File]::WriteAllText($entry.Key, $entry.Value, [Text.UTF8Encoding]::new($false))
           }
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          $cohostProcesses = [Collections.Generic.List[object]]::new()
           $problems = @()
-          if ($p.ExitCode -ne 0) { $problems += "Setup exit $($p.ExitCode)" }
-          if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
-          if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
-          if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
-          Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+          try {
+            # Refresh the real standalone owner immediately before the update;
+            # an earlier owner's idle expiry must not satisfy this regression.
+            $out = Invoke-InstalledGesher "$app\lifecycle.apk" --single-process 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch 'stand-in services in this process') {
+              throw "The standalone upgrade prerequisite failed (exit $code)"
+            }
+            $cohostProfile = Join-Path $env:LOCALAPPDATA 'Gesher'
+            $cohostRecord = Join-Path $cohostProfile 'data/system/gesher-cohost-owner'
+            $cohostEvidence = Join-Path $PWD 'out/installed-private-device/standalone-upgrade'
+            New-Item -ItemType Directory -Force -Path $cohostEvidence | Out-Null
+            $cohostLines = @(Get-Content -LiteralPath $cohostRecord)
+            if (@($cohostLines | Where-Object { $_ -ceq 'protected_binder=true' }).Count -ne 1) {
+              throw 'The standalone upgrade prerequisite has no protected owner record'
+            }
+            Copy-Item -LiteralPath $cohostRecord, "$cohostRecord.ready" -Destination $cohostEvidence
+            Copy-Item -LiteralPath (Join-Path $cohostProfile 'logs/cohost-owner') -Destination $cohostEvidence -Recurse
+            $cohostState = @{}
+            foreach ($line in $cohostLines) {
+              if ($line -match '^(system_server|servicemanager|binderd)(\.start)?=(\d+)$') {
+                $key = $Matches[1] + $Matches[2]
+                if ($cohostState.ContainsKey($key)) { throw "Duplicate standalone process identity $key" }
+                $cohostState[$key] = $Matches[3]
+              }
+            }
+            foreach ($role in ([ordered]@{ binderd='binderd.exe'; servicemanager='servicemanager.exe'; system_server='dalvikvm.exe' }).GetEnumerator()) {
+              $cohostPid = [uint32]$cohostState[$role.Key]
+              $cohostBirth = [long]$cohostState["$($role.Key).start"]
+              $retained = [PortableRuntimeProcess]::Retain($cohostPid, $cohostBirth)
+              if (-not $retained) { throw "The recorded standalone $($role.Key) is not alive before Setup" }
+              $cohostProcesses.Add([pscustomobject]@{ Role=$role.Key; Pid=$cohostPid; Process=$retained })
+              if (-not [string]::Equals([IO.Path]::GetFullPath($retained.Image), (Join-Path $app $role.Value), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The standalone $($role.Key) does not use the installed image: $($retained.Image)"
+              }
+            }
+            if (@($cohostProcesses | ForEach-Object Pid | Sort-Object -Unique).Count -ne 3) {
+              throw 'The standalone owner did not publish three distinct process identities'
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'before-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if ($record.Process.HasExited) { throw "The retained standalone $($record.Role) exited before Setup" }
+            }
+            $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+              Write-Host "Upgrade installer log: $upgradeLog"
+              Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
+              $problems += "Setup exit $($p.ExitCode)"
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'after-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if (-not $record.Process.HasExited) { $problems += "the retained standalone $($record.Role) process $($record.Pid) survived Setup" }
+            }
+            if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
+            if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
+            if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
+          } finally {
+            foreach ($record in $cohostProcesses) { $record.Process.Dispose() }
+            Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+          }
           if ($problems) { throw "Updating with the icon handler loaded: $($problems -join '; ')" }
+          'PASS  installer: update retires the exact standalone owner, servicemanager and Binder processes before replacing the installed runtime' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           foreach ($name in $legacyHelloLinks) {
             if (Test-Path (Join-Path $programs $name)) { throw "Upgrade left the legacy shortcut: $name" }
           }
