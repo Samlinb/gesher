@@ -42,14 +42,16 @@ public final class CameraSelection {
             }
             return;
         }
-        if (args.length != 3 || !args[1].equals("rear")) {
-            throw new IllegalArgumentException("cameras [rear CAMERA_ID | reset]");
+        if (args.length != 3 || !(args[1].equals("rear") || args[1].equals("both"))) {
+            throw new IllegalArgumentException("cameras [rear CAMERA_ID | both CAMERA_ID | reset]");
         }
         int index = Integer.parseInt(args[2]);
         if (index < 0 || index >= devices.size() || devices.get(index).test) {
             throw new IllegalArgumentException("No physical camera with ID " + index);
         }
-        String selection = WindowsCamera.selectionKey(devices.get(index).id);
+        // "both": the one camera is the front and the rear camera.
+        String selection = (args[1].equals("both") ? WindowsCamera.BOTH_PREFIX : "")
+                + WindowsCamera.selectionKey(devices.get(index).id);
         // This is the user's physical mounting choice. It does not upgrade the
         // device's hardware level or alter its frame geometry.
         FileOutputStream out = setting.startWrite();

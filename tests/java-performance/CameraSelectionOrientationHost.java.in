@@ -75,6 +75,11 @@ public final class CameraSelectionOrientationHost {
 
     static final class WindowsCamera {
 @WINDOWS_CAMERA@
+
+        // Isolate hardware enumeration; persisted settings still use production devices().
+        private static String[] nativeList() {
+            return new String[] {"saved-camera\tSaved camera\t640x480\taf"};
+        }
     }
 
 @CAMERA_ORIENTATION@
@@ -86,7 +91,27 @@ public final class CameraSelectionOrientationHost {
         if (!ok) throw new AssertionError(msg);
     }
 
+    private static void persistedSelection(String expected) {
+        List<WindowsCamera.Device> devices = WindowsCamera.devices();
+        boolean both = expected.equals("both");
+        check(devices.size() == (both ? 2 : 1),
+                "persisted " + expected + " selection has wrong device count: " + devices.size());
+        check(devices.get(0).isRearFacing() == expected.equals("rear"),
+                "persisted " + expected + " selection has wrong first facing");
+        if (both) check(devices.get(1).isRearFacing(),
+                "persisted both selection lost its rear alias");
+        for (WindowsCamera.Device device : devices) {
+            check(device.id.equals("saved-camera") && device.autofocus && !device.test,
+                    "persisted selection changed the enumerated physical device");
+        }
+    }
+
     public static void main(String[] args) {
+        if (args.length == 2 && args[0].equals("persisted")) {
+            persistedSelection(args[1]);
+            return;
+        }
+        if (args.length != 0) throw new IllegalArgumentException("Unexpected fixture arguments");
         String[] rawLines = new String[] {
             "\\\\?\\usb#front\tFront USB Cam\t640x480",
             "\\\\?\\usb#מצלמה-אחורית\tRear USB Cam\t1280x720,640x480",
@@ -121,6 +146,42 @@ public final class CameraSelectionOrientationHost {
                 rawLines, WindowsCamera.selectionKey("disconnected"), true, false);
         check(!missing.get(0).isRearFacing() && !missing.get(1).isRearFacing(),
                 "disconnected selected device must not promote another camera");
+
+        String[] onePhysical = {rawLines[1] + "\taf"};
+        List<WindowsCamera.Device> both = WindowsCamera.resolveDevices(
+                onePhysical, "both:" + rearKey, true, false);
+        check(both.size() == 2 && !both.get(0).isRearFacing() && both.get(1).isRearFacing(),
+                "explicit both selection must expose front and rear aliases");
+        check(both.get(0).id.equals(both.get(1).id),
+                "both aliases must open the same real Windows device");
+        check(both.get(0).sizes.size() == 2 && both.get(1).sizes.size() == 2
+                && both.get(0).sizes.get(0).getWidth() == 1280
+                && both.get(1).sizes.get(0).getHeight() == 720,
+                "both aliases must preserve real frame geometry");
+        check(both.get(0).autofocus && both.get(1).autofocus,
+                "both aliases must preserve the real device's autofocus capability");
+        List<WindowsCamera.Device> fixedBoth = WindowsCamera.resolveDevices(
+                new String[] {rawLines[1]}, "both:" + rearKey, true, false);
+        check(!fixedBoth.get(0).autofocus && !fixedBoth.get(1).autofocus,
+                "both selection must not invent autofocus on a fixed-focus device");
+        List<WindowsCamera.Device> bothReordered = WindowsCamera.resolveDevices(
+                new String[] {rawLines[1], rawLines[0]}, "both:" + rearKey, true, false);
+        check(bothReordered.size() == 3 && !bothReordered.get(0).isRearFacing()
+                && bothReordered.get(1).isRearFacing() && !bothReordered.get(2).isRearFacing()
+                && bothReordered.get(0).id.equals(bothReordered.get(1).id),
+                "both selection must follow the physical ID after enumeration changes");
+        List<WindowsCamera.Device> bothMissing = WindowsCamera.resolveDevices(
+                rawLines, "both:" + WindowsCamera.selectionKey("disconnected"), true, false);
+        check(bothMissing.size() == 2 && !bothMissing.get(0).isRearFacing()
+                && !bothMissing.get(1).isRearFacing(),
+                "disconnected both selection must neither duplicate nor promote another device");
+        List<WindowsCamera.Device> syntheticBoth = WindowsCamera.resolveDevices(
+                withTest, "both:" + WindowsCamera.selectionKey("gesher-test"), true, true);
+        check(syntheticBoth.size() == 2 && syntheticBoth.get(1).test,
+                "both selection must not duplicate the isolated test camera");
+        List<WindowsCamera.Device> reset = WindowsCamera.resolveDevices(onePhysical, null, false, false);
+        check(reset.size() == 1 && !reset.get(0).isRearFacing(),
+                "reset must restore a single front camera without aliases");
 
         // The Activity using the camera decides, not the focused task's system display.
         sDisplayRotation = Surface.ROTATION_0;
@@ -187,6 +248,16 @@ public final class CameraSelectionOrientationHost {
                 && mixedFeat.containsKey(PackageManager.FEATURE_CAMERA_FRONT)
                 && !mixedFeat.containsKey(PackageManager.FEATURE_CAMERA_EXTERNAL),
                 "a rear and a front camera must report both features");
+
+        android.util.ArrayMap<String, android.content.pm.FeatureInfo> bothFeat =
+                new android.util.ArrayMap<>();
+        addCameraFeatures(bothFeat, fixedBoth);
+        check(bothFeat.containsKey(PackageManager.FEATURE_CAMERA_ANY)
+                && bothFeat.containsKey(PackageManager.FEATURE_CAMERA)
+                && bothFeat.containsKey(PackageManager.FEATURE_CAMERA_FRONT)
+                && !bothFeat.containsKey(PackageManager.FEATURE_CAMERA_AUTOFOCUS)
+                && !bothFeat.containsKey(PackageManager.FEATURE_CAMERA_EXTERNAL),
+                "one physical camera's aliases must report both facings without added capabilities");
 
         System.out.println("Camera selection & orientation PASS: " + checks + " checks");
     }

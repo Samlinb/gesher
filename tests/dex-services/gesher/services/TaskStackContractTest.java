@@ -137,7 +137,7 @@ public final class TaskStackContractTest {
                 "android.permission.CAMERA", 0, java.util.Set.of()));
         for (String name : List.of("Root", "Middle", "Top", "Other", "Private", "Guarded", "Single",
                 "Instance", "Doc", "DocNever", "DocAlways", "NoHistory", "ResetChild", "ClearResetRoot",
-                "AffinityDonor", "Reparent")) {
+                "AffinityDonor", "Reparent", "Hardware")) {
             ParsedActivityImpl activity = new ParsedActivityImpl();
             activity.setPackageName(pkg);
             activity.setName(pkg + "." + name);
@@ -148,6 +148,7 @@ public final class TaskStackContractTest {
                     ? "android.permission.CAMERA" : "fixture.permission.NOT_GRANTED");
             if (name.equals("Single")) activity.setLaunchMode(ActivityInfo.LAUNCH_SINGLE_TASK);
             if (name.equals("Instance")) activity.setLaunchMode(ActivityInfo.LAUNCH_SINGLE_INSTANCE);
+            if (name.equals("Hardware")) activity.setFlags(ActivityInfo.FLAG_HARDWARE_ACCELERATED);
             if (name.equals("NoHistory")) activity.setFlags(ActivityInfo.FLAG_NO_HISTORY);
             if (name.equals("ResetChild")) activity.setFlags(ActivityInfo.FLAG_FINISH_ON_TASK_LAUNCH);
             if (name.equals("ClearResetRoot")) activity.setFlags(ActivityInfo.FLAG_CLEAR_TASK_ON_LAUNCH);
@@ -210,12 +211,15 @@ public final class TaskStackContractTest {
             }
             return count;
         }
-        <T extends ActivityTransactionItem> T last(Class<T> kind, Object record) throws Exception {
+        <T extends android.app.servertransaction.ClientTransactionItem> T last(Class<T> kind,
+                Object record) throws Exception {
             IBinder token = (IBinder)get(record, "token");
             T found = null;
             for (ClientTransaction transaction : transactions) {
                 for (var item : transaction.getTransactionItems()) {
-                    if (kind.isInstance(item) && kind.cast(item).getActivityToken() == token) {
+                    IBinder target = item instanceof LaunchActivityItem launch ? launch.getActivityToken()
+                            : item instanceof ActivityTransactionItem activity ? activity.getActivityToken() : null;
+                    if (kind.isInstance(item) && target == token) {
                         found = kind.cast(item);
                     }
                 }
@@ -1014,16 +1018,15 @@ public final class TaskStackContractTest {
 
     /** A NEW_TASK result request is canceled; its new/reused destination owns no result route. */
     private static void ordinaryNewTaskResult() throws Exception {
-        for (boolean manifest : new boolean[]{false, true}) {
+        for (String name : List.of("Other", "Single", "Instance")) {
             Harness h = new Harness();
             h.startOne(launch("Root").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), null);
             Object source = h.record("Root"); h.acknowledge("activityResumed", source);
-            Intent target = launch(manifest ? "Single" : "Other");
-            if (!manifest) target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent target = launch(name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             h.asApp(() -> check(h.api.startActivity(h.thread, PKG, null, target, null,
                     (IBinder)get(source, "token"), "result-owner", 73, 0, null, null) >= 0,
                     "NEW_TASK for-result start rejected"));
-            Object destination = h.record(manifest ? "Single" : "Other");
+            Object destination = h.record(name);
             check(get(destination, "resultTo") == null,
                     "NEW_TASK target retained a result route across tasks");
             ActivityResultItem item = h.thread.last(ActivityResultItem.class, source);
@@ -1034,6 +1037,84 @@ public final class TaskStackContractTest {
             check(results.size() == 1 && result.mResultCode == android.app.Activity.RESULT_CANCELED
                     && result.mRequestCode == 73 && "result-owner".equals(result.mResultWho)
                     && result.mData == null, "NEW_TASK cancellation lost the original result recipient");
+        }
+    }
+
+    /** A manifest singleton does not cancel an ordinary caller's result request. */
+    private static void ordinarySingletonResult() throws Exception {
+        for (String name : List.of("Single", "Instance")) {
+            for (boolean existing : name.equals("Instance") ? new boolean[]{false, true}
+                      : new boolean[]{false}) {
+                Harness h = new Harness();
+                Object previous = null;
+                if (existing) {
+                    h.startOne(launch(name), null);
+                    previous = h.record(name); h.acknowledge("activityResumed", previous);
+                }
+                h.startOne(launch("Root").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), null);
+                Object source = h.record("Root"); h.acknowledge("activityResumed", source);
+                h.asApp(() -> check(h.api.startActivity(h.thread, PKG, null, launch(name), null,
+                        (IBinder)get(source, "token"), "singleton-result", 74, 0, null, null)
+                        == ActivityManager.START_SUCCESS, "Singleton for-result start rejected"));
+                if (previous != null) {
+                    check((Boolean)get(previous, "finishing"),
+                            "Result launch left another live singleInstance in its previous task");
+                    h.acknowledge("activityPaused", previous);
+                }
+                Object destination = h.record(name);
+                check(get(destination, "resultTo") == source
+                                && get(destination, "taskId").equals(get(source, "taskId")),
+                        "Manifest singleton detached a for-result launch from its source");
+                check(h.thread.items(ActivityResultItem.class, source) == 0,
+                        "Manifest singleton canceled the result before completion");
+                h.acknowledge("activityPaused", source);
+                h.acknowledge("activityResumed", destination);
+                Intent reply = new Intent("fixture.singleton.reply").putExtra("completed", name);
+                h.asApp(() -> check(h.api.getActivityClientController().finishActivity(
+                        (IBinder)get(destination, "token"), android.app.Activity.RESULT_OK, reply, 0),
+                        "Singleton completion rejected its owner"));
+                h.acknowledge("activityPaused", destination);
+                ActivityResultItem item = h.thread.last(ActivityResultItem.class, source);
+                check(item != null && h.thread.items(ActivityResultItem.class, source) == 1,
+                        "Singleton completion did not deliver exactly one result");
+                List<?> results = (List<?>)get(item, "mResultInfoList");
+                android.app.ResultInfo result = (android.app.ResultInfo)results.get(0);
+                check(results.size() == 1 && result.mResultCode == android.app.Activity.RESULT_OK
+                                && result.mRequestCode == 74 && "singleton-result".equals(result.mResultWho)
+                                && result.mData != null
+                                && "fixture.singleton.reply".equals(result.mData.getAction())
+                                && name.equals(result.mData.getStringExtra("completed")),
+                        "Singleton completion lost its recipient, request code or result data");
+            }
+        }
+    }
+
+    /** A singleInstance source still sends child launches outside its exclusive task. */
+    private static void ordinarySingleInstanceSource() throws Exception {
+        Harness h = new Harness();
+        h.startOne(launch("Instance"), null);
+        Object source = h.record("Instance"); h.acknowledge("activityResumed", source);
+        check(h.startOne(launch("Other"), source) == ActivityManager.START_SUCCESS,
+                "SingleInstance child start rejected");
+        Object destination = h.record("Other");
+        check(!get(destination, "taskId").equals(get(source, "taskId"))
+                        && get(destination, "resultTo") == null,
+                "Implicit child launch joined a singleInstance source task");
+    }
+
+    /** Launch transactions preserve both the software and accelerated Canvas contracts. */
+    private static void ordinaryRenderingFlags() throws Exception {
+        for (String name : List.of("Root", "Hardware")) {
+            Harness h = new Harness();
+            h.startOne(launch(name), null);
+            Object record = h.record(name);
+            LaunchActivityItem item = h.thread.last(LaunchActivityItem.class, record);
+            ActivityInfo declared = (ActivityInfo)get(record, "info");
+            ActivityInfo delivered = (ActivityInfo)get(item, "mInfo");
+            int flag = ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+            check((delivered.flags & flag) == (declared.flags & flag)
+                            && ((delivered.flags & flag) != 0) == name.equals("Hardware"),
+                    "Launch transaction changed the activity's declared Canvas rendering mode");
         }
     }
 
@@ -3171,7 +3252,8 @@ public final class TaskStackContractTest {
         if (selected.equals("all") || selected.equals("ordinary")) {
             ordinaryTaskReuse(); ordinaryWaitReuse(); ordinaryClearTop(); ordinaryRootAndMultipleTasks(); ordinaryAffinityOwner(); launcherResetTask();
             launcherClearTaskOnLaunch(); launcherClearIncomingAffinity(); launcherResetDocumentSuffix();
-            ordinaryNewTaskResult(); ordinaryDocumentResult();
+            ordinaryNewTaskResult(); ordinarySingletonResult(); ordinarySingleInstanceSource();
+            ordinaryRenderingFlags(); ordinaryDocumentResult();
             ordinaryReuseAdmission(); ordinaryAuthenticatorCompletion();
         }
         if (selected.equals("all") || selected.equals("recents")) {

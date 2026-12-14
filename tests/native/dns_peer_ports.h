@@ -33,6 +33,19 @@ inline bool AddressInUse(int error) { return error == EADDRINUSE; }
 inline void CloseSocket(Socket socket) { close(socket); }
 #endif
 
+// Only for choosing a fresh loopback TCP candidate, never for socket creation,
+// UDP port-zero allocation, getsockname or listen. Winsock can report an
+// exclusive wildcard owner's conflict as WSAEACCES instead of WSAEADDRINUSE:
+// https://learn.microsoft.com/windows/win32/winsock/so-exclusiveaddruse
+// A persistent denial still fails within the same fixed attempt limit.
+inline bool TcpBindConflict(int error) {
+#ifdef _WIN32
+  return AddressInUse(error) || error == WSAEACCES;
+#else
+  return AddressInUse(error);
+#endif
+}
+
 // A UDP ephemeral allocation reserves no TCP port. Keep both reservations owned
 // together, and do not publish a port until the TCP listener is ready.
 struct PeerPorts {
@@ -48,7 +61,11 @@ struct PeerPorts {
     port = 0;
   }
 };
-struct PeerPortError { const char* operation = "none"; int code = 0, attempts = 0; };
+struct PeerPortError {
+  const char* operation = "none";
+  int code = 0, attempts = 0;
+  int tcp_collisions = 0, first_tcp_collision = 0;
+};
 using BeforeTcpBind = void (*)(PeerPorts&, const sockaddr_in&, int);
 constexpr int kPeerPortAttempts = 16;
 
@@ -56,6 +73,7 @@ constexpr int kPeerPortAttempts = 16;
 inline bool ReservePeerPorts(PeerPorts& result, PeerPortError& error,
                              BeforeTcpBind before_tcp_bind = nullptr) {
   result.Reset();
+  error = {};
   for (int attempt = 1; attempt <= kPeerPortAttempts; ++attempt) {
     PeerPorts pending;
     error.attempts = attempt;
@@ -83,7 +101,10 @@ inline bool ReservePeerPorts(PeerPorts& result, PeerPortError& error,
     if (before_tcp_bind) before_tcp_bind(pending, address, attempt);
     if (::bind(pending.tcp, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
       failed("bind TCP");
-      if (AddressInUse(error.code) && attempt < kPeerPortAttempts) continue;
+      if (TcpBindConflict(error.code)) {
+        if (error.tcp_collisions++ == 0) error.first_tcp_collision = error.code;
+        if (attempt < kPeerPortAttempts) continue;
+      }
       return false;
     }
     if (::listen(pending.tcp, 64) != 0) return failed("listen TCP");

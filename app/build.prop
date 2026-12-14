@@ -52,3 +52,8 @@ ro.sf.lcd_density=420
 ro.dalvik.vm.native.bridge=0
 persist.sys.locale=en-US
 persist.sys.timezone=UTC
+# Windows are drawn on the GPU (SkiaGL over ANGLE's Direct3D 11) where the default
+# adapter is recognized hardware, and on the CPU elsewhere (WARP, the Basic Render
+# Driver, no ANGLE): docs/hwui-auto-gpu.md. That document distinguishes the
+# contributor's local performance report from independently recorded qualification.
+debug.hwui.renderer=auto

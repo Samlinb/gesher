@@ -552,7 +552,7 @@ providers head their attribution chains with the platform's identity, as the cal
 contacts providers do), so its permissions, grants and per-app rows apply; an app's provider, which sees only the server's identity, is read only when it
 belongs to the requester's UID or the requester holds a URI grant for that URI. Otherwise
 `startActivity` throws `SecurityException`, or a server-hosted provider's refusal ends the
-request with `RESULT_FIRST_USER`. The server copies the content (at most 1 GiB, five
+request with `RESULT_FIRST_USER`. The server copies the content (at most 8 GiB, five
 minutes; a provider call that never returns keeps counting against the requester's session
 quota) into a session the requester owns, so the requester is the install's initiator and
 installer of record, then opens Install unknown apps if needed and the Windows

@@ -57,7 +57,23 @@ final class BroadcastController {
     private final CallerIdentity mCallers;
     private Runnable mBeforeSenderAuthentication; // Server-local direct-caller race fixture.
     private static final long RECEIVER_TIMEOUT_MS = 180_000;
-    private static final int MAX_ORDERED = 16, MAX_ORDERED_PER_SENDER = 4, MAX_ORDERED_TARGETS = 128;
+    // Android never refuses an acknowledged send for the length of its queue (AOSP's
+    // BroadcastProcessQueue only stops deferring a receiving process once
+    // bcast_max_pending_broadcasts, 256, are pending for it). Apps rely on that: one that
+    // sends an ordered broadcast on each activity lifecycle event, to a process of its own
+    // that is still starting, has several pending in its first second (#808). Gesher still
+    // bounds what pending sends retain, at limits no ordinary app reaches: counts on the
+    // same scale as AOSP's, and byte budgets charged with each send's worst case (see
+    // orderedCharge).
+    private static final int MAX_ORDERED = 1024, MAX_ORDERED_PER_SENDER = 256, MAX_ORDERED_TARGETS = 128;
+    private static final long MAX_ORDERED_BYTES = 48L << 20, MAX_ORDERED_BYTES_PER_SENDER = 16L << 20;
+    /** The largest results a receiver may set: resultExtras' and resultData's limits. */
+    private static final long MAX_RESULT_BYTES = 256 * 1024 + 2 * 65536;
+    /**
+     * What a pending send retains per receiver it targets: its record and, for a manifest
+     * receiver, the ActivityInfo copy with the ApplicationInfo and meta-data it holds.
+     */
+    private static final long ORDERED_TARGET_BYTES = 8 * 1024;
     private static final long MAX_ORDERED_MILLIS = 5 * 60_000;
     private final long mReceiverTimeoutMillis;
     private final ScheduledThreadPoolExecutor mTimeouts = new ScheduledThreadPoolExecutor(1, r -> {
@@ -172,6 +188,8 @@ final class BroadcastController {
         final List<OrderedTarget> targets;
         final String[] required, excluded, excludedPackages;
         final boolean ordered;
+        /** What this send may retain while pending (orderedCharge), against the queue budgets. */
+        final long bytes;
         IIntentReceiver resultTo;
         int next, resultCode;
         String resultData;
@@ -182,11 +200,11 @@ final class BroadcastController {
         OrderedBroadcast(Intent intent, String resolvedType, Sender sender, ApkPackage senderCode,
                 ActivityTaskManagerService.ProcessRecord senderApp, List<OrderedTarget> targets,
                 String[] required, String[] excluded, String[] excludedPackages, boolean ordered,
-                IIntentReceiver resultTo, int code, String data, Bundle extras) {
+                IIntentReceiver resultTo, int code, String data, Bundle extras, long bytes) {
             this.intent = intent; this.resolvedType = resolvedType; this.sender = sender;
             this.senderCode = senderCode; this.senderApp = senderApp; this.targets = targets;
             this.required = required; this.excluded = excluded; this.excludedPackages = excludedPackages;
-            this.ordered = ordered; this.resultTo = resultTo;
+            this.ordered = ordered; this.resultTo = resultTo; this.bytes = bytes;
             resultCode = code; resultData = data; resultExtras = extras;
         }
     }
@@ -252,7 +270,7 @@ final class BroadcastController {
         if (intent == null) throw new IllegalArgumentException("Missing broadcast intent");
         Intent snapshot = new Intent(intent);
         validateBroadcastSender(origin, snapshot);
-        boundedIntent(snapshot);
+        int intentBytes = boundedIntent(snapshot);
         deliverToSystemReceivers(snapshot);
         String[] required = copy(requiredPermissions), excluded = copy(excludePermissions),
                 excludedPackages = copy(excludePackages);
@@ -260,6 +278,9 @@ final class BroadcastController {
                 required, excluded, excludedPackages);
         Bundle extras = resultExtras(resultExtras);
         if (resultData != null && resultData.length() > 65536) throw new IllegalArgumentException("Broadcast result data too large");
+        long resultBytes = parcelSize(extras) + (resultData == null ? 0 : 2L * resultData.length());
+        long filterBytes = stringBytes(resolvedType) + stringBytes(required) + stringBytes(excluded)
+                + stringBytes(excludedPackages);
         List<OrderedTarget> targets = new ArrayList<>();
         synchronized (this) {
             if (snapshot.getComponent() == null) for (ReceiverList rl : mRegistered.values()) {
@@ -296,25 +317,66 @@ final class BroadcastController {
         }
         if (targets.size() > MAX_ORDERED_TARGETS) throw new IllegalStateException("Too many acknowledged broadcast receivers");
         targets.sort((a, b) -> Integer.compare(b.priority, a.priority)); // stable for equal priorities
+        long bytes = orderedCharge(intentBytes + filterBytes, resultBytes, targets.size(), ordered);
         OrderedBroadcast chain = new OrderedBroadcast(snapshot, resolvedType, origin,
                 mPm.get(origin.packageName), app, targets, required, excluded, excludedPackages,
-                ordered, resultTo, resultCode, resultData, extras);
+                ordered, resultTo, resultCode, resultData, extras, bytes);
         synchronized (this) {
             if (!origin.acceptance.getAsBoolean()) return ActivityManager.START_CANCELED;
             int owned = 0;
+            long ownedBytes = 0, allBytes = 0;
             for (OrderedBroadcast pending : mOrdered) {
-                if (pending.sender.packageName.equals(origin.packageName)) owned++;
+                allBytes += pending.bytes;
+                if (pending.sender.packageName.equals(origin.packageName)) {
+                    owned++;
+                    ownedBytes += pending.bytes;
+                }
             }
-            if (mOrdered.size() >= MAX_ORDERED || owned >= MAX_ORDERED_PER_SENDER) {
+            // The shared limits never refuse the system: apps filling them must not make
+            // the system's own acknowledged sends fail.
+            boolean shared = !origin.system;
+            if (shared && (mOrdered.size() >= MAX_ORDERED || allBytes + bytes > MAX_ORDERED_BYTES)
+                    || owned >= MAX_ORDERED_PER_SENDER
+                    || ownedBytes + bytes > MAX_ORDERED_BYTES_PER_SENDER) {
                 throw new IllegalStateException("Acknowledged broadcast queue is full");
             }
             mOrdered.add(chain);
-            long budget = mReceiverTimeoutMillis >= MAX_ORDERED_MILLIS / 4
-                    ? MAX_ORDERED_MILLIS : mReceiverTimeoutMillis * 4;
-            chain.deadline = mTimeouts.schedule(() -> expireOrdered(chain), budget, TimeUnit.MILLISECONDS);
         }
         pumpOrdered();
         return ActivityManager.BROADCAST_SUCCESS;
+    }
+
+    /**
+     * The most a pending send can retain: its intent, its receivers, and its results. A
+     * receiver of an ordered send may replace the results (finishReceiver) while later
+     * receivers still wait, so a send with more than one receiver is charged the largest
+     * results up front; with one receiver the send completes when that receiver finishes.
+     */
+    private static long orderedCharge(long intentBytes, long resultBytes, int targets, boolean ordered) {
+        long results = ordered && targets > 1 ? Math.max(resultBytes, MAX_RESULT_BYTES) : resultBytes;
+        return intentBytes + results + targets * ORDERED_TARGET_BYTES;
+    }
+
+    /** Retained UTF-16 string payload, with a per-string allowance for its object. */
+    private static long stringBytes(String... values) {
+        if (values == null) return 0;
+        long bytes = 0;
+        for (String value : values) bytes += 64 + (value == null ? 0 : 2L * value.length());
+        return bytes;
+    }
+
+    /**
+     * Guarded by this. A send's overall deadline runs from its first delivery, not from its
+     * enqueue, and grows with its receivers, as in AOSP's legacy queue (2 × timeout ×
+     * receivers): a send waiting behind others to a busy receiver has not started, and
+     * each of its receivers may wait its turn. Each delivery keeps its own receiver
+     * timeout, so a queue still drains past a receiver that never finishes.
+     */
+    private void armOrderedDeadline(OrderedBroadcast chain) {
+        if (chain.deadline != null || chain.finalizing) return;
+        long budget = (mReceiverTimeoutMillis >= MAX_ORDERED_MILLIS / 4
+                ? MAX_ORDERED_MILLIS : mReceiverTimeoutMillis * 4) * Math.max(1, chain.targets.size());
+        chain.deadline = mTimeouts.schedule(() -> expireOrdered(chain), budget, TimeUnit.MILLISECONDS);
     }
 
     private static String[] copy(String[] source) {
@@ -336,13 +398,25 @@ final class BroadcastController {
         return copy;
     }
 
-    private static void boundedIntent(Intent intent) {
+    /** Rejects a payload that cannot be queued; returns its parceled size. */
+    private static int boundedIntent(Intent intent) {
         Parcel parcel = Parcel.obtain();
         try {
             intent.writeToParcel(parcel, 0);
             if (parcel.hasFileDescriptors() || parcel.dataSize() > 512 * 1024) {
                 throw new IllegalArgumentException("Broadcast payload is unsupported or too large");
             }
+            return parcel.dataSize();
+        } finally { parcel.recycle(); }
+    }
+
+    /** The parceled size of an already validated result bundle (0 without one). */
+    private static int parcelSize(Bundle bundle) {
+        if (bundle == null) return 0;
+        Parcel parcel = Parcel.obtain();
+        try {
+            parcel.writeBundle(bundle);
+            return parcel.dataSize();
         } finally { parcel.recycle(); }
     }
 
@@ -427,6 +501,11 @@ final class BroadcastController {
             }
             OrderedDelivery delivery = chain.active;
             if (delivery.dispatched) continue; // only finish/death/timeout may release an acknowledged slot
+            // A manifest receiver whose process is busy waits without the costly recheck
+            // (a fresh receiver lookup): dispatchOrdered rechecks it once it can run, so a
+            // deep queue does not repeat that lookup for every pending send on each pump.
+            if (delivery.target.registered == null && delivery.app != null && delivery.app.ready
+                    && (mOrderedActive.containsKey(delivery.app) || legacyActive(delivery.app))) continue;
             if (!targetCurrent(chain, delivery.target)) {
                 completeOrdered(delivery);
                 return () -> { }; // continue draining without recursive dispatch
@@ -434,6 +513,7 @@ final class BroadcastController {
             if (delivery.app == null || !delivery.app.ready) {
                 if (delivery.starting) continue;
                 delivery.starting = true;
+                armOrderedDeadline(chain);
                 armOrderedTimeout(delivery);
                 return () -> startOrderedProcess(delivery);
             }
@@ -444,6 +524,7 @@ final class BroadcastController {
                     || olderLegacy(delivery.app, delivery.sequence)) continue;
             delivery.dispatched = true;
             mOrderedActive.put(delivery.app, delivery);
+            armOrderedDeadline(chain);
             armOrderedTimeout(delivery);
             return () -> dispatchOrdered(delivery);
         }

@@ -148,7 +148,9 @@ public final class WindowsCamera {
                         String value = new String(bytes, StandardCharsets.UTF_8);
                         if (value.startsWith("\ufeff")) value = value.substring(1);
                         value = value.trim();
-                        if (value.matches("[A-Za-z0-9_-]+")) rearSelection = value;
+                        String key = value.startsWith(BOTH_PREFIX)
+                                ? value.substring(BOTH_PREFIX.length()) : value;
+                        if (key.matches("[A-Za-z0-9_-]+")) rearSelection = value;
                     }
                 } catch (java.io.IOException | RuntimeException unavailable) {
                     // The documented front-facing desktop default still applies.
@@ -180,6 +182,11 @@ public final class WindowsCamera {
             boolean hasSelection, boolean testCameraEnabled) {
         List<Device> found = new ArrayList<>();
         if (lines == null) return found;
+        // "both:<key>": the user's choice that one camera serves as the front and the
+        // rear camera (a computer with a single camera, for apps that need either). It
+        // is listed twice, front then rear; both ids open the same Windows device.
+        boolean both = hasSelection && rearSelection.startsWith(BOTH_PREFIX);
+        if (both) rearSelection = rearSelection.substring(BOTH_PREFIX.length());
         for (String line : lines) {
             String[] f = line.split("\t", -1);
             if (f.length < 3) continue;
@@ -220,10 +227,14 @@ public final class WindowsCamera {
                     if ("af".equals(flag)) autofocus = true;
                 }
             }
+            if (both && rear) found.add(new Device(f[0], f[1], sizes, frameDurations, false, autofocus));
             found.add(new Device(f[0], f[1], sizes, frameDurations, rear, autofocus));
         }
         return found;
     }
+
+    /** The rear camera setting's prefix for a camera that is both front and rear. */
+    static final String BOTH_PREFIX = "both:";
 
     static String selectionKey(String windowsId) {
         // The symbolic link survives enumeration order changes. Encode it for the

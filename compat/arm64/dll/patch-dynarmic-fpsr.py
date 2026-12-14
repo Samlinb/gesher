@@ -310,6 +310,15 @@ CODE_REPLACEMENTS = [(CODE_OLD, CODE_NEW), (CODE_MEMSET_OLD, CODE_MEMSET_NEW),
 # value, so a store-exclusive could succeed with the other thread's value)
 # from a monitor sized for thousands. A store-exclusive scanned every slot
 # under the global lock; it now scans only the ids in use.
+#
+# One spin lock for every exclusive access of every thread also made each
+# atomic operation of a guest with many busy threads wait for all the others
+# (a Unity game's main thread and its eleven job workers: a quarter of the
+# main thread's time was spent spinning on it). The lock is now one of 64, by
+# address: accesses to one address still exclude each other, accesses to
+# different addresses do not meet. A reservation slot is written by its owner
+# and cleared by others only with a compare-and-swap of the address they hold
+# the lock of, so neither loses the other's update.
 MONITOR_H = "src/dynarmic/interface/exclusive_monitor.h"
 MONITOR_H_SHA256 = "18d8e7befc18631f5b3c5d0294d7cffe8185bc1e3695d9976f055f1c2fcd45e1"
 MONITOR_H_MARKER = "Gesher: only processors [0, count) are in use"
@@ -320,20 +329,71 @@ MONITOR_H_NEW = """    void ClearProcessor(size_t processor_id);
     /// a store-exclusive clears the matching reservations among those. Slots
     /// leaving the range are unmarked. For callback (non-inline) exclusives.
     void SetActiveProcessorCount(size_t count);
-    /// Read a reservation under the same lock as ReadAndMark/CheckAndClear.
+    /// A processor's current reservation (INVALID_EXCLUSIVE_ADDRESS when none).
     VAddr GetProcessorReservation(size_t processor_id);
+    /// Gesher: every address lock at once, only tried (fork: no thread is then
+    /// inside an exclusive access), and their release.
+    bool TryLockAll();
+    void UnlockAll();
 """
 MONITOR_H_FIELD_OLD = """    std::vector<Vector> exclusive_values;
 """
 MONITOR_H_FIELD_NEW = """    std::vector<Vector> exclusive_values;
     size_t active_processor_count = ~size_t{0};
+    // Gesher: the lock of an address's exclusive accesses, one of these by its hash.
+    struct alignas(64) Stripe {
+        volatile int held = 0;
+    };
+    static constexpr size_t STRIPE_COUNT = 64;
+    std::array<Stripe, STRIPE_COUNT> stripes;
 """
-MONITOR_H_REPLACEMENTS = [(MONITOR_H_OLD, MONITOR_H_NEW), (MONITOR_H_FIELD_OLD, MONITOR_H_FIELD_NEW)]
+MONITOR_H_READ_OLD = """        Lock();
+        exclusive_addresses[processor_id] = masked_address;
+        const T value = op();
+        std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+        Unlock();
+        return value;
+"""
+MONITOR_H_READ_NEW = """        LockStripe(masked_address);
+        __atomic_store_n(&exclusive_addresses[processor_id], masked_address, __ATOMIC_SEQ_CST);
+        const T value = op();
+        std::memcpy(exclusive_values[processor_id].data(), &value, sizeof(T));
+        UnlockStripe(masked_address);
+        return value;
+"""
+MONITOR_H_WRITE_OLD = """        const bool result = op(saved_value);
+
+        Unlock();
+        return result;
+"""
+MONITOR_H_WRITE_NEW = """        const bool result = op(saved_value);
+
+        UnlockStripe(address & RESERVATION_GRANULE_MASK);
+        return result;
+"""
+MONITOR_H_LOCK_OLD = """    void Lock();
+    void Unlock();
+"""
+MONITOR_H_LOCK_NEW = """    void Lock();
+    void Unlock();
+    void LockStripe(VAddr masked_address);
+    void UnlockStripe(VAddr masked_address);
+"""
+MONITOR_H_REPLACEMENTS = [(MONITOR_H_OLD, MONITOR_H_NEW), (MONITOR_H_FIELD_OLD, MONITOR_H_FIELD_NEW),
+                          (MONITOR_H_READ_OLD, MONITOR_H_READ_NEW),
+                          (MONITOR_H_WRITE_OLD, MONITOR_H_WRITE_NEW),
+                          (MONITOR_H_LOCK_OLD, MONITOR_H_LOCK_NEW)]
 
 MONITOR = "src/dynarmic/backend/x64/exclusive_monitor.cpp"
 MONITOR_SHA256 = "d2cab03fe8f5cceb229a9566f0291f4270c339eb019f36218e798e7aa579921a"
 MONITOR_MARKER = "Gesher: scan only the processors in use."
-MONITOR_SCAN_OLD = """    for (VAddr& other_address : exclusive_addresses) {
+MONITOR_SCAN_OLD = """    Lock();
+    if (exclusive_addresses[processor_id] != masked_address) {
+        Unlock();
+        return false;
+    }
+
+    for (VAddr& other_address : exclusive_addresses) {
         if (other_address == masked_address) {
             other_address = INVALID_EXCLUSIVE_ADDRESS;
         }
@@ -341,36 +401,102 @@ MONITOR_SCAN_OLD = """    for (VAddr& other_address : exclusive_addresses) {
     return true;
 }
 """
-MONITOR_SCAN_NEW = """    // Gesher: scan only the processors in use.
-    const size_t active = std::min(active_processor_count, exclusive_addresses.size());
+MONITOR_SCAN_NEW = """    LockStripe(masked_address);
+    if (__atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_SEQ_CST) != masked_address) {
+        UnlockStripe(masked_address);
+        return false;
+    }
+
+    // Gesher: scan only the processors in use. A slot holding this address is
+    // cleared with a compare-and-swap: its owner may be marking another address
+    // (under that address's lock) at this moment.
+    const size_t active = std::min(__atomic_load_n(&active_processor_count, __ATOMIC_SEQ_CST),
+                                   exclusive_addresses.size());
     for (size_t i = 0; i < active; ++i) {
-        VAddr& other_address = exclusive_addresses[i];
-        if (other_address == masked_address) {
-            other_address = INVALID_EXCLUSIVE_ADDRESS;
+        VAddr* other_address = &exclusive_addresses[i];
+        if (__atomic_load_n(other_address, __ATOMIC_RELAXED) == masked_address) {
+            VAddr expected = masked_address;
+            __atomic_compare_exchange_n(other_address, &expected, INVALID_EXCLUSIVE_ADDRESS, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         }
     }
     return true;
+}
+
+void ExclusiveMonitor::LockStripe(VAddr masked_address) {
+    volatile int* held = &stripes[((masked_address >> 3) ^ (masked_address >> 9)) % STRIPE_COUNT].held;
+    for (unsigned spins = 0;; ++spins) {
+        if (__atomic_load_n(held, __ATOMIC_RELAXED) == 0 &&
+            __atomic_exchange_n(held, 1, __ATOMIC_ACQUIRE) == 0) {
+            return;
+        }
+        if (spins < 128) {
+            __builtin_ia32_pause();
+        } else {
+            std::this_thread::yield();  // its holder was descheduled
+        }
+    }
+}
+
+void ExclusiveMonitor::UnlockStripe(VAddr masked_address) {
+    __atomic_store_n(&stripes[((masked_address >> 3) ^ (masked_address >> 9)) % STRIPE_COUNT].held, 0,
+                     __ATOMIC_RELEASE);
+}
+
+bool ExclusiveMonitor::TryLockAll() {
+    for (size_t i = 0; i < STRIPE_COUNT; ++i) {
+        if (__atomic_exchange_n(&stripes[i].held, 1, __ATOMIC_ACQUIRE) != 0) {
+            while (i-- > 0) {
+                __atomic_store_n(&stripes[i].held, 0, __ATOMIC_RELEASE);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+void ExclusiveMonitor::UnlockAll() {
+    for (Stripe& stripe : stripes) {
+        __atomic_store_n(&stripe.held, 0, __ATOMIC_RELEASE);
+    }
 }
 
 void ExclusiveMonitor::SetActiveProcessorCount(size_t count) {
-    Lock();
     count = std::min(count, exclusive_addresses.size());
-    const size_t active = std::min(active_processor_count, exclusive_addresses.size());
+    const size_t active = std::min(__atomic_load_n(&active_processor_count, __ATOMIC_SEQ_CST),
+                                   exclusive_addresses.size());
     for (size_t i = count; i < active; ++i) {
-        exclusive_addresses[i] = INVALID_EXCLUSIVE_ADDRESS;
+        __atomic_store_n(&exclusive_addresses[i], INVALID_EXCLUSIVE_ADDRESS, __ATOMIC_SEQ_CST);
     }
-    active_processor_count = count;
-    Unlock();
+    __atomic_store_n(&active_processor_count, count, __ATOMIC_SEQ_CST);
 }
 
 VAddr ExclusiveMonitor::GetProcessorReservation(size_t processor_id) {
-    Lock();
-    const VAddr address = exclusive_addresses[processor_id];
-    Unlock();
-    return address;
+    return __atomic_load_n(&exclusive_addresses[processor_id], __ATOMIC_SEQ_CST);
 }
 """
-MONITOR_REPLACEMENTS = [(MONITOR_SCAN_OLD, MONITOR_SCAN_NEW)]
+MONITOR_CLEAR_OLD = """    Lock();
+    std::fill(exclusive_addresses.begin(), exclusive_addresses.end(), INVALID_EXCLUSIVE_ADDRESS);
+    Unlock();
+"""
+MONITOR_CLEAR_NEW = """    for (VAddr& every_address : exclusive_addresses) {
+        __atomic_store_n(&every_address, INVALID_EXCLUSIVE_ADDRESS, __ATOMIC_SEQ_CST);
+    }
+"""
+MONITOR_CLEAR_ONE_OLD = """    Lock();
+    exclusive_addresses[processor_id] = INVALID_EXCLUSIVE_ADDRESS;
+    Unlock();
+"""
+MONITOR_CLEAR_ONE_NEW = """    __atomic_store_n(&exclusive_addresses[processor_id], INVALID_EXCLUSIVE_ADDRESS, __ATOMIC_SEQ_CST);
+"""
+MONITOR_INCLUDE_OLD = """#include <algorithm>
+"""
+MONITOR_INCLUDE_NEW = """#include <algorithm>
+#include <thread>
+"""
+MONITOR_REPLACEMENTS = [(MONITOR_SCAN_OLD, MONITOR_SCAN_NEW), (MONITOR_CLEAR_OLD, MONITOR_CLEAR_NEW),
+                        (MONITOR_CLEAR_ONE_OLD, MONITOR_CLEAR_ONE_NEW),
+                        (MONITOR_INCLUDE_OLD, MONITOR_INCLUDE_NEW)]
 
 # MRS CNTVCT_EL0, the virtual count, is what Linux user space reads (the vDSO,
 # libc++'s steady_clock without one, SQLCipher's entropy): with CNTVOFF_EL2 at

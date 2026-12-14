@@ -207,6 +207,18 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   device's sizes, LENS_FACING_FRONT unless configured as the rear camera
   (`GESHER_CAMERA_REAR_ID`; the test camera: BACK), one partial
   result, the available request/result/characteristics keys.
+- Explicit shared front/rear selection: `gesher-app cameras` lists the available
+  cameras; `gesher-app cameras both CAMERA_ID` lets the user choose one physical
+  Windows camera for apps requesting either facing. Gesher lists front and rear
+  aliases of that same capture source. This is an opt-in desktop adaptation,
+  not an additional physical camera: sizes, frame rates, autofocus, permissions
+  and camera privacy remain those of the real device. It does not promise
+  simultaneous capture through both aliases. `gesher-app cameras rear CAMERA_ID`
+  selects rear mounting only; `gesher-app cameras reset` clears the choice.
+  The selected Windows device's encoded identifier is stored with a `both:`
+  prefix in the existing `camera-rear` setting and passed through
+  `GESHER_CAMERA_REAR_ID`. Restart the running Gesher device after changing it.
+  A disconnected selection does not promote a different camera.
 - Rates and session capabilities (#56 C01): each size's minimum frame duration
   (and a JPEG's stall duration) is the fastest rate any of the device's native
   media types offers at that size (`MF_MT_FRAME_RATE` over YUY2, NV12, MJPG...;

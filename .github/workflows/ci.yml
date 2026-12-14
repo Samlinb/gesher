@@ -93,7 +93,7 @@ jobs:
         with:
           node-version: 20
       - name: Label approval, fork and exact-head QA contracts
-        run: node --test .github/scripts/label-automerge.test.js .github/scripts/app-required-checks.test.js .github/scripts/app-automerge-check.test.js
+        run: node --test .github/scripts/label-automerge.test.js .github/scripts/app-required-checks.test.js .github/scripts/app-automerge-check.test.js .github/scripts/cla.test.js
       - name: Owner-only runner routing and source ancestry contracts
         run: node --test .github/actions/runner-route/route.test.cjs
       - name: Workflow coverage and failure propagation
@@ -925,6 +925,7 @@ jobs:
           python3 tools/test_raw_syscall_contracts.py --sanitize
           python3 tools/test_deferred_rewrite_failures.py --sanitize
           python3 tools/test_msync_contracts.py --sanitize
+          python3 tools/test_mincore_contracts.py --sanitize
           python3 tools/test_retriever_frame_contracts.py --sanitize
           python3 tools/test_i420_crop.py --sanitize --negative-controls
           python3 tools/test_utc_time_contracts.py --sanitize
@@ -1062,6 +1063,10 @@ jobs:
           python3 tools/test_surface_geometry_contracts.py --sanitize
           python3 tools/test_video_scaling_contracts.py --sanitize
           python3 tools/test_native_window_dispatch.py --sanitize
+
+      - name: Surface harness lifecycle ownership and readback diagnostics
+        if: matrix.group == 'media'
+        run: python3 tools/test_surface_readback_diagnostics.py --pwsh "$(command -v pwsh)" --out "$RUNNER_TEMP/surface-readback-controls"
 
       - name: Physical keys, sensor flushes, directory walks and futex contracts
         if: matrix.group == 'platform'
@@ -1258,6 +1263,7 @@ jobs:
         if: matrix.group == 'java'
         run: |
           python3 tools/test_java_performance_contracts.py --java-home "$JAVA_HOME"
+          python3 tools/test_content_observer_policy.py --java-home "$JAVA_HOME"
           python3 tools/test_storage_stats_scans.py --java-home "$JAVA_HOME"
           python3 tools/test_launcher_log_contracts.py --java-home "$JAVA_HOME"
           python3 tools/test_launcher_tail_io.py --java-home "$JAVA_HOME"

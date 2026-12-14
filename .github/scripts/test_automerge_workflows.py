@@ -11,6 +11,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class QueueWorkflows(unittest.TestCase):
+    def test_cla_reminders_use_hosted_trusted_default_branch_code(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/cla.yml').read_text())
+        events = doc[True]
+        self.assertNotIn('pull_request_target', events)
+        self.assertEqual(set(events['workflow_run']['workflows']), {'ci', 'arm64-windows'})
+        self.assertTrue({'requested', 'completed'} <= set(events['workflow_run']['types']))
+        self.assertTrue({'issue_comment', 'schedule', 'workflow_dispatch'} <= set(events))
+        self.assertEqual(doc['concurrency'], {'group': 'gesher-cla', 'queue': 'max'})
+        job = doc['jobs']['cla']
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertIn("github.event.comment.user.type != 'Bot'", job['if'])
+        checkout = job['steps'][0]['with']
+        self.assertEqual(checkout['ref'], '${{ github.event.repository.default_branch }}')
+        self.assertFalse(checkout['persist-credentials'])
+        self.assertEqual(set(checkout['sparse-checkout'].splitlines()),
+                         {'.github/cla', '.github/scripts'})
+        self.assertEqual(doc['permissions'], {'contents': 'write', 'pull-requests': 'write',
+                                             'issues': 'write', 'statuses': 'write'})
+        token = next(step for step in job['steps'] if step.get('id') == 'gesher-bot')['with']
+        self.assertEqual(token['repositories'], '${{ steps.repo.outputs.name }}')
+        self.assertEqual(job['steps'][-1]['env']['GESHER_BOT_SLUG'],
+                         '${{ steps.gesher-bot.outputs.app-slug }}')
+        self.assertIn('appSlug: process.env.GESHER_BOT_SLUG', job['steps'][-1]['with']['script'])
+        self.assertNotIn('github.event', job['steps'][-1]['with']['script'])
+
     def test_bot_required_checks_use_only_trusted_scripts_and_reporting_permissions(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/required-checks.yml').read_text())
         self.assertEqual(doc['permissions'], {'contents': 'read'})

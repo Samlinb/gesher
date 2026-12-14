@@ -568,6 +568,14 @@ const SyscallMap kSyscalls[] = {
     {231, "munlockall", 'i'},  {233, "madvise", 'i'},     {278, "getrandom", 'l'},
     {279, "memfd_create", 'i'}, {284, "mlock2", 'i'},
     {260, "wait4", 'i'},
+    // These calls share libc's layout. Raw signal and wait syscalls below
+    // need their kernel argument layout and timeout writeback instead.
+    {49, "chdir", 'i'},       {199, "socketpair", 'i'},  {200, "bind", 'i'},
+    {201, "listen", 'i'},     {202, "accept", 'i'},      {204, "getsockname", 'i'},
+    {205, "getpeername", 'i'}, {206, "sendto", 'l'},      {207, "recvfrom", 'l'},
+    {208, "setsockopt", 'i'}, {209, "getsockopt", 'i'},  {210, "shutdown", 'i'},
+    {211, "sendmsg", 'l'},    {212, "recvmsg", 'l'},     {227, "msync", 'i'},
+    {232, "mincore", 'i'},    {242, "accept4", 'i'},
 };
 std::unordered_map<uint32_t, std::pair<void*, char>> g_syscalls;
 
@@ -878,6 +886,53 @@ void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int 
   return p;
 }
 
+struct KernelTimespec {
+  int64_t tv_sec;
+  int64_t tv_nsec;
+};
+struct KernelSigsetArg {
+  uint64_t mask;
+  uint64_t size;
+};
+void* g_raw_ppoll = nullptr;
+void* g_raw_pselect = nullptr;
+void* g_sigprocmask = nullptr;
+
+bool GuestWaitMask(const KernelTimespec* ts, const void* mask, uint64_t sigsetsize) {
+  if (ts != nullptr && (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000)) {
+    SetErrno(kEINVAL);
+    return false;
+  }
+  if (mask == nullptr) return true;  // the kernel ignores size without a mask
+  SetErrno(sigsetsize != 8 ? kEINVAL : kENOSYS);
+  // The shim cannot yet replace the mask atomically with entering the wait.
+  return false;
+}
+
+int64_t GuestPpoll(void* fds, uint32_t n, KernelTimespec* ts, const void* mask,
+                    uint64_t sigsetsize) {
+  if (!GuestWaitMask(ts, mask, sigsetsize)) return -1;
+  if (g_raw_ppoll == nullptr) { SetErrno(kENOSYS); return -1; }
+  return reinterpret_cast<int(GESHER_SYSV*)(void*, uint32_t, KernelTimespec*)>(g_raw_ppoll)(
+      fds, n, ts);
+}
+
+int64_t GuestPselect6(int nfds, void* r, void* w, void* e, KernelTimespec* ts,
+                      const KernelSigsetArg* arg) {
+  const void* mask = arg != nullptr ? reinterpret_cast<const void*>(arg->mask) : nullptr;
+  const uint64_t sigsetsize = arg != nullptr ? arg->size : 0;
+  if (!GuestWaitMask(ts, mask, sigsetsize)) return -1;
+  if (g_raw_pselect == nullptr) { SetErrno(kENOSYS); return -1; }
+  return reinterpret_cast<int(GESHER_SYSV*)(int, void*, void*, void*, KernelTimespec*)>(
+      g_raw_pselect)(nfds, r, w, e, ts);
+}
+
+int64_t GuestRtSigprocmask(int how, const void* in, void* out, uint64_t sigsetsize) {
+  if (sigsetsize != 8) { SetErrno(kEINVAL); return -1; }
+  if (g_sigprocmask == nullptr) { SetErrno(kENOSYS); return -1; }
+  return reinterpret_cast<int(GESHER_SYSV*)(int, const void*, void*)>(g_sigprocmask)(how, in, out);
+}
+
 struct KernelSigaction {
   uint64_t handler;
   uint64_t flags;
@@ -921,6 +976,18 @@ int64_t GuestRtSigaction(int sig, const KernelSigaction* in, KernelSigaction* ou
 // libc-style result: -1 with errno set on failure.
 int64_t DoSyscall(uint64_t nr, const int64_t a[6]) {
   switch (nr) {
+    case 72:  // pselect6: sixth argument is {mask pointer, size}, not sigset_t*
+      return GuestPselect6(static_cast<int>(a[0]), reinterpret_cast<void*>(a[1]),
+                            reinterpret_cast<void*>(a[2]), reinterpret_cast<void*>(a[3]),
+                            reinterpret_cast<KernelTimespec*>(a[4]),
+                            reinterpret_cast<const KernelSigsetArg*>(a[5]));
+    case 73:  // ppoll: kernel nfds is unsigned int, timeout is in/out
+      return GuestPpoll(reinterpret_cast<void*>(a[0]), static_cast<uint32_t>(a[1]),
+                        reinterpret_cast<KernelTimespec*>(a[2]), reinterpret_cast<const void*>(a[3]),
+                        static_cast<uint64_t>(a[4]));
+    case 135:  // rt_sigprocmask: size is required even when just reading the mask
+      return GuestRtSigprocmask(static_cast<int>(a[0]), reinterpret_cast<const void*>(a[1]),
+                                reinterpret_cast<void*>(a[2]), static_cast<uint64_t>(a[3]));
     case 98:   // futex -> the shim's syscall(SYS_futex = 202)
     case 178:  // gettid -> SYS_gettid = 186
       if (g_host_syscall == nullptr) break;
@@ -1420,6 +1487,9 @@ bool InitGuestLibc() {
     if (*f.host != nullptr) Override(f.name, f.wrapper);
   }
   g_sigaction = Host("sigaction");
+  g_raw_ppoll = Host("__gesher_raw_ppoll");
+  g_raw_pselect = Host("__gesher_raw_pselect");
+  g_sigprocmask = Host("sigprocmask");
 
   g_spawn_addopen = Host("posix_spawn_file_actions_addopen");
   if (g_open) {
