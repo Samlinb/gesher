@@ -5,6 +5,8 @@
 # propagation. Device commands use authenticated private IPC instead of this VM;
 # private_device_launcher_test covers that boundary with an explicit IPC stand-in,
 # and the signed/portable/E2E jobs exercise the real installed private service.
+# The final helper case uses the original installed ART runtime, isolated public
+# metadata and a denied legacy data directory to exercise real Java bootstrap.
 param(
     [Parameter(Mandatory = $true)][string] $AppPath,
     [string] $LauncherPath = '',
@@ -51,7 +53,8 @@ public static class StandInVm {
         foreach (var name in new[] { "ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_DATA", "ANDROID_I18N_ROOT",
                                      "ANDROID_TZDATA_ROOT", "GESHER_PROFILE", "GESHER_PORTABLE",
                                      "GESHER_LAUNCH_ERROR_FILE", "GESHER_SANDBOX", "GESHER_MICROG_SPOOF",
-                                     "GESHER_CAMERA_REAR_ID" }) {
+                                     "GESHER_CAMERA_REAR_ID", "GESHER_PROPERTY_ROOT",
+                                     "GESHER_PROPERTY_ROOT_SESSION" }) {
             sb.Append("env:").Append(name).Append('=').Append(Environment.GetEnvironmentVariable(name) ?? "<unset>").Append('\n');
         }
         sb.Append("cwd=").Append(Environment.CurrentDirectory).Append('\n');
@@ -81,7 +84,8 @@ New-Installation $install
 
 $saved = @{}
 foreach ($name in 'GESHER_PROFILE', 'GESHER_PORTABLE', 'GESHER_LAUNCH_ERROR_FILE', 'GESHER_TEST_PROBE',
-                  'GESHER_TEST_EXIT', 'GESHER_SANDBOX', 'GESHER_MICROG_SPOOF', 'GESHER_CAMERA_REAR_ID') {
+                  'GESHER_TEST_EXIT', 'GESHER_SANDBOX', 'GESHER_MICROG_SPOOF', 'GESHER_CAMERA_REAR_ID',
+                  'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION', 'GESHER_PROPERTY_SESSION', 'GESHER_BINDER') {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 $probe = Join-Path $work 'probe.txt'
@@ -99,7 +103,12 @@ function Invoke-NativeApp([string] $Exe, [string[]] $Arguments, [int] $Exit = 0)
     $p = [Diagnostics.Process]::Start($psi)
     $err = $p.StandardError.ReadToEndAsync()
     $out = $p.StandardOutput.ReadToEndAsync()
-    if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$Exe $($psi.Arguments) did not exit within 60 s" }
+    if (-not $p.WaitForExit(60000)) {
+        # Keep the owned native launcher alive until taskkill has also found its
+        # ART child; killing only the parent would leave that child running.
+        & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F | Out-Null
+        throw "$Exe $($psi.Arguments) did not exit within 60 s"
+    }
     $p.WaitForExit()
     $lines = if (Test-Path -LiteralPath $probe) { @([IO.File]::ReadAllLines($probe)) } else { @() }
     [pscustomobject]@{
@@ -276,6 +285,40 @@ try {
     }
     $stamp = [IO.File]::ReadAllText((Join-Path $profileDir 'system\.gesher-runtime-app.version'))
     Assert-NativeApp ($stamp -eq ([IO.Path]::GetFullPath($install) + "`n1.2.3")) "the runtime version stamp: $stamp"
+
+    # This stand-in observes the native helper's environment and early failure;
+    # the installed ART case below separately proves actual Java bootstrap.
+    $helperData = Join-Path $profileDir 'public-shell\desktop\helper-data'
+    $env:GESHER_PROPERTY_ROOT = Join-Path $work 'inherited property root'
+    $env:GESHER_PROPERTY_ROOT_SESSION = 'single-native-helper-contract'
+    try {
+        $helperArgs = @('public-shell-helper', 'report-installed', (Join-Path $work 'public report.txt'),
+            (Join-Path $profileDir 'public-shell'), (Join-Path $work 'public receipt.properties'))
+        $r = Invoke-NativeApp $exe $helperArgs
+        $main = Get-MainClassArguments $r
+        Assert-NativeApp ($r.Code -eq 0 -and $main[0] -eq 'com.gesher.app.shell.PublicAppShell' -and
+            $main[1] -eq 'report-installed') 'the desktop helper reaches PublicAppShell'
+        Assert-NativeApp ($r.Env['ANDROID_DATA'] -eq (& $noDrive $helperData) -and
+            (Test-Path -LiteralPath $helperData -PathType Container)) 'the helper creates and uses public desktop runtime data'
+        Assert-NativeApp ($r.Env['GESHER_PROPERTY_ROOT'] -eq '<unset>' -and
+            $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq '<unset>') 'the helper clears both inherited property-root bindings'
+        Assert-NativeApp ($r.Env['GESHER_SANDBOX'] -eq '<unset>') 'the helper keeps the desktop identity route'
+        $r = Invoke-NativeApp $exe @('apk-icon', $apk)
+        Assert-NativeApp ($r.Env['ANDROID_DATA'] -eq (& $noDrive (Join-Path $profileDir 'data')) -and
+            $r.Env['GESHER_PROPERTY_ROOT'] -eq $env:GESHER_PROPERTY_ROOT -and
+            $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq $env:GESHER_PROPERTY_ROOT_SESSION) 'ordinary entry retains its data and inherited property bindings'
+        Remove-Item -LiteralPath $helperData
+        [IO.File]::WriteAllText($helperData, 'not a directory')
+        $r = Invoke-NativeApp $exe $helperArgs
+        Assert-NativeApp ($r.Code -ne 0 -and $r.Args.Count -eq 0 -and
+            $r.Output.Contains('cannot create public shell runtime directory')) 'an unusable helper-data path fails before starting the VM'
+    } finally {
+        Remove-Item -LiteralPath $helperData -Force -ErrorAction SilentlyContinue
+        foreach ($name in 'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION') {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+    }
+
     # A changed runtime file with the same size and stamp is refreshed after an upgrade.
     [IO.File]::WriteAllText((Join-Path $install 'build.prop'), "ro.build.version.sdk=37`n")
     (Get-Item (Join-Path $install 'build.prop')).LastWriteTimeUtc = (Get-Item (Join-Path $profileDir 'system\build.prop')).LastWriteTimeUtc
@@ -390,6 +433,11 @@ try {
     $r = Invoke-NativeApp (Join-Path $portable 'App\gesher-app.exe') @('apk-icon', $apk)
     Assert-NativeApp ($r.Env['GESHER_PORTABLE'] -eq '1') "GESHER_PORTABLE in a portable layout: $($r.Env['GESHER_PORTABLE'])"
     Assert-NativeApp ($r.Env['GESHER_PROFILE'] -eq (Join-Path $portable 'Data')) "the portable profile: $($r.Env['GESHER_PROFILE'])"
+    $r = Invoke-NativeApp (Join-Path $portable 'App\gesher-app.exe') @('public-shell-helper', 'remove', 'com.gesher.fixture', (Join-Path $portable 'Data\public-shell'))
+    $portableHelperData = Join-Path $portable 'Data\public-shell\desktop\helper-data'
+    Assert-NativeApp ($r.Code -eq 0 -and $r.Env['GESHER_PORTABLE'] -eq '1' -and
+        $r.Env['ANDROID_DATA'] -eq (& $noDrive $portableHelperData) -and
+        (Test-Path -LiteralPath $portableHelperData -PathType Container)) 'the portable helper uses its own public desktop runtime data'
     $env:GESHER_PROFILE = $profileDir
 
     # A VM that cannot start fails, with a message.
@@ -408,6 +456,89 @@ try {
         Assert-NativeApp ($r.Code -eq 5) "gesher-launch passes on gesher-app.exe's exit code: $($r.Code) $($r.Output)"
         Assert-NativeApp (($main -join '|') -eq "com.gesher.app.Launcher|apk-icon|$(& $noDrive $apk)") "gesher-launch -> gesher-app.exe -> Launcher: $($main -join ' | ')"
         Assert-NativeApp ($r.Output.Contains('stand-in vm output')) "gesher-launch passes on the output: $($r.Output)"
+    }
+
+    # Real installed ART, not the copied VM stand-in: public metadata completion
+    # must bootstrap with inaccessible legacy data and a stale inherited root.
+    # Keep the temporary profile on the installed executable's drive, as required
+    # by the native entrypoint (the caller's normal TEMP may be on another drive).
+    $helperParent = [IO.Path]::GetTempPath()
+    if ([IO.Path]::GetPathRoot($helperParent) -ine [IO.Path]::GetPathRoot($AppPath)) {
+        $helperParent = Split-Path -Parent $AppPath
+    }
+    $helperWork = Join-Path $helperParent ('gesher-installed-helper-' + [Guid]::NewGuid().ToString('N'))
+    $legacyData = Join-Path $helperWork 'data'
+    $legacyMarker = Join-Path $legacyData 'legacy-marker.txt'
+    $legacyAcl = $null
+    $legacyMarkerAcl = $null
+    try {
+        New-Item -ItemType Directory -Force $legacyData | Out-Null
+        [IO.File]::WriteAllText($legacyMarker, 'sealed legacy data')
+        $legacyAcl = Get-Acl -LiteralPath $legacyData
+        $legacyMarkerAcl = Get-Acl -LiteralPath $legacyMarker
+        $deniedAcl = Get-Acl -LiteralPath $legacyData
+        $deniedMarkerAcl = Get-Acl -LiteralPath $legacyMarker
+        # Deny data access for this exact identity, including an elevated test
+        # runner, but retain ReadPermissions/ChangePermissions for restoration.
+        # Apply an explicit deny to each object: an existing file's explicit
+        # allows can take precedence over a deny inherited from its parent.
+        $deny = [Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent().User,
+            [Security.AccessControl.FileSystemRights]'ReadData, WriteData, AppendData, Delete',
+            [Security.AccessControl.InheritanceFlags]::None,
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Deny)
+        $deniedAcl.AddAccessRule($deny)
+        $deniedMarkerAcl.AddAccessRule($deny)
+        Set-Acl -LiteralPath $legacyData -AclObject $deniedAcl
+        Set-Acl -LiteralPath $legacyMarker -AclObject $deniedMarkerAcl
+        $sealedSddl = (Get-Acl -LiteralPath $legacyData).Sddl
+        $sealedMarkerSddl = (Get-Acl -LiteralPath $legacyMarker).Sddl
+        $denied = $false
+        try { $file = [IO.File]::OpenRead($legacyMarker); $file.Dispose() }
+        catch [UnauthorizedAccessException] { $denied = $true }
+        Assert-NativeApp $denied 'the real helper fixture denies desktop reads of legacy data'
+        $denied = $false
+        try { [IO.File]::WriteAllText((Join-Path $legacyData 'unexpected-write.txt'), 'must be denied') }
+        catch [UnauthorizedAccessException] { $denied = $true }
+        Assert-NativeApp $denied 'the real helper fixture denies desktop writes to legacy data'
+
+        $report = Join-Path $helperWork 'public report.txt'
+        $receipt = Join-Path $helperWork 'public receipt.properties'
+        $staleRoot = Join-Path $helperWork 'invalid-property-root'
+        [IO.File]::WriteAllText($report, "package=com.gesher.fixture`ninstalled_version_code=1`n")
+        [IO.File]::WriteAllText($receipt, "format=Gesher public shell v1`npackage=com.gesher.fixture`nversion_code=42`nversion_name=Helper fixture`n")
+        [IO.File]::WriteAllText($staleRoot, 'not a directory')
+        $env:GESHER_PROFILE = $helperWork
+        Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+        $env:GESHER_PROPERTY_SESSION = 'native-helper-' + [Guid]::NewGuid().ToString('N')
+        $env:GESHER_PROPERTY_ROOT_SESSION = 'single-' + $env:GESHER_PROPERTY_SESSION
+        $env:GESHER_PROPERTY_ROOT = $staleRoot
+        $env:GESHER_SANDBOX = 'appcontainer-trusted'
+        $r = Invoke-NativeApp $AppPath @('public-shell-helper', 'report-installed', $report,
+            (Join-Path $helperWork 'public-shell'), $receipt)
+        Assert-NativeApp ($r.Code -eq 0) "installed PublicAppShell bootstraps with sealed legacy data and an invalid inherited property root: $($r.Code) $($r.Output)"
+        Assert-NativeApp ([IO.File]::ReadAllText($report) -ceq "package=com.gesher.fixture`ninstalled_version_code=42`ninstalled_version_name=Helper fixture`n") 'real Java helper completes the public installed-version report'
+        $propertyDirectory = Join-Path $helperWork 'public-shell\desktop\helper-data\system\gesher-properties'
+        Assert-NativeApp (@(Get-ChildItem -LiteralPath $propertyDirectory -Filter '*.area' -File).Count -gt 0) 'real property bootstrap publishes its area under helper-data'
+        Assert-NativeApp ([IO.File]::ReadAllText($staleRoot) -ceq 'not a directory') 'the invalid inherited property root remains untouched'
+        Assert-NativeApp ((Get-Acl -LiteralPath $legacyData).Sddl -ceq $sealedSddl) 'the helper preserves the denied legacy data ACL'
+        Assert-NativeApp ((Get-Acl -LiteralPath $legacyMarker).Sddl -ceq $sealedMarkerSddl) 'the helper preserves the denied legacy marker ACL'
+        Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl
+        Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl
+        Assert-NativeApp ([IO.File]::ReadAllText($legacyMarker) -ceq 'sealed legacy data' -and
+            @(Get-ChildItem -LiteralPath $legacyData -Force).Count -eq 1) 'the helper leaves legacy data unchanged'
+        Write-Host 'PASS  installed PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
+    } finally {
+        try {
+            if ($null -ne $legacyAcl) { Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl }
+        } finally {
+            try {
+                if ($null -ne $legacyMarkerAcl) { Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl }
+            } finally {
+                Remove-Item -LiteralPath $helperWork -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }

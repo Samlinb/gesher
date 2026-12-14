@@ -985,7 +985,22 @@ int wmain(int argc, wchar_t* argv[]) {
 
   SetEnvironmentVariableW(L"ANDROID_ROOT", no_drive(JoinPath(root, L"system")).c_str());
   SetEnvironmentVariableW(L"ANDROID_ART_ROOT", no_drive(JoinPath(root, L"art")).c_str());
-  SetEnvironmentVariableW(L"ANDROID_DATA", no_drive(JoinPath(root, L"data")).c_str());
+  // After private-data migration, root\data is sealed to the protected runtime
+  // identity (Access Denied for the desktop user). The desktop-only
+  // PublicAppShell helper never reads private app data and only needs a
+  // desktop-writable ANDROID_DATA for ART/system_properties bootstrap.
+  const std::wstring android_data =
+      desktop_helper ? JoinPath(root, L"public-shell\\desktop\\helper-data")
+                     : JoinPath(root, L"data");
+  if (desktop_helper) {
+    if (!CreateDirRecursive(android_data)) {
+      PrintErrorLine(L"gesher-app: cannot create public shell runtime directory: " + android_data);
+      return 1;
+    }
+    SetEnvironmentVariableW(L"GESHER_PROPERTY_ROOT", nullptr);
+    SetEnvironmentVariableW(L"GESHER_PROPERTY_ROOT_SESSION", nullptr);
+  }
+  SetEnvironmentVariableW(L"ANDROID_DATA", no_drive(android_data).c_str());
   SetEnvironmentVariableW(L"ANDROID_I18N_ROOT", no_drive(JoinPath(root, L"i18n")).c_str());
   SetEnvironmentVariableW(L"ANDROID_TZDATA_ROOT", no_drive(JoinPath(here, L"tzdata")).c_str());
 
