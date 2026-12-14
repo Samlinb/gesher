@@ -1000,6 +1000,22 @@
       "en": "Could not open the sponsorship page: ⁨{0}⁩",
       "he": "לא ניתן לפתוח את עמוד התמיכה: ⁨{0}⁩"
     },
+    "cp_btn_export_logs": {
+      "en": "Export full diagnostics",
+      "he": "ייצא לוגים לאבחון מלא"
+    },
+    "cp_logs_current": {
+      "en": "Open the current runtime logs location",
+      "he": "פתח את מיקום הלוגים של המערכת הנוכחית"
+    },
+    "cp_logs_export_offer": {
+      "en": "Current logs location:\n{0}\n\nThis folder is unavailable or protected. Export full diagnostics to a ZIP file? Windows may request administrator approval.",
+      "he": "מיקום הלוגים הנוכחי:\n{0}\n\nהתיקייה אינה זמינה או מוגנת. לייצא אבחון מלא לקובץ ZIP? ייתכן ש־Windows יבקש אישור מנהל."
+    },
+    "cp_logs_partial": {
+      "en": "The archive was saved, but some logs could not be collected. See collection.txt and protected/collection.tsv inside the ZIP for details.",
+      "he": "הארכיון נשמר, אך לא ניתן היה לאסוף חלק מהלוגים. הפרטים נמצאים בקבצים collection.txt ו־protected/collection.tsv בתוך ה־ZIP."
+    },
     "cp_btn_open_logs": {
       "en": "Open logs location",
       "he": "פתח את מיקום הלוגים"

@@ -43,7 +43,9 @@ inline bool Valid(PrivateDeviceOperation op, size_t count) {
     case PrivateDeviceOperation::kStatus:
     case PrivateDeviceOperation::kList:
     case PrivateDeviceOperation::kShutdown: return count == 0;
-    case PrivateDeviceOperation::kReserveUsbSession: return count == 0;
+    case PrivateDeviceOperation::kReserveUsbSession:
+    case PrivateDeviceOperation::kLogsLocation: return count == 0;
+    case PrivateDeviceOperation::kExportLogs: return count == 1;
     case PrivateDeviceOperation::kPublicShell: return count <= 1;
     case PrivateDeviceOperation::kInstall: return count >= 1 && count <= 128;
     case PrivateDeviceOperation::kCommand: return count >= 1 && count <= 128;
@@ -57,6 +59,6 @@ inline bool Valid(PrivateDeviceOperation op, size_t count) {
 inline bool Sensitive(PrivateDeviceOperation op) {
   return op == PrivateDeviceOperation::kUninstall || op == PrivateDeviceOperation::kClearData ||
       op == PrivateDeviceOperation::kBackup || op == PrivateDeviceOperation::kCommand ||
-      op == PrivateDeviceOperation::kReserveUsbSession;
+      op == PrivateDeviceOperation::kReserveUsbSession || op == PrivateDeviceOperation::kExportLogs;
 }
 }  // namespace gesher::usb_storage::private_device_wire

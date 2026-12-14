@@ -118,3 +118,41 @@ starts the first device more slowly once.
   the 8 KiB bound of a Java line without a newline, or by a native stderr
   write in the middle of one, is redacted only in the part that still
   matches.
+
+## Protected runtime diagnostics (0.4 and later)
+
+The installed protected runtime writes active logs under
+`%ProgramData%\Gesher Protected Android\<desktop SID>\desktop-<profile hash>\logs`.
+The profile hash is SHA256 of the native launcher's normalized profile encoded as
+UTF-16LE (the default profile hashes the empty string). Broker lifecycle records
+`protected-startup.log` and `protected-installation.log` are in the installed
+`Gesher Raw USB Broker` directory. The old profile logs still contain Control
+Center diagnostics and pre-migration history, but are not the active device logs.
+
+The Control Center's **Open logs location** resolves the current native location
+without booting the device. If Windows denies access, or startup failed before
+that folder was created, it displays the actual path and offers full diagnostics
+export. Explorer is not elevated and protected ACLs are not changed.
+
+**Export full diagnostics**, also available in error dialogs, requests UAC for
+protected collection and saves a ZIP selected by the desktop user. The authority
+authenticates the original desktop session, including when a different admin
+supplies UAC credentials. It collects broker lifecycle records and every regular
+file in the active runtime log directory, independently of realm creation,
+migration and boot. It opens destination files under the desktop token, rejects
+reparse points and hard-linked source logs, and does not change source data.
+The unelevated helper adds the desktop profile's logs. Live files are copied to
+their initial length; subsequent appends belong to a later collection.
+
+`collection.txt` records collection time and desktop-side failures;
+`protected/collection.tsv` records each protected source and its Win32 result.
+Missing, locked or unsupported entries produce a visibly incomplete archive,
+with successfully collected files retained. UAC/file-picker cancellation does
+not produce an archive. Log data is streamed to files, not through the bounded
+CLI reply, so large logs are not truncated to the protocol's 4 MiB limit.
+
+CLI: `gesher-app logs-location` prints the active protected log directory;
+`gesher-app export-logs <new-directory>` collects protected logs and a report
+into a new desktop-owned directory. Export requires administrator consent and
+returns a nonzero status on partial collection; inspect `collection.tsv` and
+retain the successful files in that case.
