@@ -59,6 +59,7 @@
                 </ScrollViewer>
             </Grid>
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Name="BtnDiagnostics" Visibility="Collapsed" Margin="0,0,10,0"/>
                 <Button Name="BtnOk" IsDefault="True" IsCancel="True" MinWidth="85"/>
             </StackPanel>
         </Grid>

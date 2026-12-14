@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "private_device_control.h"
 #include "private_device_wire.h"
+#include "private_device_diagnostics.h"
 #include <aclapi.h>
 #include <sddl.h>
 #include <wtsapi32.h>
@@ -162,6 +163,10 @@ class Authority {
     const auto desktop_sid = Sid(raw), caller_sid = Sid(primary);
     if (desktop_sid.empty() || caller_sid.empty() || (!elevated && desktop_sid != caller_sid)) return ERROR_ACCESS_DENIED;
     if (wire::Sensitive(request.operation) && !elevated) return ERROR_ELEVATION_REQUIRED;
+    // Diagnostics must remain available when realm startup/migration fails.
+    if (request.operation == PrivateDeviceOperation::kLogsLocation ||
+        request.operation == PrivateDeviceOperation::kExportLogs)
+      return PrivateDeviceDiagnostics(request, directory_, desktop_sid, raw, &reply->output);
     if (request.legacy_documents_drive) {
       if (request.operation != PrivateDeviceOperation::kEnsureDevice || !request.arguments.empty()) return ERROR_INVALID_PARAMETER;
       if (!elevated) return ERROR_ELEVATION_REQUIRED;

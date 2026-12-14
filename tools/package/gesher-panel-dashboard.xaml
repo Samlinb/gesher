@@ -403,7 +403,8 @@
                 </Grid.ColumnDefinitions>
                 <TextBlock Name="StatusMessage" Grid.Column="0" Text="{DynamicResource Text_cp_status_ready}" FontSize="12" Foreground="#475467" VerticalAlignment="Center"/>
                 <ProgressBar Name="ActivityBar" Grid.Column="1" Width="140" Height="6" IsIndeterminate="False" Visibility="Hidden" VerticalAlignment="Center"/>
-                <Button Name="BtnOpenLogs" Grid.Column="2" Content="{DynamicResource Text_cp_btn_open_logs}" Padding="8,3" FontSize="12" BorderThickness="0" Foreground="#175CD3" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal"><Button Name="BtnExportLogs" Content="{DynamicResource Text_cp_btn_export_logs}" Padding="8,3" FontSize="12" Margin="12,0,0,0"/>
+                <Button Name="BtnOpenLogs" Content="{DynamicResource Text_cp_btn_open_logs}" Padding="8,3" FontSize="12" BorderThickness="0" Foreground="#175CD3" Margin="12,0,0,0" VerticalAlignment="Center"/></StackPanel>
             </Grid>
             </StackPanel>
         </Border>

@@ -6,7 +6,7 @@ $package = [IO.Path]::GetFullPath($PackageDirectory)
 . (Join-Path $package 'gesher-ui.ps1')
 . (Join-Path $package 'gesher-panel-view.ps1')
 $manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../../tools/package/gesher.iss'))
-foreach ($file in 'gesher-panel-view.ps1','gesher-panel-dashboard.xaml','gesher-panel-confirm.xaml','gesher-panel-message.xaml') {
+foreach ($file in 'gesher-diagnostics.ps1','gesher-panel-view.ps1','gesher-panel-dashboard.xaml','gesher-panel-confirm.xaml','gesher-panel-message.xaml') {
     if (-not (Test-Path -LiteralPath (Join-Path $package $file))) { throw "Missing resource: $file" }
     if (-not $manifest.Contains(('Source: "{0}"; DestDir: "{{app}}"; Flags: ignoreversion' -f $file))) { throw "Unpackaged resource: $file" }
 }
@@ -29,6 +29,7 @@ foreach ($language in 'en','he') {
             if (-not $openLogs -or $openLogs.Content -cne (Get-GesherText 'cp_btn_open_logs')) {
                 throw 'Open logs location button missing or not localized'
             }
+            if ($view.FindName('BtnExportLogs').Content -cne (Get-GesherText 'cp_btn_export_logs')) { throw 'Export diagnostics button missing or not localized' }
             $list = $view.FindName('AppsList')
             $row = $list.ItemTemplate.LoadContent()
             if (-not $row) { throw 'Item template failed' }

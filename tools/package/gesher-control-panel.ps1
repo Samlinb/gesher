@@ -2175,6 +2175,12 @@ function Show-ModernMessageDialog {
     $dialog.Title = $Title
     $dialog.FindName('DialogMessage').Text = $Message
     $dialog.FindName('BtnOk').Content = Get-GesherText 'cp_dialog_ok'
+    $diagnostics = $dialog.FindName('BtnDiagnostics')
+    if ($IsError) {
+        $diagnostics.Visibility = 'Visible'
+        $diagnostics.Content = Get-GesherText 'cp_btn_export_logs'
+        $diagnostics.Add_Click({ Start-PanelDiagnostics 'Export' })
+    }
     $dialog.Owner = $window
     if ($window.Icon) { $dialog.Icon = $window.Icon }
     $btnOk = $dialog.FindName('BtnOk')
@@ -3011,11 +3017,20 @@ $btnProxyAll.Add_Click({
     if (Show-ProxyDialog) { $statusMessage.Text = Get-GesherText 'cp_proxy_saved' }
 })
 
-# The profile's logs folder (gesher-app.ps1 writes it; a portable install keeps its profile
-# beside the runtime), opened in File Explorer. Created first so a new install opens it too.
-function Open-PanelLogsFolder([string] $logs) {
-    [void][IO.Directory]::CreateDirectory($logs)
-    Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $logs + '"')
+# Run collection outside the dispatcher so UAC and large logs do not freeze
+# heartbeat/close processing in the Control Center.
+function Start-PanelDiagnostics([string] $Action) {
+    $helper = Join-Path $here 'gesher-diagnostics.ps1'
+    $env:GESHER_PANEL_UI_LANGUAGE = $script:GesherUiLanguage
+    # Encode literal PowerShell arguments, including a drive-root profile's
+    # trailing slash. Always use the installed Windows PowerShell WPF host,
+    # even if the panel itself was launched from PowerShell 7.
+    $command = "& '" + $helper.Replace("'", "''") + "' -Action '" + $Action +
+        "' -ProfileRoot '" + $root.Replace("'", "''") + "'"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $hostPath = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    Start-Process -FilePath $hostPath -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
 }
 
 $sponsorUrl = 'https://github.com/sponsors/palmoni5'
@@ -3034,13 +3049,15 @@ $btnSponsorHeader.ToolTip = $sponsorUrl
 $btnSponsorHeader.Add_Click($openSponsorPage)
 
 $btnOpenLogs = $window.FindName('BtnOpenLogs')
-$btnOpenLogs.ToolTip = Join-Path $root 'logs'
+$btnOpenLogs.ToolTip = Get-GesherText 'cp_logs_current'
 $btnOpenLogs.Add_Click({
-    try { Open-PanelLogsFolder (Join-Path $root 'logs') }
+    try { Start-PanelDiagnostics 'Open' }
     catch {
         Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_open_logs_failed' @($_.Exception.Message)) -IsError $true
     }
 })
+
+$window.FindName('BtnExportLogs').Add_Click({ Start-PanelDiagnostics 'Export' })
 
 # Attach click events through visual tree dispatcher
 $window.Resources['AppIsolationVisibility'] = if (Test-Path -LiteralPath (Join-Path $here 'gesher-app.exe')) {

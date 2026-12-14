@@ -301,6 +301,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   request.presentation.window_debug = GetEnvironmentVariableW(L"GESHER_WINDOW_DEBUG", nullptr, 0) != 0;
   int first_argument = start + 1;
   if (command == L"start") request.operation = PrivateDeviceOperation::kEnsureDevice;
+  else if (command == L"logs-location") request.operation = PrivateDeviceOperation::kLogsLocation;
+  else if (command == L"export-logs") request.operation = PrivateDeviceOperation::kExportLogs;
   else if (command == L"status") request.operation = PrivateDeviceOperation::kStatus;
   else if (command == L"list") request.operation = PrivateDeviceOperation::kList;
   else if (command == L"desktop-state") {
@@ -363,6 +365,9 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     wchar_t detach[8]{};
     GetEnvironmentVariableW(L"GESHER_LAUNCH_DETACH", detach, 8);
     if (!explicit_wait && !explicit_detach) request.arguments.push_back(detach[0] == L'1' ? u"--detach" : u"--wait");
+  } else if (request.operation == PrivateDeviceOperation::kExportLogs && request.arguments.size() == 1) {
+    request.arguments[0] = FullPath(request.arguments[0]);
+    if (request.arguments[0].empty()) return ERROR_INVALID_NAME;
   } else if (request.operation == PrivateDeviceOperation::kBackup && request.arguments.size() == 2) {
     request.arguments[1] = FullPath(request.arguments[1]);
     if (request.arguments[1].empty()) return ERROR_INVALID_NAME;

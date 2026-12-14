@@ -8,6 +8,7 @@ add_executable(gesher-usb-authority
   protected_identity.cc
   protected_runtime_session.cc
   private_device_authority.cc
+  private_device_diagnostics.cc
   private_device_client.cc
   desktop_resources.cc
   desktop_proxy.cc
@@ -125,3 +126,10 @@ target_compile_options(gesher-filesystem-host PRIVATE -Wall -Wextra -Werror -fex
 target_link_options(gesher-filesystem-host PRIVATE -municode)
 target_include_directories(gesher-filesystem-host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../posix/include)
 target_link_libraries(gesher-filesystem-host PRIVATE ole32 uuid shell32 user32 gdi32 comctl32 windowscodecs shlwapi mincore)
+
+add_executable(private_device_diagnostics_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/private_device_diagnostics_test.cc)
+set_target_properties(private_device_diagnostics_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(private_device_diagnostics_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(private_device_diagnostics_test PRIVATE -municode)
+target_link_libraries(private_device_diagnostics_test PRIVATE advapi32 bcrypt ole32 shell32 uuid)
