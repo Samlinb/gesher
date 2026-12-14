@@ -5,8 +5,8 @@ APK verification, resource-index generation, permission snapshot selection,
 native authenticated role and Windows spawn/ACL application are explicit boundaries.
 The synthetic resource sink records the prepared installation and host-file output;
 it does not substitute for the separate native APK-resource qualification.
-Production spawn order,
-environment filtering, layout selection and atomic file publication are real.
+Production spawn order, environment filtering, layout selection, atomic file
+publication and policy removal are real.
 The Windows launch fixture independently checks policy ACLs and replacement.
 """
 from __future__ import annotations
@@ -89,9 +89,18 @@ final class ApkEnrollmentVerifier {
     }
 }
 final class AppSandbox {
+    static boolean failPreparation;
+    static int retirements;
+    static String retiredPackage;
     static void prepareStoragePolicyFile(ApkPackage pkg, File file) throws IOException {
+        if (failPreparation) throw new IOException("fixture staged policy preparation failure");
         if (!Files.readString(file.toPath()).contains("installation=" + pkg.enabledStateOwner() + "\n"))
             throw new AssertionError("staged policy lost the package installation identity");
+    }
+    static void syncStorageAccess(String packageName, ExternalStorageAccess.Policy policy) {
+        if (policy != null) throw new AssertionError("removal did not revoke storage access");
+        retiredPackage = packageName;
+        ++retirements;
     }
 }
 final class Zygote {
@@ -185,6 +194,16 @@ public final class ProtectedStoragePublicationHost {
         Files.createDirectories(Path.of(args[0]));
         check(ExternalStorageAccess.policyFile("fixture.protected").toPath().equals(
                 Path.of(args[0], "system", "storage-policy", "fixture.protected")), "ordinary layout preserved");
+        ApkPackage pkg = new ApkPackage(Path.of(args[0], "base.apk").toString());
+        Path legacyFile = ExternalStorageAccess.policyFile(pkg.packageName).toPath();
+        ExternalStorageAccess.syncPackage(new PackageManagerService(), pkg);
+        check(Files.isRegularFile(legacyFile, LinkOption.NOFOLLOW_LINKS), "ordinary publication still uses a regular policy file");
+        Path sibling = legacyFile.resolveSibling("fixture.untouched");
+        Files.writeString(sibling, "other package snapshot");
+        ExternalStorageAccess.removePackage(null, pkg.packageName);
+        check(!Files.exists(legacyFile) && AppSandbox.retirements == 1
+                && pkg.packageName.equals(AppSandbox.retiredPackage), "ordinary policy removal still revokes access");
+        check(Files.readString(sibling).equals("other package snapshot"), "ordinary removal preserves neighboring policies");
         try { ExternalStorageAccess.configureProtectedRuntime(); throw new AssertionError("unprotected layout switch accepted"); }
         catch (SecurityException expected) { ++checks; }
         Zygote.protectedRole = true;
@@ -193,10 +212,27 @@ public final class ProtectedStoragePublicationHost {
                 Path.of(args[0], "system", "storage-policy", "fixture.protected", "policy")), "protected per-package layout");
         for (String invalid : new String[]{"../other", "fixture/other", "fixture\\other", "..", "", "fixture\u0000other"})
             check(ExternalStorageAccess.policyFile(invalid) == null, "policy path rejects invalid package");
-        Path legacyFile = Path.of(args[0], "system", "storage-policy", "fixture.protected");
-        Files.createDirectories(legacyFile.getParent());
+        Path removedLegacy = legacyFile.resolveSibling("fixture.retired");
+        Files.writeString(removedLegacy, "v=1\npkg=fixture.retired\nmode=MANAGER\n");
+        ExternalStorageAccess.removePackage(null, "fixture.retired");
+        check(!Files.exists(removedLegacy) && AppSandbox.retirements == 2
+                && "fixture.retired".equals(AppSandbox.retiredPackage), "protected removal deletes an unpublished legacy policy and revokes access");
+        check(Files.readString(sibling).equals("other package snapshot"), "legacy removal preserves neighboring policies");
         Files.writeString(legacyFile, "v=1\npkg=fixture.protected\nmode=SCOPED\n");
-        ApkPackage pkg = new ApkPackage(Path.of(args[0], "base.apk").toString());
+        AppSandbox.failPreparation = true;
+        try { spawn(pkg); throw new AssertionError("failed legacy conversion launched a process"); }
+        catch (UncheckedIOException expected) {
+            check(Zygote.calls == 0 && ResourcePublication.order.equals(List.of("resources")),
+                    "failed staged policy preparation prevents native admission during legacy conversion");
+            check(Files.isDirectory(legacyFile, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.exists(ExternalStorageAccess.policyFile(pkg.packageName).toPath()),
+                    "failed legacy conversion leaves no published policy");
+            try (var children = Files.list(legacyFile)) {
+                check(children.findAny().isEmpty(), "failed legacy conversion removes its temporary snapshot");
+            }
+        }
+        AppSandbox.failPreparation = false;
+        int resourcesBeforeLaunches = ResourcePublication.publications;
         check(spawn(pkg) == 701, "first launch publishes before native admission");
         check(Files.isDirectory(legacyFile)
                 && Files.isRegularFile(ExternalStorageAccess.policyFile("fixture.protected").toPath()),
@@ -205,7 +241,7 @@ public final class ProtectedStoragePublicationHost {
         check(spawn(pkg) == 702, "relaunch publishes current downgrade instead of reusing stale policy");
         SandboxOptOut.approved = true;
         check(spawn(pkg) == 703, "only the selected isolation decision reaches native admission");
-        check(ResourcePublication.publications == 3
+        check(ResourcePublication.publications == resourcesBeforeLaunches + 3
                 && ResourcePublication.order.equals(List.of("resources", "storage", "native")),
                 "every launch publishes its installed resource identity before storage and native admission");
         String policyBeforeFailure = Files.readString(ExternalStorageAccess.policyFile(pkg.packageName).toPath());
@@ -241,6 +277,18 @@ public final class ProtectedStoragePublicationHost {
                     && resourcePublications == ResourcePublication.publications && ResourcePublication.order.isEmpty(),
                     "failed verification precedes both publications and native admission");
         }
+        int retirements = AppSandbox.retirements;
+        ExternalStorageAccess.removePackage(new PackageManagerService(), pkg.packageName);
+        check(!Files.exists(ExternalStorageAccess.policyFile(pkg.packageName).toPath())
+                && Files.isDirectory(legacyFile) && AppSandbox.retirements == retirements + 1,
+                "protected removal retires the current policy while retaining its package directory");
+        ExternalStorageAccess.removePackage(null, pkg.packageName);
+        check(AppSandbox.retirements == retirements + 2 && !Files.exists(ExternalStorageAccess.policyFile(pkg.packageName).toPath()),
+                "repeated protected removal is idempotent and still reconciles revocation");
+        ExternalStorageAccess.removePackage(null, "fixture.absent");
+        check(!Files.exists(legacyFile.resolveSibling("fixture.absent")) && AppSandbox.retirements == retirements + 3,
+                "absent protected removal does not create a policy directory");
+        check(Files.readString(sibling).equals("other package snapshot"), "publication and removal leave neighboring legacy snapshots intact");
         System.out.println("Protected storage publication: " + checks + " checks; host filesystem, explicit APK/resource-index/native boundaries");
     }
 }
@@ -258,7 +306,8 @@ def main() -> None:
     policy = (ROOT / 'app/java/com/gesher/server/ExternalStorageAccess.java').read_text()
     methods = '\n'.join(function(policy, signature) for signature in (
         'static void configureProtectedRuntime()', 'public static File policyFile(',
-        'private static boolean isDataDirAvailable()', 'private static void writeAtomically('))
+        'private static boolean isDataDirAvailable()', 'private static void writeAtomically(',
+        'static void removePackage(PackageManagerService pm, String packageName)'))
     print('production spawn SHA256 ' + hashlib.sha256(spawn.encode()).hexdigest(), flush=True)
     print('production policy methods SHA256 ' + hashlib.sha256(methods.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix='gesher-protected-policy-') as temporary:
@@ -270,9 +319,14 @@ def main() -> None:
             'Device.java': 'package com.gesher.app; public class Device { public static String root; public static String dataDir() { return root; } }',
             'ExternalStorageAccess.java': '''package com.gesher.server;
 import java.io.*; import java.nio.file.*; import java.nio.charset.StandardCharsets; import java.util.Arrays;
+import java.util.concurrent.ConcurrentHashMap; import java.util.concurrent.atomic.AtomicLong;
 import com.gesher.app.Device;
 final class ExternalStorageAccess {
     private static volatile boolean sProtectedPolicyDirectories;
+    private static final Object PUBLICATION_LOCK = new Object();
+    private static final AtomicLong PUBLICATION_REVISION = new AtomicLong();
+    private record PackageKey(PackageManagerService pm, String name) {}
+    private static final ConcurrentHashMap<PackageKey, Object> FAILURES = new ConcurrentHashMap<>();
     enum Mode { MANAGER, SCOPED }
     record Policy(Mode mode, int mediaMask) {}
     static Mode mode = Mode.MANAGER;
