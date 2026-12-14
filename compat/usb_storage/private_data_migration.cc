@@ -381,7 +381,10 @@ std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identi
   Digest hash;
   for (const auto& node : nodes) {
     hash.Add(node.relative.c_str(), (node.relative.size() + 1) * sizeof(wchar_t)); if (identities) hash.Add(&node.id, sizeof(node.id));
-    const BYTE kind = node.directory ? 1 : (node.fifo ? 2 : 0); hash.Add(&kind, sizeof(kind));
+    // Version-2 journals already contain this digest for regular files and
+    // directories. Keep their byte sequence unchanged so interrupted migrations
+    // can resume after an upgrade; only the newly supported FIFO kind adds a tag.
+    if (node.fifo) hash.Add(&kReparseTagLxFifo, sizeof(kReparseTagLxFifo));
     const auto ea = Eas(node.file.value); hash.Add(ea.data(), ea.size());
     if (!node.directory) { const auto bytes = HashFile(node.file.value); hash.Add(bytes.data(), bytes.size()); }
     Need(Streams(node.file.value).size() == node.streams.size(), ERROR_RETRY);
@@ -442,7 +445,13 @@ HANDLE TargetCrypto(const PrivateDataMigration& value) { return value.crypto_tar
 HANDLE SourceAuthorization(const PrivateDataMigration& value) { return value.source_authorization_token ? value.source_authorization_token : value.desktop_token; }
 void ClearReadOnly(HANDLE file) {
   FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)));
-  if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) { basic.FileAttributes &= ~FILE_ATTRIBUTE_READONLY; Win(SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic))); }
+  if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) {
+    basic.FileAttributes &= ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT);
+    // Zero means "leave attributes unchanged", including READONLY on a FIFO
+    // with no other settable attributes. NORMAL explicitly clears those flags.
+    if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    Win(SetFileInformationByHandle(file, FileBasicInfo, &basic, sizeof(basic)));
+  }
 }
 // Each destination is newly created with the private descriptor; legacy ACEs
 // are never copied. The source handles remain exclusive throughout verification.
@@ -503,6 +512,7 @@ void CopyTree(const std::vector<Node>& nodes, HANDLE root, const Security& secur
     FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(nodes[i].file.value, FileBasicInfo, &basic, sizeof(basic)));
     if (nodes[i].readonly_snapshot) basic.FileAttributes |= FILE_ATTRIBUTE_READONLY;
     basic.FileAttributes &= ~FILE_ATTRIBUTE_REPARSE_POINT;
+    if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
     mark("data.private-migration.copy.basic-metadata-publish");
     Win(SetFileInformationByHandle(destinations[i].value, FileBasicInfo, &basic, sizeof(basic)));
   }
@@ -760,7 +770,7 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     const auto& before = saved[i]; const auto& after = published[i];
     Need(before.relative == after.relative && before.directory == after.directory && before.fifo == after.fifo && Eas(before.file.value) == Eas(after.file.value), ERROR_CRC);
     if (!before.directory) {
-      if (Encrypted(before.file.value, before.relative)) {
+      if (!before.fifo && Encrypted(before.file.value, before.relative)) {
         Secret first, second; Unprotect(SourceCrypto(migration), ReadSmall(before.file.value), &first); Unprotect(TargetCrypto(migration), ReadSmall(after.file.value), &second);
         Need(first.blob.cbData == second.blob.cbData && !std::memcmp(first.blob.pbData, second.blob.pbData, first.blob.cbData), ERROR_CRC);
       } else Need(HashFile(before.file.value) == HashFile(after.file.value), ERROR_CRC);
