@@ -236,6 +236,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13'
+      - name: Compile both protected-runtime installer modes before supplier builds finish
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          . tools/ci/prepare_inno_setup.ps1
+          python tools/tests/test_shared_runtime_package.py --require-iscc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare bounded USER32 diagnostic map from this Windows image
         if: ${{ !cancelled() }}
         # Diagnostic setup cannot replace the required native launch result.
@@ -1986,20 +1993,8 @@ jobs:
         id: build_installer
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          $hebrew = Join-Path (Split-Path $iscc) 'Languages\Hebrew.isl'
-          function Has-SharedPayloadCompiler {
-            if (-not (Test-Path -LiteralPath $iscc) -or -not (Test-Path -LiteralPath $hebrew)) { return $false }
-            $compilerVersion = (Get-Item -LiteralPath $iscc).VersionInfo
-            return ($compilerVersion.FileMajorPart -gt 6 -or
-              ($compilerVersion.FileMajorPart -eq 6 -and $compilerVersion.FileMinorPart -ge 5))
-          }
-          if (-not (Has-SharedPayloadCompiler)) {
-            choco upgrade innosetup --no-progress -y | Out-Null
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if (-not (Has-SharedPayloadCompiler)) { throw 'Inno Setup 6.5 or newer with Hebrew is required for verified shared payloads' }
-          $env:GESHER_ISCC = $iscc
+          . tools/ci/prepare_inno_setup.ps1
+          $iscc = $env:GESHER_ISCC
           python tools/tests/test_shared_runtime_package.py --require-iscc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = python tools/ci/release_version.py
@@ -2070,17 +2065,13 @@ jobs:
         if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $iscc = $env:GESHER_ISCC
+          if (-not $iscc -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'The pinned Inno Setup compiler was not prepared' }
           $version = $env:GESHER_PACKAGE_VERSION
           $compilerArgs = @('/Qp', "/DBuildDir=$PWD\dist", "/DAppVersion=$version",
                             "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools",
                             "/O$PWD\usb-authority-installer", 'tools\package\gesher-usb-broker.iss')
           & $iscc @compilerArgs
-          if ($LASTEXITCODE -ne 0) {
-            choco upgrade innosetup --no-progress -y | Out-Null
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $iscc @compilerArgs
-          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
           $sharedSetup = Get-Item -LiteralPath 'dist\protected-runtime-setup.exe'
