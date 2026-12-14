@@ -268,12 +268,91 @@ void GeneratedLinkerAsset() {
   }
   std::puts("System-view linker: real NTFS publication, complete source hash, immutable pins, byte/stream/extra-file rejection passed");
 }
+
+void ReadOnlyCodeAssets() {
+  RequireAcl(IsReadOnlyCodeAsset(L"framework\\org.apache.http.legacy.jar"), "detect .jar code asset");
+  RequireAcl(IsReadOnlyCodeAsset(L"framework\\CORE.JAR"), "detect uppercase .JAR code asset");
+  RequireAcl(IsReadOnlyCodeAsset(L"priv-app\\GmsCore\\base.apk"), "detect .apk code asset");
+  RequireAcl(IsReadOnlyCodeAsset(L"classes2.dex"), "detect .dex code asset");
+  RequireAcl(!IsReadOnlyCodeAsset(L""), "ignore empty relative path");
+  RequireAcl(!IsReadOnlyCodeAsset(L"bin\\linker64"), "ignore extensionless binary");
+  RequireAcl(!IsReadOnlyCodeAsset(L"lib64\\libc.so"), "ignore native shared library");
+  RequireAcl(!IsReadOnlyCodeAsset(L"dir.jar\\nested_file"), "ignore extension on parent directory");
+  RequireAcl(!IsReadOnlyCodeAsset(L"jar"), "ignore filename without dot");
+
+  wchar_t temporary[MAX_PATH]{};
+  RequireAcl(GetTempPathW(MAX_PATH, temporary), "get temp path for readonly code asset fixture");
+  const std::wstring root = std::wstring(temporary) + L"gesher-readonly-asset-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+  const std::wstring framework = root + L"\\framework";
+  const std::wstring app = root + L"\\app";
+  const std::wstring etc = root + L"\\etc";
+  const std::wstring jar = framework + L"\\org.apache.http.legacy.jar";
+  const std::wstring apk = app + L"\\Test.apk";
+  const std::wstring dex = framework + L"\\classes.dex";
+  const std::wstring hosts = etc + L"\\hosts";
+
+  struct FixtureCleanup {
+    std::vector<std::wstring> files;
+    std::vector<std::wstring> dirs;
+    ~FixtureCleanup() {
+      for (const auto& f : files) {
+        SetFileAttributesW(f.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(f.c_str());
+      }
+      for (auto it = dirs.rbegin(); it != dirs.rend(); ++it) {
+        SetFileAttributesW(it->c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(it->c_str());
+      }
+    }
+  } cleanup{{jar, apk, dex, hosts}, {root, framework, app, etc}};
+
+  for (const auto& dir : cleanup.dirs) {
+    RequireAcl(CreateDirectoryW(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS,
+        "create readonly code asset fixture directory");
+  }
+
+  auto write = [](const std::wstring& file, const std::string& bytes) {
+    Owned out;
+    out.file = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    RequireAcl(out.file != INVALID_HANDLE_VALUE, "write readonly code asset fixture file");
+    DWORD written = 0;
+    RequireAcl(WriteFile(out.file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+        written == bytes.size(), "write readonly code asset bytes");
+  };
+  write(jar, "jar");
+  write(apk, "apk");
+  write(dex, "dex");
+  write(hosts, "127.0.0.1 localhost\n");
+
+  private_assets::Snapshot assets;
+  RequireAcl(private_assets::Pin(root, Omit, &assets) == ERROR_SUCCESS,
+      "pin readonly code asset tree with FILE_SHARE_READ");
+  for (const auto& entry : assets.entries) {
+    if (!entry.directory && IsReadOnlyCodeAsset(entry.relative)) {
+      const auto ext_path = L"\\\\?\\" + assets.path + L"\\" + entry.relative;
+      EnsureReadOnlyCodeAsset(ext_path);
+      EnsureReadOnlyCodeAsset(ext_path);
+    }
+  }
+  auto is_readonly = [](const std::wstring& file) {
+    const DWORD attrs = GetFileAttributesW(file.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+  };
+  RequireAcl(is_readonly(jar), "jar file marked FILE_ATTRIBUTE_READONLY while pinned");
+  RequireAcl(is_readonly(apk), "apk file marked FILE_ATTRIBUTE_READONLY while pinned");
+  RequireAcl(is_readonly(dex), "dex file marked FILE_ATTRIBUTE_READONLY while pinned");
+  RequireAcl(!is_readonly(hosts), "non-code asset left writable attribute unchanged");
+  std::puts("System-view readonly code assets: .jar/.apk/.dex attribute enforcement under active Pin passed");
+}
 }
 
 int wmain(int argc, wchar_t** argv) try {
   const std::wstring_view mode = argc == 2 ? argv[1] : L"--all";
   if(mode==L"--all"||mode==L"--linker-image")GeneratedLinkerAsset();
   if(mode==L"--linker-image"&&argc==2)return 0;
+  if(mode==L"--all"||mode==L"--readonly-code-assets")ReadOnlyCodeAssets();
+  if(mode==L"--readonly-code-assets"&&argc==2)return 0;
   RequireAcl(argc <= 2 && (mode == L"--all" || mode == L"--trusted-installer" || mode == L"--inherit-only" ||
       mode == L"--negative-controls"), "choose a fixed ACL contract group");
   // No token privileges are enabled or altered. The elevated Windows runner

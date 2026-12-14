@@ -21,6 +21,30 @@ struct Local { void* data = nullptr; ~Local() { if (data) LocalFree(data); } };
 std::wstring Sid(PSID sid) { Local text; Win(ConvertSidToStringSidW(sid, reinterpret_cast<wchar_t**>(&text.data))); return static_cast<wchar_t*>(text.data); }
 constexpr DWORD read_only = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 constexpr DWORD write_rights = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD;
+
+bool IsReadOnlyCodeAsset(std::wstring_view relative) {
+  const auto dot = relative.rfind(L'.');
+  if (dot == std::wstring_view::npos) return false;
+  const auto sep = relative.find_last_of(L"\\/");
+  if (sep != std::wstring_view::npos && dot < sep) return false;
+  const auto ext = relative.substr(dot);
+  auto equals_ascii = [](std::wstring_view value, std::wstring_view lower_literal) {
+    if (value.size() != lower_literal.size()) return false;
+    for (size_t i = 0; i < value.size(); ++i) {
+      const wchar_t ch = (value[i] >= L'A' && value[i] <= L'Z') ? static_cast<wchar_t>(value[i] - L'A' + L'a') : value[i];
+      if (ch != lower_literal[i]) return false;
+    }
+    return true;
+  };
+  return equals_ascii(ext, L".jar") || equals_ascii(ext, L".apk") || equals_ascii(ext, L".dex");
+}
+
+void EnsureReadOnlyCodeAsset(const std::wstring& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  Win(attrs != INVALID_FILE_ATTRIBUTES);
+  if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) return;
+  Win(SetFileAttributesW(path.c_str(), attrs | FILE_ATTRIBUTE_READONLY));
+}
 bool Omit(std::wstring_view path) {
   constexpr std::wstring_view ca = L"etc\\security\\cacerts";
   return path == ca || (path.starts_with(ca) && path.size() > ca.size() && path[ca.size()] == L'\\') || path.starts_with(L"etc\\security\\.gesher-cacerts") || path == L"etc\\security\\.gesher-trust-state" || path.starts_with(L"etc\\security\\.gesher-trust-state\\");
@@ -247,6 +271,10 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
     // use its extended local name too. Snapshot::path is already an absolute,
     // normalized drive path, and the pinned inventory rejects reparse points.
     const auto path=L"\\\\?\\"+pins->assets.path+(entry.relative.empty()?L"":L"\\"+entry.relative);
+    if (!entry.directory && IsReadOnlyCodeAsset(entry.relative)) {
+      step("data.private-system-view.readonly-code-asset");
+      EnsureReadOnlyCodeAsset(path);
+    }
     step("data.private-system-view.capability-grant");Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
     step("data.private-system-view.server-grant");Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
   }
