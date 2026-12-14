@@ -47,7 +47,10 @@ In that job, the existing sequence is:
 4. Run `python tools/web3/host_roles.py verify --dist dist` to reject test-only
    query fixtures in production inputs.
 5. Compute the version with `python tools/ci/release_version.py`. Use Inno Setup
-   6.5 or newer (including its Hebrew language file). First compile
+   6.5 or newer in the 6.x series (including its Hebrew language file). CI pins
+   the publisher's Inno Setup 6.7.4 installer by SHA-256 through
+   `tools/ci/prepare_inno_setup.ps1`; it does not infer the compiler engine version
+   from the `ISCC.exe` frontend's file metadata. First compile
    `tools/package/gesher-usb-broker.iss` with `/DSharedRuntimePayload`, the same
    `/DBuildDir` and `/DAppVersion`, and the verified `/DFilesystemToolsDir`.
    Copy that result to `dist/protected-runtime-setup.exe`, then compile the main installer:
@@ -87,6 +90,9 @@ including failed or cancelled installations. Portable extraction still leaves
 the machine-runtime prerequisite unchanged. CI compiles and checks both modes,
 reports their actual sizes, and exercises normal installation, reinstall and
 portable operation through the existing Windows gates.
+The compiler regression suite also runs in the early Windows host-contract jobs
+on both Windows images, so compiler/bootstrap failures are reported before the
+long runtime supplier builds finish.
 
 ## Requirements and limits of local rebuilding
 
