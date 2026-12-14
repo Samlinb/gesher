@@ -2,9 +2,10 @@
 param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 $resolvedPanel = [IO.Path]::GetFullPath($PanelPath)
 $tokens = $null; $errors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile($resolvedPanel, [ref]$tokens, [ref]$errors)
+$ast = [Management.Automation.Language.Parser]::ParseInput((Get-ControlCenterSource $resolvedPanel), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 
 foreach ($name in 'Get-CameraImagePickerEnabled', 'Set-CameraImagePickerEnabled') {

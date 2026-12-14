@@ -1,0 +1,20 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > System update. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="AndroidUpdatesCard" Background="{StaticResource SurfaceContainerLowBrush}" BorderThickness="0" CornerRadius="24" Padding="14" Margin="0,0,0,12">
+    <StackPanel>
+        <StackPanel Margin="0,0,0,12">
+            <TextBlock Text="{DynamicResource Text_cp_update_title}" FontSize="15" FontWeight="Bold" Foreground="{StaticResource OnSurfaceBrush}"/>
+            <TextBlock Name="UpdateVersionText" FontSize="13" Foreground="{StaticResource DescriptionTextBrush}" Margin="0,4,0,0"/>
+            <TextBlock Name="UpdateStatusText" TextWrapping="Wrap" FontSize="14" Foreground="{StaticResource OnSurfaceVariantBrush}" Margin="0,5,0,0"/>
+            <CheckBox Name="AutomaticUpdateChecks" Content="{DynamicResource Text_cp_update_automatic}" ToolTip="{DynamicResource Text_cp_update_automatic_hint}" FontSize="14" Foreground="{StaticResource OnSurfaceVariantBrush}" Margin="0,9,0,0"/>
+        </StackPanel>
+        <StackPanel>
+            <Button Name="BtnCheckUpdate" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_update_check}"/>
+            <Button Name="BtnInstallUpdate" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_update_download_install}" Visibility="Collapsed"/>
+            <Button Name="BtnCancelUpdate" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_update_cancel}" Visibility="Collapsed"/>
+            <Button Name="BtnReopenPanel" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_update_reopen}" Visibility="Collapsed"/>
+            <Button Name="BtnUpdateNotes" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_update_notes}" Visibility="Collapsed"/>
+            <ProgressBar Name="UpdateProgress" Height="6" IsIndeterminate="True" Margin="0,8,0,0" Visibility="Collapsed"/>
+        </StackPanel>
+    </StackPanel>
+</Border>

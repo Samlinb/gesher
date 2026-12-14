@@ -6,10 +6,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $source = if ($SourceRef) { (& git -C $repo show "${SourceRef}:tools/package/gesher-control-panel.ps1") -join "`n" } else {
-    [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
+    Get-ControlCenterSource $PanelPath
 }
 $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)

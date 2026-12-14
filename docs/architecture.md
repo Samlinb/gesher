@@ -237,8 +237,12 @@ All desktop scripts remain in `tools/package` and are installed by `gesher.iss`.
 
 | File | Responsibility |
 | --- | --- |
-| `gesher-control-panel.ps1` | View coordination, refresh, action admission/completion, update confirmation and close policy. |
-| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,confirm,message}.xaml` | Window construction, literal localized resources, layout, styles and templates; no operations or event ownership. |
+| `gesher-control-panel.ps1` | Composition: bootstrap, shared state, window creation, event wiring and close policy. It dot-sources the `gesher-panel-<module>.ps1` modules below where their code runs. |
+| `gesher-panel-<module>.ps1` | One Control Center responsibility each: `private-desktop`, `logs`, `preferences`, `proxy`, `runtime`, `metadata`, `apps`, `refresh`, `access`, `requests`, `dialogs`, `updates`, `camera`, `storage`, `accounts`, `background-actions`, `install`, `app-actions`, `support`, `navigation`, `status`, `recents`, `device-settings`. They share the panel's script scope. |
+| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,appinfo,confirm,message}.xaml` | Window construction, literal localized resources and layout; no operations or event ownership. The loader merges `gesher-panel-theme.xaml` into every window and replaces each `<page:Include Page="name"/>` of a view with `gesher-panel-page-<name>.xaml` before parsing, so a window keeps one element tree and one name scope. |
+| `gesher-panel-theme.xaml` | The shared brushes (named by Material role), styles and control templates of every Control Center window. |
+| `gesher-panel-page-<name>.xaml` | One Control Center screen each (home, settings, device, apps, allapps, notifications, battery, storage, bluetooth, google, store, camera, updates, about, recents). |
+| `gesher-android-{host,appinfo,appdata}.ps1`, `gesher-app-context-menu.ps1` | The Android shell's host status readers, App Info page and its data, and the app context menu. |
 | `gesher-panel-actions.ps1` | APK error propagation and background execution, including ConsoleHost/native handle ownership. |
 | `gesher-panel-native.ps1` | Native desktop and metadata monitoring helpers. |
 | `gesher-app.ps1` | Application/device command entry point and runtime/profile orchestration. |

@@ -1,11 +1,12 @@
 param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 # Execute the production polling/refresh functions without creating a WPF window. The
 # boundaries below model file reads and rendering; native WPF execution remains in Windows.
 $tokens = $null; $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    [IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput(
+    (Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Refresh-Dashboard', 'Invoke-LiveRefreshTick', 'Complete-DashboardAction',
         'Test-PanelMetadataVisible', 'Request-PanelMetadataRefresh', 'Update-PanelMetadataWatch') {

@@ -110,6 +110,7 @@ SCRIPT_GROUPS = {
     'tools/test_codec_input_surfaces.py': {'native'},
     'tools/test_codec_output_storage.py': {'media'},
     'tools/test_control_center_requests.py': {'java'},
+    'tools/test_control_center_ui.py': {'platform'},
     'tools/test_country_detector_contracts.py': {'java'},
     'tools/test_credential_manager_contracts.py': {'java'},
     'tools/test_d3d11_readback.py': {'media'},

@@ -3,10 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "notifications.h"
+#include "android_heads_up.h"
 
 #include <jni.h>
 
+#include <algorithm>
+#include <utility>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -201,8 +207,75 @@ long CancelBridgeNotification(const std::u16string& app_id, const std::u16string
 }  // namespace gesher
 
 // --- JNI exports for com.gesher.server.WindowsHost ---
+// Keep the C++ string helper outside extern "C": only JNI entrypoints use C linkage.
+namespace {
+std::u16string HeadsUpJString(JNIEnv* env, jstring text) {
+  if (text == nullptr) return {};
+  const jchar* characters = env->GetStringChars(text, nullptr);
+  if (characters == nullptr) return {};
+  std::u16string value(reinterpret_cast<const char16_t*>(characters),
+                       static_cast<size_t>(env->GetStringLength(text)));
+  env->ReleaseStringChars(text, characters);
+  return value;
+}
+}  // namespace
 
 extern "C" {
+
+JNIEXPORT jboolean JNICALL
+Java_com_gesher_server_WindowsHost_nativeAndroidHeadsUpEnabled(
+    JNIEnv*, jclass) {
+  return gesher::windows::AndroidHeadsUpEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_gesher_server_WindowsHost_nativeShowAndroidHeadsUp(
+    JNIEnv* env, jclass, jstring app_id, jstring tag, jstring group,
+    jstring app_label, jstring title, jstring body, jstring icon_path,
+    jstring launch_arguments, jobjectArray labels, jobjectArray arguments,
+    jboolean high_priority, jboolean update_only) {
+  gesher::windows::HeadsUpRequest req;
+  req.app_id = HeadsUpJString(env, app_id);
+  req.tag = HeadsUpJString(env, tag);
+  req.group = HeadsUpJString(env, group);
+  req.app_label = HeadsUpJString(env, app_label);
+  req.title = HeadsUpJString(env, title);
+  req.text = HeadsUpJString(env, body);
+  req.icon_path = HeadsUpJString(env, icon_path);
+  req.launch_arguments = HeadsUpJString(env, launch_arguments);
+  req.high_priority = high_priority == JNI_TRUE;
+  req.update_only = update_only == JNI_TRUE;
+  if (labels && arguments) {
+    const jsize count = std::min<jsize>(2,
+        std::min(env->GetArrayLength(labels), env->GetArrayLength(arguments)));
+    for (jsize i = 0; i < count; ++i) {
+      jstring label = static_cast<jstring>(env->GetObjectArrayElement(labels, i));
+      jstring argument = static_cast<jstring>(env->GetObjectArrayElement(arguments, i));
+      gesher::windows::HeadsUpAction action;
+      action.label = HeadsUpJString(env, label);
+      action.arguments = HeadsUpJString(env, argument);
+      if (label) env->DeleteLocalRef(label);
+      if (argument) env->DeleteLocalRef(argument);
+      if (!action.label.empty() && !action.arguments.empty())
+        req.actions.push_back(std::move(action));
+    }
+  }
+  return static_cast<jint>(gesher::windows::ShowAndroidHeadsUp(req));
+}
+
+JNIEXPORT void JNICALL
+Java_com_gesher_server_WindowsHost_nativeDismissAndroidHeadsUp(
+    JNIEnv* env, jclass, jstring app_id, jstring tag, jstring group) {
+  gesher::windows::DismissAndroidHeadsUp(
+      HeadsUpJString(env, app_id), HeadsUpJString(env, tag),
+      HeadsUpJString(env, group));
+}
+
+JNIEXPORT void JNICALL
+Java_com_gesher_server_WindowsHost_nativeClearAndroidHeadsUps(
+    JNIEnv* env, jclass, jstring app_id) {
+  gesher::windows::ClearAndroidHeadsUps(HeadsUpJString(env, app_id));
+}
 
 JNIEXPORT jint JNICALL
 Java_com_gesher_server_WindowsHost_nativeShowNotificationBridge(

@@ -7,9 +7,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$source = [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
+$source = Get-ControlCenterSource $PanelPath
 $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
@@ -29,15 +30,18 @@ function Assert-Launch([bool] $value, [string] $message) {
     $script:Checks++
 }
 
-# The production row template lives in the dashboard resource. Verify its
-# localized button and bindings without depending on attribute order.
-[xml]$dashboard = [IO.File]::ReadAllText((Join-Path (Split-Path ([IO.Path]::GetFullPath($PanelPath))) 'gesher-panel-dashboard.xaml'))
-$launchButtons = @($dashboard.SelectNodes('//*[local-name()="Button"]') | Where-Object {
-    $_.GetAttribute('Content') -eq '{DynamicResource Text_cp_btn_launch}'
-})
-Assert-Launch ($launchButtons.Count -eq 1) 'The dashboard must define one localized Launch button'
-Assert-Launch ($launchButtons[0].GetAttribute('Tag') -eq '{Binding Package}' -and
-    $launchButtons[0].GetAttribute('Visibility') -eq '{Binding LaunchVisibility}') 'The Launch button is not bound to its package and LaunchVisibility'
+# The Android Settings App Info page offers Launch ("Open"): its button follows the
+# app's LaunchVisibility, and the home screen lists only launchable apps.
+$packageDirectory = Split-Path ([IO.Path]::GetFullPath($PanelPath))
+[xml]$appInfoView = [IO.File]::ReadAllText((Join-Path $packageDirectory 'gesher-panel-appinfo.xaml'))
+$launchButtons = @($appInfoView.SelectNodes('//*[local-name()="Button"]') | Where-Object { $_.GetAttribute('Name') -eq 'AppInfoLaunch' })
+Assert-Launch ($launchButtons.Count -eq 1 -and $launchButtons[0].InnerXml.Contains('{DynamicResource Text_android_app_open}')) 'App Info must define one localized Launch button'
+$appInfoSource = [IO.File]::ReadAllText((Join-Path $packageDirectory 'gesher-android-appinfo.ps1'))
+Assert-Launch ($appInfoSource.Contains("`$info.FindName('AppInfoLaunch').Visibility = `$item.LaunchVisibility")) 'The Launch button does not follow LaunchVisibility'
+$homeFunction = @($ast.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-AndroidHomeApps'
+}, $false))
+Assert-Launch ($homeFunction.Count -eq 1 -and $homeFunction[0].Extent.Text.Contains('$_.LaunchVisibility -eq [System.Windows.Visibility]::Visible')) 'The home screen does not list only launchable apps'
 
 $scratchRoot = [IO.Path]::GetFullPath((Join-Path $repo 'out')) + [IO.Path]::DirectorySeparatorChar
 $scratch = Join-Path $scratchRoot ('gesher-panel-launch-' + [Guid]::NewGuid().ToString('N'))

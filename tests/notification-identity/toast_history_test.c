@@ -82,6 +82,36 @@ static __x_ABI_CWindows_CData_CXml_CDom_CIXmlElementVtbl element_vtbl;
 #define BASE(table) do { (table).QueryInterface = FN(table, QueryInterface, Query); \
   (table).AddRef = FN(table, AddRef, Add); (table).Release = FN(table, Release, Drop); } while (0)
 static void Check(int ok, const char* why) { ++checks; if (!ok) { fprintf(stderr, "%s mode=%d\n", why, mode); exit(1); } }
+/* The same production notifier/settings query used by custom heads-ups, with
+ * COM replaced at the factory boundary. Never consults the user's settings. */
+static int policy_mode;
+static IToastStatics policy_statics;
+static IToastNotifier policy_notifier;
+static __x_ABI_CWindows_CUI_CNotifications_CIToastNotificationManagerStaticsVtbl policy_statics_vtbl;
+static __x_ABI_CWindows_CUI_CNotifications_CIToastNotifierVtbl policy_notifier_vtbl;
+static HRESULT STDMETHODCALLTYPE PolicySetting(IToastNotifier* self,
+    __x_ABI_CWindows_CUI_CNotifications_CNotificationSetting* out) {
+  if (policy_mode == 5) return E_FAIL;
+  *out = (__x_ABI_CWindows_CUI_CNotifications_CNotificationSetting)policy_mode;
+  return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE PolicyNotifier(IToastStatics* self, HSTRING app,
+                                                 IToastNotifier** out) {
+  Check(StringEquals(app, L"Gesher.App.fixture"), "policy query changed the app identity");
+  *out = NULL;
+  if (policy_mode == 7) return E_FAIL;
+  if (policy_mode == 6) return S_OK;
+  *out = &policy_notifier; Add(*out);
+  return S_OK;
+}
+static HRESULT WINAPI PolicyFactory(HSTRING name, REFIID iid, void** out) {
+  Check(IsEqualGUID(iid, &IID___x_ABI_CWindows_CUI_CNotifications_CIToastNotificationManagerStatics),
+        "policy query requested an unexpected COM interface");
+  *out = NULL;
+  if (policy_mode == 8) return E_FAIL;
+  *out = &policy_statics; Add(*out);
+  return S_OK;
+}
 int main(void) {
   checks += toast_identity_argument_checks();
   Check(RtOk(), "HSTRING runtime unavailable");
@@ -116,6 +146,20 @@ int main(void) {
     Check(unexpected_factory_calls == 0, "failed identity allocation reached live history");
   }
   g_create_string = real_create_string; g_get_factory = factory;
+  BASE(policy_statics_vtbl); BASE(policy_notifier_vtbl);
+  policy_statics_vtbl.CreateToastNotifierWithId = PolicyNotifier;
+  policy_notifier_vtbl.get_Setting = PolicySetting;
+  policy_statics.lpVtbl = &policy_statics_vtbl;
+  policy_notifier.lpVtbl = &policy_notifier_vtbl;
+  g_get_factory = PolicyFactory;
+  for (policy_mode = 0; policy_mode <= 8; ++policy_mode) {
+    refs = 0;
+    Check(gesher_toast_enabled(L"Gesher.App.fixture") == (policy_mode == 0),
+          "blocked or unavailable notification settings allowed a popup");
+    Check(refs == 0, "notification settings query leaked a COM reference");
+  }
+  Check(!gesher_toast_enabled(NULL) && !gesher_toast_enabled(L""), "missing app identity allowed a popup");
+  g_get_factory = factory;
   printf("Toast history identity checks passed: %d checks\n", checks);
   return 0;
 }

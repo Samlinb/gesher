@@ -597,14 +597,21 @@ try {
   # The control panel's proxy settings (tools/package/gesher-control-panel.ps1's production
   # Set-ProxySetting, as its dialogs save them), each followed by a fresh app process: every
   # app's proxy, the package's own direct over it, then "Same as every app" again.
-  $panelSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
+  . (Join-Path $PSScriptRoot '../shell/ControlCenterSource.ps1')
+  $panelSource = Get-ControlCenterSource (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1')
   $panelTokens = $null; $panelErrors = $null
   $panelAst = [Management.Automation.Language.Parser]::ParseInput($panelSource, [ref]$panelTokens, [ref]$panelErrors)
+  if ($panelErrors.Count) {
+    throw "Production control-panel source failed to parse: $($panelErrors.Message -join '; ')"
+  }
   foreach ($name in 'ConvertTo-ProxyValue', 'Read-ProxyProperties', 'ConvertFrom-PropertiesEscapes',
           'ConvertTo-PropertiesValue', 'Get-ProxySettings', 'Set-ProxySetting') {
-    $definition = $panelAst.Find({ param($node)
-      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
-    . ([scriptblock]::Create($definition.Extent.Text))
+    $definitions = @($panelAst.FindAll({ param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false))
+    if ($definitions.Count -ne 1) {
+      throw "Expected one production function '$name'; found $($definitions.Count)"
+    }
+    . ([scriptblock]::Create($definitions[0].Extent.Text))
   }
   $script:ProxyFile = $saved
   $proxiedGet = 'proxy GET http://web3-proxied.test/net'

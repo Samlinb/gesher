@@ -626,6 +626,18 @@ long gesher_toast_show(const wchar_t* app_id, const wchar_t* tag, const wchar_t*
   return hr;
 }
 
+int gesher_toast_enabled(const wchar_t* app_id) {
+  if (!app_id || !app_id[0] || !RtOk()) return 0;
+  IToastNotifier* notifier = NULL;
+  HRESULT hr = Notifier(app_id, &notifier);
+  __x_ABI_CWindows_CUI_CNotifications_CNotificationSetting setting =
+      NotificationSetting_DisabledForApplication;
+  if (SUCCEEDED(hr) && notifier) hr = notifier->lpVtbl->get_Setting(notifier, &setting);
+  else hr = E_FAIL;
+  RELEASE(notifier);
+  return SUCCEEDED(hr) && setting == NotificationSetting_Enabled;
+}
+
 long gesher_toast_remove(const wchar_t* app_id, const wchar_t* tag, const wchar_t* group) {
   AcquireSRWLockExclusive(&g_toast_operation_lock);
   long hr = RemoveUnlocked(app_id, tag, group);

@@ -1,0 +1,31 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Notifications. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" PanningMode="VerticalOnly" Name="AndroidNotificationsPage" Visibility="Collapsed"
+              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="20,16,20,22">
+        <Border Background="#E5ECFC" CornerRadius="27" Padding="22,24" Margin="0,0,0,16">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource Text_android_notifications}" FontSize="24" Foreground="{StaticResource SettingsTextBrush}"
+                           FontWeight="SemiBold"/>
+                <TextBlock Name="AndroidNotifyExplanation" Text="{DynamicResource Text_android_notifications_explainer}" TextWrapping="Wrap"
+                           FontSize="14" Foreground="{StaticResource SettingsSupportingTextBrush}" Margin="0,12,0,0"/>
+            </StackPanel>
+        </Border>
+        <Border Name="AndroidNotifyStyles" Background="{StaticResource SurfaceContainerBrush}" CornerRadius="25" Padding="17,12">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource Text_android_notifications_popup_style}" FontSize="15"
+                           Foreground="{StaticResource SettingsTextBrush}" FontWeight="SemiBold" Margin="2,6,0,10"/>
+                <RadioButton Name="AndroidNotifyWindows" AutomationProperties.HelpText="{DynamicResource Text_android_notifications_note}" GroupName="NotifyStyle"
+                             Content="{DynamicResource Text_android_notifications_windows}"
+                             FontSize="16" Foreground="{StaticResource SettingsTextBrush}" MinHeight="56"/>
+                <RadioButton Name="AndroidNotifyAndroid" AutomationProperties.HelpText="{DynamicResource Text_android_notifications_note}" GroupName="NotifyStyle"
+                             Content="{DynamicResource Text_android_notifications_android}"
+                             FontSize="16" Foreground="{StaticResource SettingsTextBrush}" MinHeight="56"/>
+            </StackPanel>
+        </Border>
+        <TextBlock Name="AndroidNotifyNote" Text="{DynamicResource Text_android_notifications_note}" FontSize="13"
+                   Foreground="{StaticResource SettingsSupportingTextBrush}" TextWrapping="Wrap" Margin="12,16,12,0"/>
+        <Button Name="AndroidNotificationSettings" Style="{StaticResource AndroidActionRow}"
+                Visibility="Collapsed" Content="{DynamicResource Text_android_open_notifications}"/>
+    </StackPanel>
+</ScrollViewer>

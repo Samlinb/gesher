@@ -1298,6 +1298,7 @@ jobs:
         run: |
           python3 tools/i18n/check.py --check
           python3 tools/test_preferred_languages.py --sanitize
+          python3 tools/test_control_center_ui.py
 
       - name: App crash diagnosis and best-effort reporting contracts
         if: matrix.group == 'platform'
@@ -1481,6 +1482,9 @@ jobs:
           python3 tools/test_toast_history_identity.py --compile-only \
             --cc "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang" \
             --output out/toast_history_identity_test.exe
+          python3 tools/test_android_heads_up.py --compile-only \
+            --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
+            --output out/android_heads_up_test.exe
           python3 tools/test_capture_failures.py --compile-only \
             --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
             --output out/capture_failure_contract_test.exe \
@@ -2223,7 +2227,7 @@ jobs:
             & (Join-Path $PWD "tests/apps/$fixture/run-windows.ps1") -PortableApp $app -Apk (Join-Path $PWD "dist/$fixture.apk")
             if (-not $?) { throw "Signed fixture $fixture failed" }
           }
-          foreach ($file in 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js', 'gesher-update.ps1', 'gesher-version.ini', 'gesher-runtime-files.ps1', 'gesher-panel-actions.ps1', 'gesher-panel-view.ps1', 'gesher-panel-dashboard.xaml', 'gesher-panel-confirm.xaml', 'gesher-panel-message.xaml') {
+          foreach ($file in 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js', 'gesher-update.ps1', 'gesher-version.ini', 'gesher-runtime-files.ps1', 'gesher-panel-actions.ps1', 'gesher-panel-view.ps1', 'gesher-panel-theme.xaml', 'gesher-panel-dashboard.xaml', 'gesher-panel-confirm.xaml', 'gesher-panel-message.xaml', 'gesher-panel-appinfo.xaml', 'gesher-panel-native.ps1', 'gesher-android-host.ps1', 'gesher-android-appdata.ps1', 'gesher-android-appinfo.ps1', 'gesher-app-context-menu.ps1') {
             if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) { throw "The installer left out $file" }
           }
           powershell -NoProfile -STA -ExecutionPolicy Bypass -File tests/windows/shell/ControlPanelPresentationChecks.ps1 -PackageDirectory $app
@@ -3425,6 +3429,8 @@ jobs:
           & ./dist/native_poll_allocations_test.exe gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/toast_history_identity_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/android_heads_up_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Real Windows SQLite guest paths, URI metadata and journal IO

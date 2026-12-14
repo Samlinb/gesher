@@ -8,11 +8,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 . (Join-Path $repo 'tools/package/gesher-ui.ps1')
 $script:GesherUiLanguage = 'en'
-$source = [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
+$source = Get-ControlCenterSource $PanelPath
 $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }

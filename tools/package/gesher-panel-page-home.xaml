@@ -1,0 +1,143 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Home screen: clock, launchable apps and app search. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="AndroidHomePage" Grid.Row="1" ClipToBounds="True">
+    <Grid.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#C3D8FC" Offset="0"/>
+            <GradientStop Color="#DFE2FA" Offset="0.48"/>
+            <GradientStop Color="#F8CED9" Offset="1"/>
+        </LinearGradientBrush>
+    </Grid.Background>
+    <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <!-- An original abstract Material You wallpaper, scalable without bitmap assets. -->
+    <Canvas Grid.RowSpan="3" IsHitTestVisible="False" ClipToBounds="True">
+        <Ellipse Width="470" Height="450" Canvas.Left="-200" Canvas.Top="145"
+                 Fill="#77E8EEFF"/>
+        <Ellipse Width="365" Height="480" Canvas.Left="170" Canvas.Top="355"
+                 Fill="#91F9C4D3"/>
+        <Path Data="M -70,540 C 80,440 170,450 290,300 C 420,155 505,265 550,300
+                            L 550,900 L -70,900 Z" Fill="#45FFFFFF"/>
+        <Path Data="M -40,760 C 140,570 230,580 445,390"
+              Stroke="#4EFFFFFF" StrokeThickness="72"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+    </Canvas>
+
+    <StackPanel Grid.Row="0" Margin="26,32,24,30" HorizontalAlignment="Left">
+        <TextBlock Name="AndroidHomeClock" Text="--:--" FlowDirection="LeftToRight" FontSize="64" FontWeight="Light"
+                   Foreground="#293853" FontFamily="Segoe UI Variable, Segoe UI"/>
+        <TextBlock Name="AndroidHomeDate" FontSize="14" Foreground="#40516B"
+                   Margin="3,-2,0,4"/>
+    </StackPanel>
+    <ScrollViewer PanningMode="VerticalOnly" Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled" Margin="10,0,10,4">
+        <StackPanel>
+            <ItemsControl Name="AndroidHomeApps" HorizontalAlignment="Stretch">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <WrapPanel HorizontalAlignment="Center"/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Button Style="{StaticResource AndroidLauncherTile}"
+                                Tag="{Binding Package}"
+                                Width="82" Height="114"
+                                ToolTip="{Binding Label}"
+                                AutomationProperties.Name="{Binding Label}">
+                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <Border Width="61" Height="61" CornerRadius="20"
+                                        BorderBrush="#66FFFFFF" BorderThickness="1"
+                                        HorizontalAlignment="Center">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Background" Value="#F8FAFF"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Package}"
+                                                             Value="__gesher_settings__">
+                                                    <Setter Property="Background" Value="#E2E8F3"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <Grid>
+                                        <Image FlowDirection="LeftToRight" Source="{Binding IconImage}" Width="52" Height="52"
+                                               HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <Image.Style>
+                                                <Style TargetType="Image">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Package}"
+                                                                     Value="__gesher_settings__">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Image.Style>
+                                        </Image>
+                                        <Path Width="41" Height="41" Fill="#365A8E"
+                                              Stretch="Uniform" FlowDirection="LeftToRight"
+                                              Data="F0 M19.14,12.94 C19.18,12.64 19.2,12.32 19.2,12 C19.2,11.68 19.18,11.36 19.13,11.06 L21.16,9.48 C21.34,9.34 21.39,9.09 21.27,8.89 L19.35,5.57 C19.23,5.37 18.99,5.29 18.77,5.37 L16.38,6.33 C15.88,5.95 15.33,5.63 14.73,5.39 L14.37,2.85 C14.34,2.62 14.14,2.45 13.9,2.45 L10.06,2.45 C9.82,2.45 9.62,2.62 9.59,2.85 L9.23,5.39 C8.63,5.63 8.08,5.95 7.58,6.33 L5.19,5.37 C4.97,5.29 4.73,5.37 4.61,5.57 L2.69,8.89 C2.57,9.09 2.62,9.34 2.8,9.48 L4.83,11.06 C4.78,11.36 4.76,11.68 4.76,12 C4.76,12.32 4.78,12.64 4.83,12.94 L2.8,14.52 C2.62,14.66 2.57,14.91 2.69,15.11 L4.61,18.43 C4.73,18.63 4.97,18.71 5.19,18.63 L7.58,17.67 C8.08,18.05 8.63,18.37 9.23,18.61 L9.59,21.15 C9.62,21.38 9.82,21.55 10.06,21.55 L13.9,21.55 C14.14,21.55 14.34,21.38 14.37,21.15 L14.73,18.61 C15.33,18.37 15.88,18.05 16.38,17.67 L18.77,18.63 C18.99,18.71 19.23,18.63 19.35,18.43 L21.27,15.11 C21.39,14.91 21.34,14.66 21.16,14.52 Z M12,15.5 A3.5,3.5 0 1 0 12,8.5 A3.5,3.5 0 1 0 12,15.5 Z"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <Path.Style>
+                                                <Style TargetType="Path">
+                                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Package}"
+                                                                     Value="__gesher_settings__">
+                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Path.Style>
+                                        </Path>
+                                    </Grid>
+                                </Border>
+                                <TextBlock Text="{Binding Label}" FontSize="12" FontWeight="Medium"
+                                           Foreground="#26344D" Width="78"
+                                           TextAlignment="Center" TextTrimming="CharacterEllipsis"
+                                           LineHeight="16" LineStackingStrategy="BlockLineHeight" Height="32" TextWrapping="Wrap"
+                                           Margin="0,7,0,0"/>
+                            </StackPanel>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock Name="AndroidNoApps" AutomationProperties.LiveSetting="Polite" Text="{DynamicResource Text_android_no_apps}"
+                       Visibility="Collapsed" TextWrapping="Wrap" TextAlignment="Center"
+                       Foreground="#4F5F79" FontSize="15" Margin="24,40,24,0"/>
+        </StackPanel>
+    </ScrollViewer>
+    <!-- Functional app search replaces the former three-button desktop toolbar. -->
+    <Border Grid.Row="2" Style="{StaticResource AndroidSearchSurface}"
+            Margin="23,8,23,18" MinHeight="52" Padding="15,0">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="35"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="48"/>
+            </Grid.ColumnDefinitions>
+            <Path Grid.Column="0" Data="M 11,1 A 10,10 0 1 1 10.99,1 M 19,19 L 25,25"
+                  Stroke="#53627D" StrokeThickness="2" Width="23" Height="23"
+                  Stretch="Uniform" StrokeStartLineCap="Round"
+                  VerticalAlignment="Center" HorizontalAlignment="Center"/>
+            <Grid Grid.Column="1" Margin="6,0,0,0">
+                <TextBox Name="AndroidHomeSearch" BorderThickness="0"
+                         Background="Transparent" Foreground="#283650"
+                         FontSize="16" VerticalContentAlignment="Center" Padding="0,10"
+                         AutomationProperties.Name="{DynamicResource Text_android_search_apps}"/>
+                <TextBlock Name="AndroidHomeSearchHint"
+                           Text="{DynamicResource Text_android_search_apps}"
+                           IsHitTestVisible="False" FontSize="16"
+                           Foreground="#51617B" VerticalAlignment="Center"/>
+            </Grid>
+            <Button Name="AndroidHomeClearSearch" Grid.Column="2" Style="{StaticResource AndroidNavigationButton}"
+                    Content="&#x2715;" MinWidth="48" MinHeight="48" Padding="6"
+                    Background="Transparent" Foreground="#53627D" Visibility="Collapsed"
+                    ToolTip="{DynamicResource Text_cp_apps_search_clear}"
+                    AutomationProperties.Name="{DynamicResource Text_cp_apps_search_clear}"/>
+        </Grid>
+    </Border>
+</Grid>

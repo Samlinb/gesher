@@ -8,6 +8,7 @@ param(
     [string] $UiMessagesPath = (Join-Path $PSScriptRoot '../../../tools/package/ui-messages.json')
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Set-StrictMode -Version 2
 $script:Checks = 0
 function Assert-Access([bool] $value, [string] $message) {
@@ -16,8 +17,8 @@ function Assert-Access([bool] $value, [string] $message) {
 }
 
 $tokens = $null; $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    [IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput(
+    (Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess', 'Start-PanelSpecialAccess',
         'Test-PanelSpecialAccessDone', 'Receive-PanelSpecialAccess', 'Clear-PanelSpecialAccessWorkers',

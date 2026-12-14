@@ -1,0 +1,95 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Apps > See all apps. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="ApplicationsSection" Grid.Row="3" Background="#FFFFFF" BorderBrush="{StaticResource SurfaceVariantBrush}" BorderThickness="1" CornerRadius="24" Padding="12">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource Text_cp_apps_title}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource OnSurfaceBrush}"/>
+                <TextBlock Text="{DynamicResource Text_cp_drag_drop_hint}" FontSize="12" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+            </StackPanel>
+            <WrapPanel Margin="0,12,0,0">
+                <Button Name="BtnProxyAll" Content="{DynamicResource Text_cp_btn_proxy_all}" ToolTip="{DynamicResource Text_cp_proxy_desc}" Margin="0,0,8,6"/>
+                <Button Name="BtnInstallApk" Style="{StaticResource PrimaryButton}" Content="{DynamicResource Text_cp_btn_install_apk}" Margin="0,0,0,6"/>
+            </WrapPanel>
+        </StackPanel>
+
+        <!-- Filters the list by application name or package as the user types. -->
+        <Grid Grid.Row="1" Margin="0,0,0,10" HorizontalAlignment="Stretch">
+            <TextBox Name="AppSearch" Style="{StaticResource MaterialSearchBox}" Padding="30,9,28,9" FontSize="15" VerticalContentAlignment="Center"
+                     BorderBrush="{StaticResource OutlineVariantBrush}" Foreground="{StaticResource OnSurfaceBrush}"
+                     AutomationProperties.Name="{DynamicResource Text_cp_apps_search_placeholder}"/>
+            <Path Data="M 6,1 A 5,5 0 1 1 5.99,1 M 9.6,9.6 L 13,13" Stroke="{StaticResource OutlineBrush}" StrokeThickness="1.6"
+                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="14" Height="14"
+                  HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,0,0" IsHitTestVisible="False"/>
+            <TextBlock Name="AppSearchPlaceholder" Text="{DynamicResource Text_cp_apps_search_placeholder}"
+                       FontSize="15" Foreground="{StaticResource DescriptionTextBrush}" VerticalAlignment="Center" Margin="32,0,30,0" IsHitTestVisible="False"/>
+            <Button Name="BtnClearAppSearch" Content="&#x2715;" MinWidth="48" ToolTip="{DynamicResource Text_cp_apps_search_clear}"
+                    AutomationProperties.Name="{DynamicResource Text_cp_apps_search_clear}"
+                    HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0" Padding="6,2"
+                    FontSize="11" BorderThickness="0" Background="Transparent" Foreground="{StaticResource DescriptionTextBrush}" Visibility="Collapsed"/>
+        </Grid>
+
+        <TextBlock Name="AppSearchNoMatches" AutomationProperties.LiveSetting="Polite" Grid.Row="2" Text="{DynamicResource Text_cp_apps_search_no_matches}"
+                   TextWrapping="Wrap" TextAlignment="Center" FontSize="14" Foreground="{StaticResource DescriptionTextBrush}" HorizontalAlignment="Center" Margin="0,24,0,0" Visibility="Collapsed"/>
+            <ItemsControl Name="AppsList" Grid.Row="2"
+                          ScrollViewer.CanContentScroll="True"
+                          VirtualizingPanel.IsVirtualizing="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling"
+                          VirtualizingPanel.ScrollUnit="Pixel">
+                <ItemsControl.Template>
+                    <ControlTemplate TargetType="ItemsControl">
+                        <ScrollViewer PanningMode="VerticalOnly" Name="AppsViewport" CanContentScroll="True"
+                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <ItemsPresenter Name="ItemsPresenter"/>
+                        </ScrollViewer>
+                    </ControlTemplate>
+                </ItemsControl.Template>
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Button Name="AndroidAppInfoRow" Style="{StaticResource AndroidDestination}"
+                                Tag="{Binding Package}" AutomationProperties.Name="{Binding Label}">
+                            <Grid MinHeight="62">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="60"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="26"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Width="50" Height="50" CornerRadius="18"
+                                        Background="#E5EBF7" HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" FlowDirection="LeftToRight">
+                                    <Image FlowDirection="LeftToRight" Source="{Binding IconImage}"
+                                           Width="43" Height="43" HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,5,0" MinWidth="0">
+                                    <TextBlock Text="{Binding Label}" ToolTip="{Binding Label}" FontSize="15" FontWeight="SemiBold"
+                                               Foreground="#222B3A" TextTrimming="CharacterEllipsis"
+                                               MaxHeight="42" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding Package}" FlowDirection="LeftToRight" ToolTip="{Binding Package}" FontSize="12" Foreground="#647386"
+                                               TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                                    <TextBlock Text="{Binding ProxyText}" Visibility="{Binding ProxyVisibility}"
+                                               FontSize="12" Foreground="#48596F" TextTrimming="CharacterEllipsis"
+                                               ToolTip="{Binding ProxyText}" Margin="0,3,0,0"/>
+                                </StackPanel>
+                                <Path Grid.Column="2" Data="M8,4 L15,12 L8,20"
+                                      Stroke="#53647C" StrokeThickness="2.2" StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      Width="16" Height="24" Stretch="Uniform"
+                                      FlowDirection="{DynamicResource PanelFlowDirection}"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                                      IsHitTestVisible="False"/>
+                            </Grid>
+                        </Button>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+    </Grid>
+</Border>

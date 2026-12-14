@@ -1,0 +1,27 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Bluetooth. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" PanningMode="VerticalOnly" Name="AndroidBluetoothPage" Visibility="Collapsed"
+              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="20,16,20,22">
+        <Border Background="#E5ECFC" CornerRadius="27" Padding="22" Margin="0,0,0,14">
+            <StackPanel>
+                <TextBlock Text="&#x1F4F6;" FontSize="34" Foreground="#3E5C91"
+                           HorizontalAlignment="Left" FontFamily="Segoe UI Symbol"/>
+                <TextBlock Text="{DynamicResource Text_android_bluetooth}" FontSize="24"
+                           Foreground="#26344A" FontWeight="SemiBold" Margin="0,12,0,0"/>
+                <TextBlock Name="AndroidBluetoothStatus" Text="{DynamicResource Text_android_bluetooth_host}"
+                           FontSize="14" Foreground="{StaticResource SettingsSupportingTextBrush}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+            </StackPanel>
+        </Border>
+        <Border Background="{StaticResource SurfaceContainerBrush}" CornerRadius="25" Padding="5">
+            <StackPanel>
+                <Button Name="AndroidBluetoothOpenWindows" Style="{StaticResource AndroidActionRow}"
+                        Content="{DynamicResource Text_android_bluetooth_pair}"/>
+                <Button Name="AndroidBluetoothRefresh" Style="{StaticResource AndroidCommandRow}" AutomationProperties.Name="{DynamicResource Text_android_bluetooth_refresh}"
+                        Content="{DynamicResource Text_android_bluetooth_refresh}"/>
+            </StackPanel>
+        </Border>
+        <TextBlock Text="{DynamicResource Text_android_bluetooth_note}" FontSize="13"
+                   Foreground="{StaticResource SettingsSupportingTextBrush}" Margin="12,20,12,0" TextWrapping="Wrap"/>
+    </StackPanel>
+</ScrollViewer>

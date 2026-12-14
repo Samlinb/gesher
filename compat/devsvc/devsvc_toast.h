@@ -15,6 +15,9 @@ extern "C" {
  * earlier one with both); S_OK or the failing HRESULT. */
 long gesher_toast_show(const wchar_t* app_id, const wchar_t* tag, const wchar_t* group,
                        const wchar_t* xml, int suppress_popup, int high);
+/* Whether app/user/policy settings allow this app's notifications. Query errors
+ * return false. Like the other WinRT calls, requires a COM-initialized thread. */
+int gesher_toast_enabled(const wchar_t* app_id);
 /* Removes one toast from the screen and the notification center. */
 long gesher_toast_remove(const wchar_t* app_id, const wchar_t* tag, const wchar_t* group);
 /* Remove a legacy identity only if its actual XML launch value matches.

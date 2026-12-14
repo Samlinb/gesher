@@ -1,0 +1,21 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > App store. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="AndroidStoreCard" Background="{StaticResource SurfaceContainerLowBrush}" BorderThickness="0" CornerRadius="24" Padding="14">
+    <StackPanel>
+        <Grid Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="{DynamicResource Text_cp_store_title}" FontSize="16" FontWeight="Bold" Foreground="{StaticResource OnSurfaceBrush}"/>
+            <Border Grid.Column="1" Name="StoreBadge" CornerRadius="12" Padding="8,2" Background="{StaticResource SurfaceContainerBrush}">
+                <TextBlock Name="StoreBadgeText" Text="{DynamicResource Text_cp_store_not_installed}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceVariantBrush}"/>
+            </Border>
+        </Grid>
+        <TextBlock Text="{DynamicResource Text_cp_store_desc}" TextWrapping="Wrap" FontSize="14" Foreground="{StaticResource DescriptionTextBrush}" Margin="0,0,0,16"/>
+        <StackPanel>
+            <Button Name="BtnInstallStore" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_btn_install_store}"/>
+            <Button Name="BtnOpenStore" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_btn_open_store}"/>
+        </StackPanel>
+    </StackPanel>
+</Border>

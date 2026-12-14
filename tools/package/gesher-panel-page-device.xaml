@@ -1,0 +1,19 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Device. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="AndroidDeviceCard" Grid.Row="0" Background="Transparent" BorderThickness="0" Padding="4,8" Margin="0,0,0,12">
+    <StackPanel>
+        <StackPanel>
+            <TextBlock Text="{DynamicResource Text_cp_title}" FontSize="21" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceBrush}"/>
+            <TextBlock Text="{DynamicResource Text_cp_subtitle}" FontSize="14" Foreground="{StaticResource DescriptionTextBrush}" Margin="0,4,0,0"/>
+        </StackPanel>
+        <StackPanel Orientation="Vertical" Margin="0,14,0,0">
+            <Border Background="#E1E9F4" CornerRadius="24" Padding="9,7" Margin="0,0,0,10" HorizontalAlignment="Left">
+                <StackPanel Orientation="Horizontal">
+                    <Border Name="DeviceIndicator" Width="10" Height="10" CornerRadius="5" Background="{StaticResource OutlineBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                    <TextBlock Name="DeviceStatusText" Text="{DynamicResource Text_cp_device_stopped}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource OnPrimaryContainerBrush}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Border>
+            <Button Name="BtnToggleDevice" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_btn_start}"/>
+        </StackPanel>
+    </StackPanel>
+</Border>

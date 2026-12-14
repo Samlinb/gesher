@@ -1,0 +1,136 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="394" Height="700" MinWidth="350" MinHeight="520"
+        MaxWidth="450" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="#F8F8FF" ResizeMode="CanResize"
+        FlowDirection="{DynamicResource PanelFlowDirection}"
+        FontFamily="Segoe UI Variable, Segoe UI, Arial"
+        UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <Window.Resources>
+        <ResourceDictionary>
+            <!-- gesher-panel-view.ps1 merges gesher-panel-theme.xaml here. -->
+            <ResourceDictionary.MergedDictionaries/>
+            <Style TargetType="Button" BasedOn="{StaticResource AppInfoButton}"/>
+        </ResourceDictionary>
+    </Window.Resources>
+    <Grid Background="{StaticResource AppInfoSurfaceBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="30"/>
+        </Grid.RowDefinitions>
+        <Grid Grid.Row="0" Margin="18,14,18,8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="0"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <!-- Preserve the named control for existing handlers; only system Back is visible. -->
+            <Button Name="AppInfoBack" Grid.Column="0" Content="&#x2190;" FontSize="25"
+                    Visibility="Collapsed" IsHitTestVisible="False" Focusable="False"
+                    FlowDirection="LeftToRight" Width="0" Height="0" MinHeight="0" Padding="0"/>
+            <TextBlock Grid.Column="1" Text="{DynamicResource Text_android_app_settings}"
+                       FontSize="24" FontWeight="SemiBold" Foreground="#202833"
+                       VerticalAlignment="Center" Margin="8,0,0,0"/>
+        </Grid>
+        <ScrollViewer Grid.Row="1" PanningMode="VerticalOnly" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="18,6,18,18">
+                <Border Background="#E1E9F8" Width="82" Height="82" CornerRadius="27"
+                        HorizontalAlignment="Center" FlowDirection="LeftToRight">
+                    <Image Name="AppInfoIcon" Width="64" Height="64"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           FlowDirection="LeftToRight"/>
+                </Border>
+                <TextBlock Name="AppInfoLabel" FontSize="24" FontWeight="SemiBold"
+                           Foreground="#252B38" TextAlignment="Center" Margin="0,13,0,0" TextWrapping="Wrap"/>
+                <TextBlock Name="AppInfoPackage" FontSize="13" Foreground="#697284"
+                           TextAlignment="Center" FlowDirection="LeftToRight" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                           Margin="0,5,0,18" TextWrapping="Wrap"/>
+                <Border Background="#E8EDF9" CornerRadius="27" Padding="7" Margin="0,0,0,20">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Name="AppInfoLaunch" Grid.Column="0" MinWidth="48" Margin="0,0,4,0"
+                                AutomationProperties.Name="{DynamicResource Text_android_app_open}">
+                            <TextBlock Text="{DynamicResource Text_android_app_open}"
+                                       TextAlignment="Center" TextWrapping="Wrap"
+                                       HorizontalAlignment="Center" Foreground="#385F90" FontWeight="SemiBold"/>
+                        </Button>
+                        <Button Name="AppInfoUninstall" Grid.Column="1" MinWidth="48" Margin="4,0,0,0"
+                                AutomationProperties.Name="{DynamicResource Text_android_app_uninstall}">
+                            <TextBlock Text="{DynamicResource Text_android_app_uninstall}"
+                                       TextAlignment="Center" TextWrapping="Wrap"
+                                       HorizontalAlignment="Center" Foreground="#A33333" FontWeight="SemiBold"/>
+                        </Button>
+                    </Grid>
+                </Border>
+                <StackPanel Name="AppInfoLocalStorage" Visibility="Collapsed">
+                    <TextBlock Text="{DynamicResource Text_android_app_storage}" FontSize="14"
+                               Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Margin="12,0,0,9"/>
+                    <Border Background="#EDF1F8" Padding="15,16" CornerRadius="24">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{DynamicResource Text_android_app_data}" FontSize="16"
+                                           Foreground="#273142"/>
+                                <TextBlock Name="AppInfoDataSize" Grid.Column="1" Text="…"
+                                           Foreground="#53647C" FontSize="15"/>
+                            </Grid>
+                            <Grid Margin="0,0,0,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{DynamicResource Text_android_app_cache}" FontSize="16"
+                                           Foreground="#273142"/>
+                                <TextBlock Name="AppInfoCacheSize" Grid.Column="1" Text="…"
+                                           Foreground="#53647C" FontSize="15"/>
+                            </Grid>
+                            <Button Name="AppInfoClearCache"
+                                    Content="{DynamicResource Text_android_clear_cache}"
+                                    Foreground="#3C6292" HorizontalAlignment="Stretch" MinHeight="52"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <TextBlock Text="{DynamicResource Text_android_app_permissions}" FontSize="14"
+                           Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Margin="12,22,0,9"/>
+                <Border Background="#EDF1F8" Padding="5" CornerRadius="24">
+                    <StackPanel>
+                        <Button Name="AppInfoPermissions"
+                                Content="{DynamicResource Text_android_app_inspect}"
+                                Foreground="#283142" MinHeight="56"/>
+                        <Border Height="1" Background="#D2DBEB" Margin="12,0"/>
+                        <Button Name="AppInfoIsolation" Visibility="Collapsed" MinHeight="56"
+                                Content="{DynamicResource Text_cp_btn_app_isolation}"
+                                Foreground="#283142"/>
+                        <Border Height="1" Background="#D2DBEB" Margin="12,0"
+                                Visibility="{Binding Visibility, ElementName=AppInfoIsolation}"/>
+                        <Button Name="AppInfoProxy"
+                                Content="{DynamicResource Text_android_app_network}"
+                                Foreground="#283142"/>
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="{DynamicResource Text_android_window_options}" FontSize="13"
+                           Foreground="{StaticResource PrimaryBrush}" FontWeight="SemiBold" Margin="12,22,0,10"/>
+                <Border Background="#EDF1F8" Padding="17,12" CornerRadius="24">
+                    <CheckBox Name="AppInfoSeparateWindows" MinHeight="50"
+                              Content="{DynamicResource Text_cp_separate_windows}"
+                              ToolTip="{DynamicResource Text_cp_separate_windows_tip}"/>
+                </Border>
+                <TextBlock Name="AppInfoResult" Foreground="#58687C"
+                           TextWrapping="Wrap" FontSize="12" Margin="12,15,12,0"/>
+                <TextBlock Text="{DynamicResource Text_android_app_details_note}"
+                           Foreground="#536277" TextWrapping="Wrap"
+                           FontSize="12" Margin="12,15,12,0"/>
+            </StackPanel>
+        </ScrollViewer>
+        <Border Grid.Row="2" Background="{StaticResource AppInfoSurfaceBrush}">
+            <Border Width="104" Height="5" Background="#51596A"
+                    CornerRadius="3" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        </Border>
+    </Grid>
+</Window>

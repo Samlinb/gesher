@@ -1,0 +1,103 @@
+name: Android Control Center integration
+
+on:
+  push:
+    branches:
+      - feat/android-control-center-default-upstream
+    paths:
+      - 'tools/package/gesher-control-panel.ps1'
+      - 'tools/package/gesher-app-context-menu.ps1'
+      - 'tools/package/gesher-panel-*.xaml'
+      - 'tools/package/gesher-panel-*.ps1'
+      - 'tools/package/gesher-android-*.ps1'
+      - 'tools/package/ui-messages.json'
+      - 'tools/package/gesher.iss'
+      - 'app/java/com/gesher/server/NotificationManagerService.java'
+      - 'app/java/com/gesher/server/WindowsHost.java'
+      - 'compat/windows/**'
+      - 'tests/windows/shell/Android*.ps1'
+      - 'tests/windows/shell/ControlCenter*.ps1'
+      - 'tests/windows/shell/android_material_contrast.py'
+      - '.github/workflows/android-control-center-integration.yml'
+  pull_request:
+    paths:
+      - 'tools/package/gesher-control-panel.ps1'
+      - 'tools/package/gesher-app-context-menu.ps1'
+      - 'tools/package/gesher-panel-*.xaml'
+      - 'tools/package/gesher-panel-*.ps1'
+      - 'tools/package/gesher-android-*.ps1'
+      - 'tools/package/ui-messages.json'
+      - 'tools/package/gesher.iss'
+      - 'app/java/com/gesher/server/NotificationManagerService.java'
+      - 'app/java/com/gesher/server/WindowsHost.java'
+      - 'compat/windows/**'
+      - 'tests/windows/shell/Android*.ps1'
+      - 'tests/windows/shell/ControlCenter*.ps1'
+      - 'tests/windows/shell/android_material_contrast.py'
+      - '.github/workflows/android-control-center-integration.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ui-integration:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check required default installer assets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = [IO.File]::ReadAllText('tools/package/gesher.iss')
+          foreach ($name in @(
+              'gesher-control-panel.ps1', 'gesher-app-context-menu.ps1', 'gesher-panel-theme.xaml', 'gesher-panel-dashboard.xaml',
+              'gesher-panel-appinfo.xaml', 'gesher-panel-confirm.xaml',
+              'gesher-panel-message.xaml', 'gesher-panel-view.ps1',
+              'gesher-panel-native.ps1', 'gesher-android-host.ps1',
+              'gesher-android-appdata.ps1', 'gesher-android-appinfo.ps1',
+              'ui-messages.json')) {
+            if (-not (Test-Path -LiteralPath "tools/package/$name")) { throw "Source file missing: $name" }
+            if (-not $manifest.Contains('Source: "' + $name + '"')) { throw "Production installer missing: $name" }
+          }
+          Write-Host 'PASS default installer packages all Android UI assets'
+      - name: Validate PowerShell syntax and WPF XAML
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+          # The panel script, its dot-sourced modules (gesher-panel-*.ps1) and the Android helpers.
+          $modules = @(Get-ChildItem tools/package/gesher-panel-*.ps1 | ForEach-Object Name)
+          foreach ($file in @('gesher-control-panel.ps1','gesher-app-context-menu.ps1','gesher-android-host.ps1',
+                             'gesher-android-appdata.ps1','gesher-android-appinfo.ps1') + $modules) {
+            $tokens=$null; $errors=$null
+            $null = [Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path "tools/package/$file"),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$file syntax errors: $($errors | Out-String)" }
+          }
+          # Through the production view loader, which merges the theme into each view.
+          . ./tools/package/gesher-ui.ps1
+          . ./tools/package/gesher-panel-view.ps1
+          foreach ($file in @('dashboard','appinfo','confirm','message')) {
+            $window = New-PanelView $file @{ PanelFlowDirection = [System.Windows.FlowDirection]::LeftToRight }
+            if ($window -isnot [System.Windows.Window]) { throw "Invalid WPF Window: gesher-panel-$file.xaml" }
+            $window.Close()
+          }
+          Write-Host 'PASS PowerShell and Android WPF controls'
+      - name: Launcher, navigation, localization and search contracts
+        run: tests/windows/shell/AndroidLauncherNavigationChecks.ps1
+      - name: Accessible Material navigation and search
+        run: tests/windows/shell/AndroidMaterialParityChecks.ps1
+      - name: App Info standalone lifecycle
+        run: tests/windows/shell/AndroidAppInfoOpeningChecks.ps1
+      - name: App Info integrated lifecycle
+        run: tests/windows/shell/AndroidInlineAppInfoChecks.ps1
+      - name: App Info storage accounting and cache cleanup
+        run: tests/windows/shell/AndroidAppStorageChecks.ps1
+      - name: Retain Gesher storage and update operations
+        run: tests/windows/shell/AndroidV035CompatibilityChecks.ps1
+      - name: Notification style and native bridges
+        run: tests/windows/shell/AndroidNotificationStyleChecks.ps1
+      - name: Literal text contrast audit
+        run: python tests/windows/shell/android_material_contrast.py

@@ -539,6 +539,14 @@ jint JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence(J
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRich(JNIEnv* env, jclass,
                                                                            jstring, jstring,
                                                                            jbyteArray);
+jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeAndroidHeadsUpEnabled(JNIEnv*, jclass);
+jint JNICALL Java_com_gesher_server_WindowsHost_nativeShowAndroidHeadsUp(
+    JNIEnv*, jclass, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jstring,
+    jobjectArray, jobjectArray, jboolean, jboolean);
+void JNICALL Java_com_gesher_server_WindowsHost_nativeDismissAndroidHeadsUp(
+    JNIEnv*, jclass, jstring, jstring, jstring);
+void JNICALL Java_com_gesher_server_WindowsHost_nativeClearAndroidHeadsUps(
+    JNIEnv*, jclass, jstring);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeShowNotificationBridge(
     JNIEnv* env, jclass, jstring, jstring, jstring, jstring, jstring, jstring, jint);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeCancelNotificationBridge(
@@ -593,6 +601,17 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativeRemoveToastIfLaunch", "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING ")I",
      GESHER_JNI(WindowsHost_removeToastIfLaunch)},
     {"nativeClearToasts", "(" DEVSVC_STRING ")I", GESHER_JNI(WindowsHost_clearToasts)},
+    {"nativeAndroidHeadsUpEnabled", "()Z",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeAndroidHeadsUpEnabled)},
+    {"nativeShowAndroidHeadsUp",
+     "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING
+         DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING
+         "[" DEVSVC_STRING "[" DEVSVC_STRING "ZZ)I",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeShowAndroidHeadsUp)},
+    {"nativeDismissAndroidHeadsUp", "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING ")V",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeDismissAndroidHeadsUp)},
+    {"nativeClearAndroidHeadsUps", "(" DEVSVC_STRING ")V",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeClearAndroidHeadsUps)},
     {"nativeShowNotificationBridge",
      "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING "I)I",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeShowNotificationBridge)},

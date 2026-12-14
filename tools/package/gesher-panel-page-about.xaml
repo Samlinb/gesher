@@ -1,0 +1,28 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > About. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Name="AndroidFooterCard" Grid.Row="4" Margin="0,12,0,0">
+    <StackPanel>
+    <Border Background="#EDF1FA" BorderBrush="{StaticResource SurfaceVariantBrush}" BorderThickness="1" CornerRadius="24" Padding="14,10" Margin="0,0,0,12">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                <TextBlock Text="{DynamicResource Text_cp_sponsor_title}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceBrush}" TextWrapping="Wrap"/>
+                <TextBlock Text="{DynamicResource Text_cp_sponsor_description}" FontSize="12" Foreground="{StaticResource OnSurfaceVariantBrush}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+            <Button Name="BtnSponsor" Grid.Column="1" Content="{DynamicResource Text_cp_btn_sponsor}" FontSize="13" Foreground="#C11574" BorderBrush="#FCCEEE" VerticalAlignment="Center"/>
+        </Grid>
+    </Border>
+    <TextBlock Name="StatusMessage" Text="{DynamicResource Text_cp_status_ready}"
+               FontSize="13" Foreground="{StaticResource OnSurfaceVariantBrush}" Margin="8,4" TextWrapping="Wrap"/>
+    <ProgressBar Name="ActivityBar" Height="6" IsIndeterminate="False" Visibility="Hidden" Margin="8,4"/>
+    <WrapPanel Margin="0,4,0,0">
+        <Button Name="BtnOpenLogs" Content="{DynamicResource Text_cp_btn_open_logs}"
+                Foreground="{StaticResource OnPrimaryContainerBrush}" MinHeight="48" FontSize="13" Margin="0,0,8,8"/>
+        <Button Name="BtnExportLogs" Content="{DynamicResource Text_cp_btn_export_logs}"
+                Foreground="{StaticResource OnPrimaryContainerBrush}" MinHeight="48" FontSize="13" Margin="0,0,8,8"/>
+    </WrapPanel>
+    </StackPanel>
+</Border>

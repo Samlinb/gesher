@@ -1,13 +1,14 @@
 # Windows host regression coverage for the production panel's account transport.
 # The temporary CLI endpoint is an isolated fixture, not Android/ART evidence.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
     & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath
     exit $LASTEXITCODE
 }
 $panel = Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'
 $tokens = $null; $parseErrors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $panel), [ref]$tokens, [ref]$parseErrors)
+$ast = [Management.Automation.Language.Parser]::ParseInput((Get-ControlCenterSource (Resolve-Path $panel)), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in @('ConvertFrom-AccountsOutput', 'Invoke-PanelAccounts', 'Start-PanelAccounts')) {
     $definition = $ast.Find({ param($node)

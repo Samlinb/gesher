@@ -1,0 +1,25 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Battery. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" PanningMode="VerticalOnly" Name="AndroidBatteryPage" Visibility="Collapsed"
+              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="24,20,24,20">
+        <Border Background="#E4EBF7" CornerRadius="28" Padding="22,26" Margin="0,0,0,18">
+            <StackPanel HorizontalAlignment="Center">
+                <TextBlock Name="AndroidBatteryDetailPercent" FontSize="52" FontWeight="Light"
+                           Text="—" Foreground="#26344A" HorizontalAlignment="Center"/>
+                <TextBlock Name="AndroidBatteryDetailStatus" Text="{DynamicResource Text_android_battery_unknown}"
+                           FontSize="15" Foreground="#536176" HorizontalAlignment="Center"
+                           TextWrapping="Wrap" TextAlignment="Center" Margin="0,6,0,0"/>
+            </StackPanel>
+        </Border>
+        <TextBlock Text="{DynamicResource Text_android_battery_settings}" Foreground="#405F93"
+                   FontSize="14" FontWeight="SemiBold" Margin="12,8,0,12"/>
+        <Border Background="{StaticResource SurfaceContainerBrush}" CornerRadius="25" Padding="17,12">
+            <CheckBox Name="AndroidShowBatteryPercentage" MinHeight="56"
+                      Content="{DynamicResource Text_android_battery_percentage}"
+                      ToolTip="{DynamicResource Text_android_battery_percentage_desc}"/>
+        </Border>
+        <TextBlock Text="{DynamicResource Text_android_battery_host_note}" Margin="12,20,12,0"
+                   TextWrapping="Wrap" Foreground="#5B6779" FontSize="13"/>
+    </StackPanel>
+</ScrollViewer>

@@ -2,10 +2,11 @@
 # Real WPF layout and routed production buttons, with process launch/uninstall adapted.
 param([string] $SourceRef, [switch] $Measure)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $path = Join-Path $repo 'tools/package/gesher-control-panel.ps1'
-$source = if ($SourceRef) { (& git -C $repo show "${SourceRef}:tools/package/gesher-control-panel.ps1") -join "`n" } else { [IO.File]::ReadAllText($path) }
+$source = if ($SourceRef) { (& git -C $repo show "${SourceRef}:tools/package/gesher-control-panel.ps1") -join "`n" } else { Get-ControlCenterSource $path }
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
@@ -50,6 +51,23 @@ $script:OnAppLaunch = { param($pkg) $script:Launched = $pkg }
 $script:OnAppUninstall = { param($pkg) $script:Uninstalled = $pkg }
 $script:OnAppDetails = { param($pkg) $script:Detailed = $pkg }
 $script:OnAppProxy = { param($pkg) $script:ProxyEdited = $pkg }
+if (-not $SourceRef) {
+    $here = Join-Path $repo 'tools/package'
+    . (Join-Path $here 'gesher-android-appinfo.ps1')
+    $category = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-AndroidCategory'
+    }, $false)
+    . ([scriptblock]::Create($category.Extent.Text))
+    function Show-AndroidScreen([string]$page) { $script:BackTo = $page }
+    $script:AndroidPage = 'allapps'
+    $script:IsBusy = $false
+    $script:InlineAppInfoState = $null
+    $script:OnAppDetails = {
+        param($pkg)
+        $script:Detailed = $pkg
+        Show-AndroidAppInfoWindow $pkg -Inline
+    }
+}
 $savedSandbox = $env:GESHER_SANDBOX
 $here = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-virtualization-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $here
@@ -88,14 +106,27 @@ foreach ($language in 'en', 'he') {
             $privateBridge = Join-Path $here 'gesher-app.exe'
             if ($contained) { [IO.File]::WriteAllBytes($privateBridge, [byte[]]@()) }
             elseif (Test-Path -LiteralPath $privateBridge) { Remove-Item -LiteralPath $privateBridge }
+            if (-not $SourceRef) {
+                $root = $here
+                $script:PrivateDesktop = Test-Path -LiteralPath $privateBridge
+                $appsSplitter = $window.FindName('AppsSplitter')
+                $upperCardsRow = $window.FindName('UpperCardsRow')
+                $upperCardsScroll = $window.FindName('UpperCardsScroll')
+                $window.FindName('AndroidHomePage').Visibility = 'Collapsed'
+                $window.FindName('AndroidSettingsPage').Visibility = 'Visible'
+                $window.FindName('AndroidSettingsCategories').Visibility = 'Collapsed'
+                $window.FindName('AndroidSettingsDetail').Visibility = 'Visible'
+                Set-AndroidCategory 'apps'
+            }
             . $handler
             # The routed test records the requested package at the menu boundary.
             function Show-AppIsolationMenu($button, [string] $pkg) { $script:IsolationEdited = $pkg }
             $script:IsolationEdited = $null
             $items = [Collections.Generic.List[object]]::new()
             for ($i = 0; $i -lt 1000; $i++) {
-                $items.Add([pscustomobject]@{ Package = "fixture.$i"; Label = "App $i"; IconImage = $null; LaunchVisibility = 'Visible' })
+                $items.Add([pscustomobject]@{ Package = "fixture.app$i"; SeparateWindows = $false; Label = "App $i"; IconImage = $null; LaunchVisibility = 'Visible' })
             }
+            $script:ViewState = @{ AppItems = $items }
             $appsList.ItemsSource = $items
             $window.Show(); Settle-Layout
             $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
@@ -112,15 +143,47 @@ foreach ($language in 'en', 'he') {
             $last = $appsList.ItemContainerGenerator.ContainerFromIndex(999)
             Assert-List ($null -ne $last) 'Last app cannot be reached'
             $buttons = @(Find-Visual $last ([Windows.Controls.Button]) | Where-Object Visibility -eq 'Visible')
-            $expectedActions = if ($contained) { 5 } else { 4 }
+            $expectedActions = if ($SourceRef) { 4 } else { 1 }
+            $script:Launched = $script:Uninstalled = $script:Detailed = $script:ProxyEdited = $null
+            if (-not $SourceRef) {
+                # Drive the real App Info view while it is in its nested dispatcher frame.
+                $script:AppInfoFailure = $null
+                $script:BackTo = $null
+                $probe = [Windows.Threading.DispatcherTimer]::new()
+                $probe.Interval = [TimeSpan]::FromMilliseconds(80)
+                $probe.Add_Tick({
+                    $probe.Stop()
+                    try {
+                        $body = $window.FindName('AndroidInlineAppInfo').Content
+                        $isolation = [Windows.LogicalTreeHelper]::FindLogicalNode($body, 'AppInfoIsolation')
+                        $cache = [Windows.LogicalTreeHelper]::FindLogicalNode($body, 'AppInfoLocalStorage')
+                        Assert-List (($isolation.Visibility -eq 'Visible') -eq $contained) 'Isolation support differs from runtime'
+                        Assert-List (($cache.Visibility -eq 'Collapsed') -eq $contained) 'Local cache exposed for protected profile'
+                        $actions = @('AppInfoLaunch','AppInfoProxy')
+                        if ($contained) { $actions += 'AppInfoIsolation' }
+                        foreach ($name in ($actions + 'AppInfoUninstall')) {
+                            $action = [Windows.LogicalTreeHelper]::FindLogicalNode($body,$name)
+                            Assert-List ($action -is [Windows.Controls.Button] -and $action.Visibility -eq 'Visible') "Missing action: $name"
+                            $action.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent,$action))
+                        }
+                    } catch { $script:AppInfoFailure = $_ }
+                    finally { Close-AndroidInlineAppInfo }
+                })
+                $probe.Start()
+            }
             Assert-List ($buttons.Count -eq $expectedActions) 'Unexpected visible row actions'
             foreach ($button in $buttons) {
-                Assert-List ($button.Tag -ceq 'fixture.999') 'Recycled button retained an old package'
+                Assert-List ($button.Tag -ceq 'fixture.app999') 'Recycled button retained an old package'
                 $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent, $button))
             }
-            Assert-List ($script:Launched -ceq 'fixture.999' -and $script:Uninstalled -ceq 'fixture.999' -and $script:Detailed -ceq 'fixture.999' -and $script:ProxyEdited -ceq 'fixture.999') 'Production routed actions used stale data'
+            if (-not $SourceRef) {
+                $probe.Stop()
+                if ($script:AppInfoFailure) { throw $script:AppInfoFailure }
+                Assert-List ($script:BackTo -eq 'allapps') 'App Info returned to the wrong page'
+            }
+            Assert-List ($script:Launched -ceq 'fixture.app999' -and $script:Uninstalled -ceq 'fixture.app999' -and $script:Detailed -ceq 'fixture.app999' -and $script:ProxyEdited -ceq 'fixture.app999') 'Production routed actions used stale data'
             if ($contained) {
-                Assert-List ($script:IsolationEdited -ceq 'fixture.999') 'App isolation routed an old package'
+                Assert-List ($script:IsolationEdited -ceq 'fixture.app999') 'App isolation routed an old package'
             }
             if (-not $Measure) { Assert-List ((Count-Containers) -lt 100) 'Scrolling retained the entire row tree' }
             $viewport.ScrollToTop(); Settle-Layout

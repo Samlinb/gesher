@@ -7,12 +7,109 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace Gesher {
   public static class Win32ShellGroup {
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
     public static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
+  }
+
+
+  // Each card represents a real, currently visible window of this installation's
+  // dalvikvm.exe. The actions recheck both PID and image path before touching a
+  // handle, so an old card cannot close an unrelated Windows application.
+  public sealed class PanelTask {
+    public long Handle { get; set; }
+    public int ProcessId { get; set; }
+    public string Title { get; set; }
+  }
+
+  public static class PanelAndroidTasks {
+    delegate bool EnumWindowProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowProc callback, IntPtr param);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    // A private runtime may run as another account. For visible top-level windows
+    // ask only for the public image name, never process memory or elevated access.
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern IntPtr OpenProcess(uint desiredAccess, bool inherit, int pid);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool QueryFullProcessImageName(IntPtr proc, int flags, StringBuilder fileName, ref int size);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    static bool MatchesExecutable(int pid, string expectedExecutable) {
+      if (pid <= 0 || String.IsNullOrWhiteSpace(expectedExecutable)) return false;
+      IntPtr h = IntPtr.Zero;
+      try {
+        h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return false;
+        int size = 1024;
+        StringBuilder filename = new StringBuilder(size);
+        if (!QueryFullProcessImageName(h, 0, filename, ref size)) return false;
+        return String.Equals(Path.GetFullPath(filename.ToString()),
+                             Path.GetFullPath(expectedExecutable), StringComparison.OrdinalIgnoreCase);
+      } catch { return false; }
+      finally { if (h != IntPtr.Zero) CloseHandle(h); }
+    }
+
+    static bool StillOwned(PanelTask task, string executable) {
+      if (task == null || task.Handle == 0 || task.ProcessId <= 0) return false;
+      IntPtr hwnd = new IntPtr(task.Handle);
+      if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return false;
+      int pid;
+      GetWindowThreadProcessId(hwnd, out pid);
+      return pid == task.ProcessId && MatchesExecutable(pid, executable);
+    }
+
+    public static PanelTask[] ListWindows(string executable) {
+      List<PanelTask> windows = new List<PanelTask>();
+      Dictionary<int, bool> allowed = new Dictionary<int, bool>();
+      if (String.IsNullOrWhiteSpace(executable) || !File.Exists(executable)) return windows.ToArray();
+      EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
+        if (!IsWindowVisible(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return true; // GW_OWNER
+        int count = GetWindowTextLength(hwnd);
+        if (count < 1) return true;
+        int pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid <= 0) return true;
+        bool valid;
+        if (!allowed.TryGetValue(pid, out valid)) {
+          valid = MatchesExecutable(pid, executable);
+          allowed[pid] = valid;
+        }
+        if (!valid) return true;
+        StringBuilder title = new StringBuilder(Math.Min(count + 1, 512));
+        GetWindowText(hwnd, title, title.Capacity);
+        if (title.Length == 0) return true;
+        windows.Add(new PanelTask { Handle = hwnd.ToInt64(), ProcessId = pid, Title = title.ToString() });
+        return true;
+      }, IntPtr.Zero);
+      return windows.ToArray();
+    }
+
+    public static bool ActivateWindow(PanelTask task, string executable) {
+      if (!StillOwned(task, executable)) return false;
+      IntPtr hwnd = new IntPtr(task.Handle);
+      if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE
+      return SetForegroundWindow(hwnd);
+    }
+
+    public static bool CloseWindow(PanelTask task, string executable) {
+      if (!StillOwned(task, executable)) return false;
+      // Request a normal window close; never kill a process or force-stop a task.
+      return PostMessage(new IntPtr(task.Handle), 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
   }
 
   // Native/.NET notification callbacks only mark state and post a managed delegate.

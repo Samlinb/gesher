@@ -716,8 +716,49 @@ public final class NotificationManagerService extends INotificationManager.Defau
         boolean high = importance >= NotificationManager.IMPORTANCE_HIGH;
         String xml = toastXml(r, large != null ? large : icon, quiet || update);
         String windowsTag = windowsToastTag(toastTag(r.sbn.getTag(), r.sbn.getId()));
+        boolean androidStyle = WindowsHost.androidHeadsUpEnabled();
+        // The real Windows toast still owns history, replacement and activation.
+        // Suppress just its temporary banner when the Android heads-up renderer
+        // is selected. Quiet / ONLY_ALERT_ONCE updates still refresh an existing
+        // heads-up's content/actions, without creating or extending an alert.
         int hr = WindowsHost.showToast(appId, windowsTag,
-                TOAST_GROUP, xml, suppressPopup, high);
+                TOAST_GROUP, xml, suppressPopup || androidStyle, high);
+        if (hr == 0 && androidStyle) {
+            Bundle extras = n.extras != null ? n.extras : new Bundle();
+            CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
+            CharSequence text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+            if (text == null) text = extras.getCharSequence(Notification.EXTRA_TEXT);
+            if (title == null && n.tickerText != null) title = n.tickerText;
+            String key = r.sbn.getKey();
+            java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+            java.util.ArrayList<String> arguments = new java.util.ArrayList<>();
+            if (n.actions != null) {
+                for (int i = 0; i < n.actions.length && labels.size() < 2; i++) {
+                    Notification.Action action = n.actions[i];
+                    if (action == null || action.title == null) continue;
+                    labels.add(action.title.toString());
+                    arguments.add("a|" + i + "|" + key);
+                }
+            }
+            ApkPackage owner = pm() == null ? null : pm().get(pkg);
+            String appLabel = owner == null ? pkg : NotificationIcons.app(owner).label;
+            File displayIcon = large != null ? large : icon;
+            int popup = WindowsHost.showAndroidHeadsUp(
+                    appId, windowsTag, TOAST_GROUP, appLabel,
+                    title == null ? "" : title.toString(),
+                    text == null ? "" : text.toString(),
+                    displayIcon == null ? "" : WindowsHost.fullPath(displayIcon.getPath()),
+                    "n|" + key, labels.toArray(new String[0]),
+                    arguments.toArray(new String[0]), high, suppressPopup);
+            if (popup != 0 && !suppressPopup) {
+                // If drawing the custom banner fails, restore the native banner
+                // for the same notification identity, never lose the alert.
+                hr = WindowsHost.showToast(appId, windowsTag,
+                        TOAST_GROUP, xml, false, high);
+            }
+        } else if (!androidStyle) {
+            WindowsHost.dismissAndroidHeadsUp(appId, windowsTag, TOAST_GROUP);
+        }
         if (hr != 0) {
             // Fall back to Shell_NotifyIcon balloon notification bridge with app icon and title
             CharSequence title = n.extras != null ? n.extras.getCharSequence(Notification.EXTRA_TITLE) : null;

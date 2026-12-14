@@ -1,0 +1,96 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- Settings > Apps. Included by gesher-panel-dashboard.xaml (gesher-panel-view.ps1). -->
+<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" PanningMode="VerticalOnly" Name="AndroidAppsOverview" Visibility="Collapsed"
+              VerticalScrollBarVisibility="Auto"
+              HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="18,12,18,20">
+        <TextBlock Text="{DynamicResource Text_android_apps_summary}" Foreground="#616B80"
+                   FontSize="14" TextWrapping="Wrap" Margin="12,2,12,22"/>
+        <TextBlock Text="{DynamicResource Text_android_apps_manage}" Foreground="{StaticResource PrimaryBrush}"
+                   FontWeight="SemiBold" FontSize="14" Margin="12,0,0,10"/>
+        <Border Background="{StaticResource SurfaceContainerBrush}" CornerRadius="26" Padding="5">
+            <StackPanel>
+                <Button Name="AndroidAppsSeeAll" Style="{StaticResource AndroidDestination}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="58"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="25"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" Width="46" Height="46" CornerRadius="17"
+                                Background="#D6E5FA" HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                            <TextBlock Text="&#x25A6;" FontSize="23"
+                                       Foreground="#335A90"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                            <TextBlock Text="{DynamicResource Text_android_see_all_apps}" TextWrapping="Wrap"
+                                       FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceBrush}"/>
+                            <TextBlock Name="AndroidAppsCount" FontSize="13"
+                                       Foreground="#55616F" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <Path Grid.Column="2" Data="M8,4 L15,12 L8,20" Stroke="#53647C"
+                              StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round" Width="16" Height="24" Stretch="Uniform"
+                              FlowDirection="{DynamicResource PanelFlowDirection}"
+                              VerticalAlignment="Center" HorizontalAlignment="Center"
+                              IsHitTestVisible="False"/>
+                    </Grid>
+                </Button>
+                <Border Background="#D2D9E6" Height="1" Margin="66,0,14,0"/>
+                <Button Name="AndroidAppsInstall" Style="{StaticResource AndroidDestination}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="58"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="0"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" Width="46" Height="46" CornerRadius="17"
+                                Background="#D9EBDA" HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                            <TextBlock Text="&#x2295;" FontSize="26" Foreground="#2A714D"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                            <TextBlock Text="{DynamicResource Text_android_install}"
+                                       FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceBrush}"/>
+                            <TextBlock Text="{DynamicResource Text_android_install_summary}"
+                                       FontSize="13" Foreground="#55616F" TextWrapping="Wrap"
+                                       Margin="0,3,0,0"/>
+                        </StackPanel>
+
+                    </Grid>
+                </Button>
+            </StackPanel>
+        </Border>
+        <TextBlock Text="{DynamicResource Text_android_apps_more}" Foreground="{StaticResource PrimaryBrush}"
+                   FontWeight="SemiBold" FontSize="14" Margin="12,27,0,10"/>
+        <Border Background="{StaticResource SurfaceContainerBrush}" CornerRadius="26" Padding="5">
+            <Button Name="AndroidAppsNetwork" Style="{StaticResource AndroidDestination}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="58"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="0"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Width="46" Height="46" CornerRadius="17"
+                            Background="#E4DDF6" VerticalAlignment="Center"
+                            HorizontalAlignment="Center">
+                        <TextBlock Text="&#x25CE;" FontSize="23" Foreground="#66519C"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                        <TextBlock Text="{DynamicResource Text_cp_btn_proxy_all}"
+                                   FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceBrush}"
+                                   TextWrapping="Wrap"/>
+                        <TextBlock Text="{DynamicResource Text_android_network_summary}"
+                                   FontSize="13" Foreground="#55616F"
+                                   TextWrapping="Wrap" Margin="0,3,0,0"/>
+                    </StackPanel>
+
+                </Grid>
+            </Button>
+        </Border>
+    </StackPanel>
+</ScrollViewer>

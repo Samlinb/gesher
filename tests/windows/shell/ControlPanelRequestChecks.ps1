@@ -1,6 +1,7 @@
 ﻿param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 if ($env:OS -eq 'Windows_NT') { Add-Type -AssemblyName WindowsBase, PresentationFramework }
 else {
     # Only the enum used by the production request dispatcher; this is not WPF validation.
@@ -10,8 +11,8 @@ else {
 # data/system/control-panel-request and opens the Control Center. Execute the production
 # request functions without a WPF window; the window and the dialog are stand-ins here.
 $tokens = $null; $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    [IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput(
+    (Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Read-PanelRequest', 'Get-AppInstallTimes', 'Invoke-PanelRequest', 'ConvertFrom-PanelRequest',
         'Receive-PanelResultTokens', 'Set-PanelShowing', 'Add-PanelShowingTokens', 'Write-PanelLog',
@@ -41,7 +42,7 @@ function Assert-Request([bool] $value, [string] $message) {
 if ($env:OS -eq 'Windows_NT') {
 # One panel: run the production startup lines (single-panel decision) in child processes,
 # as a second start does, with the first panel's mutex held here.
-$text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
+$text = Get-ControlCenterSource $PanelPath
 $start = $text.IndexOf('$script:PanelReopen = ')
 $end = $text.IndexOf("`n}", $text.IndexOf('if (-not $script:PanelInstanceCreated -and -not $script:PanelReopen)'))
 if ($start -lt 0 -or $end -lt 0) { throw 'The single-panel startup block was not found' }

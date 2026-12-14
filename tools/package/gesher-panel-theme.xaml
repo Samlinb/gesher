@@ -1,0 +1,621 @@
+<!-- Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 -->
+<!-- The Control Center theme: the styles and control templates of every Control
+     Center window. gesher-panel-view.ps1 merges it into each view before the view
+     is parsed, so a view reaches these keys through StaticResource. A style that
+     only one window applies implicitly is keyed here; that window keeps a one-line
+     implicit style based on it. -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Brushes: the colors the Control Center windows share, by role. -->
+    <SolidColorBrush x:Key="PrimaryBrush" Color="#415F91"/> <!-- accent: focus rings, selected controls, links -->
+    <SolidColorBrush x:Key="OnPrimaryContainerBrush" Color="#284777"/> <!-- text and outline on an accent container -->
+    <SolidColorBrush x:Key="OnSurfaceBrush" Color="#191C20"/> <!-- primary text -->
+    <SolidColorBrush x:Key="OnSurfaceVariantBrush" Color="#44474E"/> <!-- secondary text -->
+    <SolidColorBrush x:Key="SupportingTextBrush" Color="#646974"/> <!-- supporting text of App Info and dialogs -->
+    <SolidColorBrush x:Key="DescriptionTextBrush" Color="#596474"/> <!-- descriptions and hints in Settings cards -->
+    <SolidColorBrush x:Key="SettingsTextBrush" Color="#25354D"/> <!-- titles and labels of Settings screens -->
+    <SolidColorBrush x:Key="SettingsSupportingTextBrush" Color="#586679"/> <!-- explanations under Settings screen titles -->
+    <SolidColorBrush x:Key="StatusBarBrush" Color="#27364E"/> <!-- status bar icons and text -->
+    <SolidColorBrush x:Key="NavigationGlyphBrush" Color="#3B526F"/> <!-- navigation bar glyphs -->
+    <SolidColorBrush x:Key="ChevronBrush" Color="#6A707D"/> <!-- the chevron of a Settings destination -->
+    <SolidColorBrush x:Key="ErrorBrush" Color="#BA1A1A"/> <!-- errors and destructive actions -->
+    <SolidColorBrush x:Key="OutlineBrush" Color="#74777F"/> <!-- outlines of controls -->
+    <SolidColorBrush x:Key="OutlineVariantBrush" Color="#C4C6D0"/> <!-- dividers and quiet outlines -->
+    <SolidColorBrush x:Key="SurfaceBrush" Color="#F7F8FF"/> <!-- Control Center window surface -->
+    <SolidColorBrush x:Key="AppInfoSurfaceBrush" Color="#F8F8FF"/> <!-- App Info surface -->
+    <SolidColorBrush x:Key="SurfaceVariantBrush" Color="#E0E2EC"/> <!-- switch track and progress background -->
+    <SolidColorBrush x:Key="SurfaceContainerBrush" Color="#EEF1F8"/> <!-- filled fields and tonal containers -->
+    <SolidColorBrush x:Key="SurfaceContainerLowBrush" Color="#F0F2F9"/> <!-- cards on the surface -->
+
+    <!-- Every window. -->
+    <!-- Android Settings on/off switch; remains a CheckBox for accessibility and events. -->
+    <Style TargetType="CheckBox">
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="MinHeight" Value="48"/>
+        <Setter Property="Foreground" Value="{StaticResource OnSurfaceBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid Background="Transparent" SnapsToDevicePixels="True">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="56"/>
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="SwitchFocus" Grid.Column="1" Width="54" Height="36"
+                                BorderThickness="2" BorderBrush="Transparent" CornerRadius="18"
+                                VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                        <Border x:Name="SwitchTrack" Grid.Column="1" Width="48" Height="28"
+                                BorderThickness="2" BorderBrush="{StaticResource OutlineBrush}" Background="{StaticResource SurfaceVariantBrush}"
+                                CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                Margin="3,0,0,0"/>
+                        <Ellipse x:Name="SwitchThumb" Grid.Column="1" Width="16" Height="16"
+                                 Fill="{StaticResource OutlineBrush}" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                 Margin="11,0,0,0"/>
+                        <TextBlock x:Name="SwitchGlyph" Grid.Column="1" Text="&#x00D7;" FontSize="12"
+                                   FontWeight="Bold" FlowDirection="LeftToRight"
+                                   Foreground="#FFFFFF" Width="16" TextAlignment="Center"
+                                   HorizontalAlignment="Left" VerticalAlignment="Center"
+                                   Margin="11,0,0,0" IsHitTestVisible="False"/>
+                        <ContentPresenter Grid.Column="0" VerticalAlignment="Center" RecognizesAccessKey="True" Margin="0,0,8,0"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="SwitchTrack" Property="Background" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="SwitchTrack" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="SwitchThumb" Property="Fill" Value="#FFFFFF"/>
+                            <Setter TargetName="SwitchThumb" Property="Width" Value="24"/>
+                            <Setter TargetName="SwitchThumb" Property="Height" Value="24"/>
+                            <Setter TargetName="SwitchThumb" Property="Margin" Value="24,0,0,0"/>
+                            <Setter TargetName="SwitchGlyph" Property="Text" Value="&#x2713;"/>
+                            <Setter TargetName="SwitchGlyph" Property="Foreground" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="SwitchGlyph" Property="FontSize" Value="14"/>
+                            <Setter TargetName="SwitchGlyph" Property="Width" Value="24"/>
+                            <Setter TargetName="SwitchGlyph" Property="Margin" Value="24,0,0,0"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="SwitchFocus" Property="Background" Value="#E1E9F4"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="SwitchFocus" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Control Center window (dashboard). -->
+    <!-- Shared Android-style app action menu for launcher tiles and app rows. -->
+    <Style x:Key="GesherAppContextMenu" TargetType="{x:Type ContextMenu}">
+        <Setter Property="MinWidth" Value="206"/>
+        <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
+        <Setter Property="BorderBrush" Value="#DDE2EE"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="7"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ContextMenu}">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="17" Padding="{TemplateBinding Padding}">
+                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="GesherAppContextMenuItem" TargetType="{x:Type MenuItem}">
+        <Setter Property="MinHeight" Value="45"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="Padding" Value="14,10"/>
+        <Setter Property="Foreground" Value="#252B36"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type MenuItem}">
+                    <Border x:Name="ActionSurface" CornerRadius="11"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="ActionSurface" Property="Background" Value="#E3EAF7"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Android Settings filled/tonal buttons preserve WPF access keys and focus. -->
+    <Style x:Key="PanelButton" TargetType="Button">
+        <Setter Property="Padding" Value="16,10"/>
+        <Setter Property="MinHeight" Value="48"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="{StaticResource OutlineVariantBrush}"/>
+        <Setter Property="Background" Value="#FFFFFF"/>
+        <Setter Property="Foreground" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="ButtonSurface" CornerRadius="22" Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.90"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.75"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="ButtonSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="ButtonSurface" Property="BorderThickness" Value="2"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="ButtonSurface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource PanelButton}">
+        <Setter Property="Background" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{StaticResource OnPrimaryContainerBrush}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <!-- Material 3 filled search field, keeping the required WPF PART_ContentHost. -->
+    <Style x:Key="MaterialSearchBox" TargetType="TextBox">
+        <Setter Property="Background" Value="{StaticResource SurfaceContainerBrush}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border Name="SearchSurface" Background="{TemplateBinding Background}"
+                            BorderBrush="Transparent" BorderThickness="2" CornerRadius="20">
+                        <ScrollViewer Name="PART_ContentHost" Margin="0"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Setter TargetName="SearchSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.5"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="PanelToolTip" TargetType="ToolTip">
+        <Setter Property="Background" Value="#33343A"/>
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Setter Property="Padding" Value="12,8"/>
+        <Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style x:Key="PanelProgressBar" TargetType="ProgressBar">
+        <Setter Property="Foreground" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="Background" Value="{StaticResource SurfaceVariantBrush}"/>
+    </Style>
+    <!-- Android-style destination list with accessible focus and hover feedback. -->
+    <Style x:Key="AndroidDestination" TargetType="Button">
+        <Setter Property="Background" Value="#FFFFFF"/>
+        <Setter Property="Margin" Value="0,0,0,6"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="MinHeight" Value="72"/>
+        <Setter Property="Padding" Value="12,10"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Name="RowSurface" Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}" CornerRadius="21"
+                            BorderBrush="Transparent" BorderThickness="2">
+                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="RowSurface" Property="Background" Value="#E7EAF6"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="RowSurface" Property="Background" Value="#DDE5F7"/>
+                            <Setter TargetName="RowSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="RowSurface" Property="Opacity" Value="0.74"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="RowSurface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Shared bottom-navigation template: no Windows keyboard-focus oval. -->
+    <Style x:Key="AndroidNavigationButton" TargetType="Button">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="6"/>
+        <Setter Property="MinHeight" Value="48"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="TouchArea" CornerRadius="18" Background="{TemplateBinding Background}" BorderThickness="2" BorderBrush="Transparent">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TouchArea" Property="Background" Value="#E6EDF8"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="TouchArea" Property="Background" Value="#D4E0F2"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="TouchArea" Property="Background" Value="#D1DFF3"/>
+                            <Setter TargetName="TouchArea" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="TouchArea" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="AndroidLauncherTile" TargetType="Button">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="0,5"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Name="TileBackground" Background="{TemplateBinding Background}"
+                            CornerRadius="22" Padding="{TemplateBinding Padding}"
+                            BorderBrush="Transparent" BorderThickness="2">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TileBackground" Property="Background" Value="#35FFFFFF"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="TileBackground" Property="Background" Value="#55FFFFFF"/>
+                            <Setter TargetName="TileBackground" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="TileBackground" Property="Background" Value="#65FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Android Settings detail actions: full-width preference rows, not desktop toolbars. -->
+    <Style x:Key="AndroidActionRow" TargetType="Button">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="16,13"/>
+        <Setter Property="MinHeight" Value="56"/>
+        <Setter Property="FontSize" Value="16"/>
+        <Setter Property="FontWeight" Value="Medium"/>
+        <Setter Property="Foreground" Value="#252936"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="RowSurface" Background="{TemplateBinding Background}"
+                            CornerRadius="18" Padding="{TemplateBinding Padding}"
+                            BorderBrush="Transparent" BorderThickness="2">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="28"/>
+                            </Grid.ColumnDefinitions>
+                            <ContentPresenter Grid.Column="0" HorizontalAlignment="Left"
+                                              VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                            <Path Grid.Column="1" Data="M8,4 L15,12 L8,20" Stroke="#576375"
+                                  StrokeThickness="2.2" StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Width="16" Height="24" Stretch="Uniform"
+                                  FlowDirection="{DynamicResource PanelFlowDirection}"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                  IsHitTestVisible="False"/>
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="RowSurface" Property="Background" Value="#DEE6F5"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="RowSurface" Property="Background" Value="#CDD9EB"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="RowSurface" Property="Background" Value="#DCE6F6"/>
+                            <Setter TargetName="RowSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="RowSurface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Direct actions are not navigation destinations. No trailing chevron. -->
+    <Style x:Key="AndroidCommandRow" TargetType="Button">
+        <Setter Property="Background" Value="#E1E9F4"/>
+        <Setter Property="Foreground" Value="#254776"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="16,12"/>
+        <Setter Property="MinHeight" Value="48"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="FontSize" Value="15"/>
+        <Setter Property="FontWeight" Value="Medium"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="HorizontalContentAlignment" Value="Center"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="CommandSurface" Background="{TemplateBinding Background}"
+                            CornerRadius="24" Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                          RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="CommandSurface" Property="Opacity" Value="0.90"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="CommandSurface" Property="Opacity" Value="0.76"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="CommandSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="CommandSurface" Property="BorderThickness" Value="2"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="CommandSurface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- Native WPF radio semantics with an Android-style Material control template. -->
+    <Style x:Key="PanelRadioButton" TargetType="RadioButton">
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="MinHeight" Value="56"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="Foreground" Value="{StaticResource SettingsTextBrush}"/>
+        <Setter Property="Padding" Value="10,12"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="RadioSurface" Background="Transparent" CornerRadius="16"
+                            Padding="{TemplateBinding Padding}" BorderBrush="Transparent" BorderThickness="2">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="24"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" Width="24" Height="24" VerticalAlignment="Center">
+                                <Ellipse x:Name="RadioRing" Stroke="#686F80" StrokeThickness="2" Fill="Transparent"/>
+                                <Ellipse x:Name="RadioDot" Margin="7" Fill="{StaticResource PrimaryBrush}" Visibility="Collapsed"/>
+                            </Grid>
+                            <ContentPresenter Grid.Column="1" VerticalAlignment="Center" Margin="14,0,0,0"
+                                              RecognizesAccessKey="True"/>
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="RadioRing" Property="Stroke" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="RadioDot" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="RadioSurface" Property="Background" Value="#E0E8F6"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="RadioSurface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="RadioSurface" Property="Opacity" Value="0.80"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="RadioSurface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="AndroidDangerCommand" TargetType="Button" BasedOn="{StaticResource AndroidCommandRow}">
+        <Setter Property="Background" Value="#F9DEDC"/>
+        <Setter Property="Foreground" Value="#8C1D18"/>
+        <Setter Property="BorderBrush" Value="#8C1D18"/>
+    </Style>
+    <!-- The Material track applies only to vertical scrollbars; native horizontal tracks remain intact. -->
+    <Style x:Key="PanelScrollBar" TargetType="ScrollBar">
+        <Style.Triggers>
+            <Trigger Property="Orientation" Value="Vertical">
+                <Setter Property="Width" Value="8"/>
+                <Setter Property="Background" Value="Transparent"/>
+                <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollBar">
+                    <Grid Width="{TemplateBinding Width}" Background="Transparent">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="ScrollBar.PageUpCommand" Focusable="False"
+                                              IsTabStop="False" Background="Transparent" Opacity="0"/>
+                            </Track.DecreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb MinHeight="26" Cursor="SizeNS">
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Border Background="#7B899F" CornerRadius="3" Margin="2,0"/>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="ScrollBar.PageDownCommand" Focusable="False"
+                                              IsTabStop="False" Background="Transparent" Opacity="0"/>
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+                </Setter>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="AndroidSearchSurface" TargetType="Border">
+        <Setter Property="Background" Value="#EDF0F8"/>
+        <Setter Property="BorderThickness" Value="2"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="CornerRadius" Value="28"/>
+        <Style.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                <Setter Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                <Setter Property="Background" Value="#E6EEFA"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- App Info window. -->
+    <Style x:Key="AppInfoButton" TargetType="Button">
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FontSize" Value="15"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="14,15"/>
+        <Setter Property="MinHeight" Value="52"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border Name="Surface" Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}" CornerRadius="20"
+                            BorderBrush="Transparent" BorderThickness="2">
+                        <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Surface" Property="Background" Value="#E3EAF7"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Surface" Property="Background" Value="#D7E3F5"/>
+                            <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Surface" Property="Opacity" Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Confirmation and message dialogs. -->
+    <Style x:Key="DialogButton" TargetType="Button">
+        <Setter Property="Padding" Value="20,10"/>
+        <Setter Property="MinHeight" Value="48"/>
+        <Setter Property="MinWidth" Value="48"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="{StaticResource OutlineVariantBrush}"/>
+        <Setter Property="Background" Value="{StaticResource SurfaceContainerBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Surface" Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="22" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter RecognizesAccessKey="True" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Surface" Property="Opacity" Value="0.85"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Surface" Property="Opacity" Value="0.70"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+                            <Setter TargetName="Surface" Property="BorderThickness" Value="2"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Surface" Property="Opacity" Value="0.38"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="DialogPrimaryButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
+        <Setter Property="Background" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource PrimaryBrush}"/>
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{StaticResource OnPrimaryContainerBrush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource OnPrimaryContainerBrush}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="DangerActionButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
+        <Setter Property="Background" Value="{StaticResource ErrorBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource ErrorBrush}"/>
+        <Setter Property="Foreground" Value="#FFFFFF"/>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{StaticResource ErrorBrush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource ErrorBrush}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+</ResourceDictionary>

@@ -6,7 +6,7 @@ $package = [IO.Path]::GetFullPath($PackageDirectory)
 . (Join-Path $package 'gesher-ui.ps1')
 . (Join-Path $package 'gesher-panel-view.ps1')
 $manifest = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../../tools/package/gesher.iss'))
-foreach ($file in 'gesher-diagnostics.ps1','gesher-panel-view.ps1','gesher-panel-dashboard.xaml','gesher-panel-confirm.xaml','gesher-panel-message.xaml') {
+foreach ($file in 'gesher-diagnostics.ps1','gesher-app-context-menu.ps1','gesher-android-host.ps1','gesher-android-appinfo.ps1','gesher-android-appdata.ps1','gesher-panel-appinfo.xaml','gesher-panel-view.ps1','gesher-panel-theme.xaml','gesher-panel-dashboard.xaml','gesher-panel-confirm.xaml','gesher-panel-message.xaml') {
     if (-not (Test-Path -LiteralPath (Join-Path $package $file))) { throw "Missing resource: $file" }
     if (-not $manifest.Contains(('Source: "{0}"; DestDir: "{{app}}"; Flags: ignoreversion' -f $file))) { throw "Unpackaged resource: $file" }
 }
@@ -35,14 +35,20 @@ foreach ($language in 'en','he') {
             if (-not $row) { throw 'Item template failed' }
             # The detached template needs the same resources it inherits in the dashboard.
             $row.Resources = $view.Resources
-            $rowGrid = $row.Child
-            $proxyButton = @($rowGrid.Children[2].Children | Where-Object {
-                $_ -is [System.Windows.Controls.Button] -and $_.Content -ceq (Get-GesherText 'cp_btn_proxy')
-            })
-            if ($proxyButton.Count -ne 1 -or
-                $proxyButton[0].GetBindingExpression([System.Windows.FrameworkElement]::TagProperty).ParentBinding.Path.Path -ne 'Package') {
-                throw 'Per-app proxy button missing its package binding'
+            if ($row.Name -cne 'AndroidAppInfoRow' -or
+                $row.GetBindingExpression([System.Windows.FrameworkElement]::TagProperty).ParentBinding.Path.Path -ne 'Package') {
+                throw 'App Info row missing its package binding'
             }
+            # The proxy editor now lives in App Info. Its actual action is
+            # exercised after recycling by ControlPanelVirtualizationChecks.
+            $info = New-PanelView 'appinfo' @{ PanelFlowDirection = $view.FlowDirection }
+            try {
+                if ($info.FindName('AppInfoProxy').Content -cne (Get-GesherText 'android_app_network') -or
+                    $info.FindName('AppInfoIsolation').Content -cne (Get-GesherText 'cp_btn_app_isolation')) {
+                    throw 'Per-app proxy or isolation action missing or not localized'
+                }
+            } finally { $info.Close() }
+            $rowGrid = $row.Content
             $proxyText = @($rowGrid.Children[1].Children | Where-Object {
                 $_.GetBindingExpression([System.Windows.Controls.TextBlock]::TextProperty).ParentBinding.Path.Path -eq 'ProxyText'
             })
@@ -57,6 +63,7 @@ foreach ($language in 'en','he') {
             $view.Resources['PanelConfirmStyle'] = $view.Resources['DangerActionButton']
             if ($view.FindName('BtnConfirm').Style -ne $view.Resources['DangerActionButton']) { throw 'Confirm style missing' }
         } else {
+            if (-not $view.FindName('BtnDiagnostics')) { throw 'Error dialog diagnostics entry is missing' }
             if ($view.FindName('BtnOk').IsCancel -ne $true) { throw 'Cancel contract changed' }
         }
         $view.Close()
