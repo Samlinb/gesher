@@ -217,6 +217,10 @@ final class WebViewAuthBridge {
                     scheduler.later(() -> discover(attempt), 100);
                     return;
                 }
+                // A listed target can still need active startup, including a
+                // warmed-up worker's paused global scope. Wake once without
+                // waiting for its answer before continuing the handshake.
+                if (wakes == 0) wake();
                 workerTarget = id; workerSeen = true; stage = "attach";
                 command(owner, "", "Target.attachToTarget", object("targetId", id, "flatten", true), attached -> {
                     session = attached.getString("sessionId");
