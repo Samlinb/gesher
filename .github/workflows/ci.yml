@@ -781,6 +781,10 @@ jobs:
           python3 tools/test_video_scaling_contracts.py --sanitize
           python3 tools/test_native_window_dispatch.py --sanitize
 
+      - name: Surface harness lifecycle ownership and readback diagnostics
+        if: matrix.group == 'media'
+        run: python3 tools/test_surface_readback_diagnostics.py --pwsh "$(command -v pwsh)" --out "$RUNNER_TEMP/surface-readback-controls"
+
       - name: Physical keys, sensor flushes, directory walks and futex contracts
         if: matrix.group == 'platform'
         run: |

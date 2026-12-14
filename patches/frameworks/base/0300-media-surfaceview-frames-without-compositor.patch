@@ -43,7 +43,7 @@ index 49a7da2..87c1d8f 100644
 +     */
 +    private void gesherDrawSurface(Canvas canvas, float alpha) {
 +        final BLASTBufferQueue queue = mBlastBufferQueue;
-+        if (queue != null && queue.mNativeObject != 0 && canvas.isHardwareAccelerated()) {
++        if (queue != null && queue.mNativeObject != 0) {
 +            nativeGesherDrawSurface(canvas.getNativeCanvasWrapper(), queue.mNativeObject, this,
 +                    getWidth(), getHeight(), mCornerRadius, alpha);
 +        }

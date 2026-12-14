@@ -3707,6 +3707,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                         componentProcess(info.packageName, info.processName));
                 int taskId = findLaunchTaskId(info, launch, source, launchTaskId);
                 ActivityRecord top = topOf(taskId);
+                // A result-bearing singleInstance launch stays with its caller.
+                // Retire the previous instance in another task before launching
+                // this one, retaining the new result route and global uniqueness.
+                if (info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
+                        && source != null && taskId == source.taskId) {
+                    for (ActivityRecord activity : mActivities) {
+                        if (activity.taskId != taskId && !activity.finishing
+                                && activity.component().equals(launch.getComponent())) clearTop.add(activity);
+                    }
+                }
                 boolean clearTask = (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
                         && (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0;
                 if (clearTask) {
@@ -3943,8 +3953,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
         // AppTask supplies a task without a source activity. That does not, by
         // itself, make the request NEW_TASK; document/per-task modes still do.
+        // A singleTask or singleInstance activity started for a result is not a new
+        // task: ActivityStarter keeps it in the caller's task so the result can come
+        // back (resolveReusableTask and computeTargetTask skip the task search when
+        // resultTo is set), and sendNewTaskResultRequestIfNeeded cancels the result
+        // only for a NEW_TASK the caller itself put on the Intent. Adding the flag
+        // here canceled the result at once: CubeStation's UnityPlayerActivity opens
+        // its singleTask LoginActivity for a result and finishes itself on a cancel,
+        // so the app closed as soon as the login was done.
         if (!inAppTask && (source == null || source.info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
-                    || single)
+                    || single && !forResult)
                 || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK
                 || (flags & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) != 0 && !forResult) {
             flags |= Intent.FLAG_ACTIVITY_NEW_TASK;

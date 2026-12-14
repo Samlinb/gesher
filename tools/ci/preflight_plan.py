@@ -34,6 +34,7 @@ STEP_GROUPS = {
     'MediaPlayer PCM priming and playback lifecycle contracts': 'media',
     'JNI and mixer allocation bounds and surface image-cache lifetime': 'media',
     'Host event loop, audio state and surface geometry contracts': 'media',
+    'Surface harness lifecycle ownership and readback diagnostics': 'media',
     'Filesystem metadata and media source ownership contracts': 'media',
     'Audio JNI buffer contracts with checked JNI and UBSan': 'media',
     'MediaDataSource adapter contracts with checked JNI and UBSan': 'media',

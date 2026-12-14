@@ -528,8 +528,11 @@ How child surfaces work (built on the media track's no-compositor path, ADR 0052
 `compat/media/surface`, which this track now owns):
 
 - **SurfaceView**: its BLASTBufferQueue's Surface is a QueueSurface; each frame queued
-  invalidates the view and hwui draws the latest frame into the hole it punches
-  (frameworks/base patch 0300), scaled to the view (setFixedSize). Holder callbacks,
+  invalidates the view and its Canvas draws the latest frame into the hole it punches
+  (frameworks/base patch 0300), scaled to the view (setFixedSize). Both software and
+  hardware-accelerated Canvases use this path; the Activity keeps its declared rendering
+  mode. The Windows surfaces track checks software Canvas density scaling alongside
+  below-window and above-window child frames and their invalidation. Holder callbacks,
   position, size, scrolling and clipping follow the view tree. `setZOrderOnTop`: the
   frame is drawn by a drawable in the root view's overlay, over every view (patch 0300,
   `GesherOverlay`).

@@ -428,7 +428,9 @@ struct CanvasAccess : android::SkiaCanvas {
   static auto DrawDrawable() { return &CanvasAccess::drawDrawable; }
 };
 
-// Records drawable in a recording canvas (hwui's SkiaRecordingCanvas, a SkiaCanvas).
+// Both Canvas::create_canvas (software) and hwui's SkiaRecordingCanvas use
+// SkiaCanvas. Its underlying SkCanvas draws immediately or records the drawable;
+// SurfaceView must support either without changing the Activity's rendering mode.
 void RecordDrawable(android::Canvas* canvas, SkDrawable* drawable) {
   auto* skia = static_cast<android::SkiaCanvas*>(canvas);
   (skia->*CanvasAccess::DrawDrawable())(drawable);
