@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,7 @@ namespace {
 using namespace gesher::usb_storage;
 PrivateDeviceRequest captured;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
+std::string response_output;
 int calls = 0, checks = 0;
 struct SyncReplies {
   bool enabled = false;
@@ -299,10 +301,190 @@ void PublishedFiles() {
   Check(RemoveDirectoryW(root.c_str()), "remove empty owned receipt directory");
   std::puts("PASS actual NTFS device receipts: exact identity, guest deletion and replacement refusal");
 }
+// A hidden gesher-launch shows only what a failed protected launch wrote to
+// GESHER_LAUNCH_ERROR_FILE. Real files, IPC stand-in.
+void LaunchFailureFile() {
+  wchar_t temp[32768]{}, path[32768]{};
+  Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "launch error fixture root");
+  Check(GetTempFileNameW(temp, L"gle", 0, path) != 0, "launch error fixture file");
+  const auto contents = [&] {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "open launch error fixture");
+    char bytes[4096]{};
+    DWORD count = 0;
+    Check(ReadFile(file, bytes, sizeof(bytes) - 1, &count, nullptr), "read launch error fixture");
+    CloseHandle(file);
+    return std::string(bytes, count);
+  };
+  const auto fill = [&](const char* text) {
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "reset launch error fixture");
+    DWORD count = 0;
+    Check(WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &count, nullptr) &&
+        count == std::strlen(text), "seed complete launch error fixture");
+    CloseHandle(file);
+  };
+  wchar_t previous_locales[32768]{};
+  const DWORD previous_length = GetEnvironmentVariableW(L"GESHER_LOCALES", previous_locales,
+      static_cast<DWORD>(std::size(previous_locales)));
+  Check(previous_length < std::size(previous_locales), "bounded original UI language");
+  Check(SetEnvironmentVariableW(L"GESHER_LOCALES", L"en-US"), "select English launch failure text");
+  transport = ERROR_SUCCESS; response = 1;
+  response_output.clear();
+  Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path), "select owned launch error file");
+  Check(Route({L"launch", L"com.google.android.gms"}) == 1, "failed protected launch keeps its status");
+  const auto reason = contents();
+  Check(reason.find("status 1") != std::string::npos && reason.find("protected") != std::string::npos,
+      "failed protected launch tells the hidden launcher why");
+  fill("");
+  response_output = "launch-failed\tmissing-package\r\n";
+  Check(Route({L"launch", L"com.google.android.gms"}) == 1 &&
+      contents().find("not installed") != std::string::npos, "specific missing package receipt");
+  fill("");
+  response_output = "installed\torg.example.app\nlaunch-failed\tnot-ready\n";
+  Check(Route({L"launch", L"org.example.app"}) == 1 &&
+      contents().find("did not finish starting") != std::string::npos, "startup failure after installation");
+  fill("");
+  response_output = "launch-failed\tmissing-package-extra\n";
+  Check(Route({L"launch", L"org.example.app"}) == 1 && contents() == reason,
+        "an unknown receipt gives only the numeric status");
+  response_output.clear();
+  fill("Detailed reason already supplied by this launch");
+  Check(Route({L"launch", L"org.example.app"}) == 1 &&
+      contents() == "Detailed reason already supplied by this launch",
+      "a generic protected failure preserves an existing detailed reason");
+
+  fill("");
+  transport = ERROR_BROKEN_PIPE;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_BROKEN_PIPE &&
+      contents().find("status " + std::to_string(ERROR_BROKEN_PIPE)) != std::string::npos,
+      "a transport failure reports its actual error without changing the exit code");
+  transport = ERROR_SUCCESS;
+
+  fill("");
+  response = 42; response_output = "launched\torg.example.app\t1\nexited\torg.example.app\t42\n";
+  Check(Route({L"launch", L"org.example.app", L"--wait"}) == 42 && contents().empty(),
+      "an observed nonzero application exit is not a failure to launch");
+  response = static_cast<DWORD>(-7); response_output = "exited\torg.example.app\t-7\n";
+  Check(Route({L"launch", L"org.example.app", L"--wait"}) == -7 && contents().empty(),
+      "a signed application exit retains its identity and does not create a false launch error");
+  response = 42;
+  for (const auto* output : {"exited\torg.example.app\t41\n", "exited\torg.example.app\t42extra\n",
+      "exited\torg.example.app\n", "exited\t\t42\n", "exited\torg example.app\t42\n",
+      "exited\torg.example.app\t999999999999\n"}) {
+    fill(""); response_output = output;
+    Check(Route({L"launch", L"org.example.app", L"--wait"}) == 42 &&
+        contents().find("status 42") != std::string::npos,
+        "a malformed or mismatched exit record cannot hide a real launch failure");
+  }
+  response_output.clear(); response = 1;
+
+  // These calls must leave even an empty error file empty. A nonempty seed by
+  // itself would only prove the writer's preserve-existing-message guard.
+  fill("");
+  Check(Route({L"list"}) == 1 && contents().empty(), "a failed non-launch command writes no launch reason");
+  Check(Route({L"--private-elevated", L"launch", L"org.example.app"}) == 1 && contents().empty(),
+      "the elevated retry does not fill an empty environment-selected file");
+  response = ERROR_CANCELLED;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_CANCELLED && contents().empty(),
+      "a cancelled launch creates no failure reason");
+  response = ERROR_SUCCESS;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS && contents().empty(),
+      "a successful launch creates no failure reason");
+
+  response = 1;
+  fill("");
+  Check(SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY), "make owned error file read-only");
+  Check(Route({L"launch", L"org.example.app"}) == 1 && contents().empty() &&
+      (GetFileAttributesW(path) & FILE_ATTRIBUTE_READONLY),
+      "a read-only error destination is neither changed nor made writable");
+  Check(SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL), "restore owned error file for cleanup");
+  HANDLE locked = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+  Check(locked != INVALID_HANDLE_VALUE, "hold owned error file without write sharing");
+  Check(Route({L"launch", L"org.example.app"}) == 1 && contents().empty(),
+      "a sharing refusal preserves the launch status and empty destination");
+  Check(CloseHandle(locked), "release owned error file lock");
+
+  const auto alias = std::wstring(path) + L".owned-link";
+  Check(CreateHardLinkW(alias.c_str(), path, nullptr), "create second name for owned disposable error file");
+  Check(Route({L"launch", L"org.example.app"}) == 1 && contents().empty(),
+      "an error destination with another file name is not modified");
+  std::string alias_contents;
+  Check(ReadText(alias, &alias_contents) && alias_contents.empty(), "the second owned name stays unchanged");
+  Check(DeleteFileW(alias.c_str()), "remove only the owned extra name");
+  Check(Route({L"launch", L"org.example.app"}) == 1 &&
+      contents().find("status 1") != std::string::npos,
+      "the existing single-link empty destination remains usable after the extra name is removed");
+
+  fill("");
+  Check(SetEnvironmentVariableW(L"GESHER_LOCALES", L"he-IL"), "select Hebrew launch failure text");
+  Check(Route({L"launch", L"org.example.app"}) == 1, "Hebrew reporting retains the failure status");
+  const auto hebrew = contents();
+  const int wide_size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hebrew.data(),
+      static_cast<int>(hebrew.size()), nullptr, 0);
+  Check(wide_size > 0, "Hebrew launch failure is valid nonempty UTF-8");
+  std::wstring decoded(static_cast<size_t>(wide_size), L'\0');
+  Check(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hebrew.data(),
+      static_cast<int>(hebrew.size()), decoded.data(), wide_size) == wide_size &&
+      decoded.find(L"\u05d2\u05e9\u05e8") != std::wstring::npos &&
+      decoded.find(L"1") != std::wstring::npos && decoded.find(L"{0}") == std::wstring::npos,
+      "the localized native catalog supplies a complete Hebrew reason with its actual error number");
+  Check(SetEnvironmentVariableW(L"GESHER_LOCALES", L"en-US"), "restore English for numeric error assertions");
+
+  for (const auto* display : {L"bad-display", L"800x400@160-value-too-long-for-the-wire"}) {
+    fill("");
+    Check(SetEnvironmentVariableW(L"GESHER_DISPLAY", display), "select malformed isolated presentation");
+    const int before = calls;
+    Check(Route({L"launch", L"org.example.app"}) == ERROR_INVALID_PARAMETER && calls == before &&
+        contents().find("status " + std::to_string(ERROR_INVALID_PARAMETER)) != std::string::npos,
+        "early display validation reports a launch failure before making any IPC call");
+    fill("");
+    Check(Route({L"owned-input.apk"}) == ERROR_INVALID_PARAMETER && calls == before && !contents().empty(),
+        "early display validation reports a bare APK launch failure too");
+    fill("");
+    Check(Route({L"list"}) == ERROR_INVALID_PARAMETER && calls == before && contents().empty(),
+        "early validation of a non-launch command leaves the error file empty");
+    Check(Route({L"--private-elevated", L"launch", L"org.example.app"}) == ERROR_INVALID_PARAMETER &&
+        calls == before && contents().empty(), "early elevated validation cannot write the caller's file");
+  }
+  Check(SetEnvironmentVariableW(L"GESHER_DISPLAY", nullptr), "clear isolated invalid presentation");
+
+  fill("seed");
+  response = 1;
+  Check(Route({L"list"}) == 1 && contents() == "seed", "only a launch writes the launcher's error file");
+  Check(Route({L"--private-elevated", L"launch", L"org.example.app"}) == 1 && contents() == "seed",
+      "the elevated retry never writes to an environment-chosen path");
+  response = ERROR_CANCELLED;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_CANCELLED && contents() == "seed",
+      "a cancelled launch has nothing to report");
+  response = ERROR_SUCCESS;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS && contents() == "seed",
+      "a successful launch leaves the file alone");
+  const auto directory = std::wstring(path) + L".owned-directory";
+  Check(CreateDirectoryW(directory.c_str(), nullptr), "create owned directory destination");
+  Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", directory.c_str()), "select directory destination");
+  response = 1;
+  Check(Route({L"launch", L"org.example.app"}) == 1 &&
+      (GetFileAttributesW(directory.c_str()) & FILE_ATTRIBUTE_DIRECTORY),
+      "a directory destination remains a directory and does not replace the failure status");
+  Check(RemoveDirectoryW(directory.c_str()), "directory destination stayed empty and can be removed");
+  Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path), "restore owned file destination");
+  Check(DeleteFileW(path), "remove launch error fixture");
+  response = 1;
+  Check(Route({L"launch", L"org.example.app"}) == 1 && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES,
+      "a launch error file that is not there is not created");
+  Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", nullptr), "clear launch error destination");
+  Check(Route({L"launch", L"org.example.app"}) == 1, "no launch error file is still a plain failure");
+  response = ERROR_SUCCESS;
+  response_output.clear();
+  Check(SetEnvironmentVariableW(L"GESHER_LOCALES", previous_length ? previous_locales : nullptr),
+      "restore original UI language after isolated error reporting checks");
+  std::puts("PASS protected launch failure: actual routing, localized UTF-8, preserved reasons, file guards and exit classification");
+}
 }
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
-  ++calls; captured = request; reply->status = response;
+  ++calls; captured = request; reply->status = response; reply->output = response_output;
   if (sync_replies.enabled) {
     sync_replies.requests.push_back(request);
     if (transport != ERROR_SUCCESS || response != ERROR_SUCCESS) return transport;
@@ -343,7 +525,8 @@ int wmain(int argc, wchar_t** argv) {
   // Child-process-only environment; no service, real profile, VM or app is used.
   SetEnvironmentVariableW(L"GESHER_PROFILE", L"C:\\Isolated Route Fixture");
   for (const auto* key : {L"GESHER_DISPLAY", L"GESHER_SURFACE_TRACE_INVALIDATION", L"GESHER_WINDOW_DEBUG",
-       L"GESHER_APP_WINDOW", L"GESHER_LAUNCH_DETACH"}) SetEnvironmentVariableW(key, nullptr);
+       L"GESHER_APP_WINDOW", L"GESHER_LAUNCH_DETACH", L"GESHER_LAUNCH_ERROR_FILE"})
+    SetEnvironmentVariableW(key, nullptr);
   for (const auto* command : {L"start", L"status", L"list", L"shutdown", L"install", L"uninstall", L"clear-data",
        L"backup", L"launch", L"proxy", L"windows", L"special-access", L"device-admin", L"accounts",
        L"settings-closed", L"settings-shown", L"spell-checker", L"mobile-data", L"app-isolation", L"view",
@@ -389,6 +572,7 @@ int wmain(int argc, wchar_t** argv) {
   Check(!Route({L"input.apk", L"--Single-Process"}) && calls == before, "existing case-insensitive cohost flag stays separately supervised");
   Check(!Route({L"input.apk", L"--system-server"}) && calls == before, "explicit scoped mode stays separately supervised");
   StartSynchronization();
+  LaunchFailureFile();
   std::printf("PASS: %d private desktop routing checks (IPC and public-shell helper stand-ins)\n", checks);
   return 0;
 }

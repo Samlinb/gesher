@@ -130,7 +130,11 @@ public final class PrivateDeviceOperator {
         if (shortcut != null && (activity != null || extras.getExtras() != null))
             throw new IllegalArgumentException("Shortcut and activity overrides cannot be combined");
         PackageInfo installed = packages().getPackageInfo(pkg, 0L, 0);
-        if (installed == null) throw new IllegalArgumentException("Package is not installed");
+        if (installed == null) {
+            // Fixed public outcomes only. Private diagnostics stay on stderr.
+            System.out.println("launch-failed\tmissing-package");
+            throw new IllegalArgumentException("Package is not installed");
+        }
         service.setWindowMode(pkg, window);
         service.setProxy(pkg, proxy);
         GesherService.LaunchResult launch;
@@ -142,8 +146,10 @@ public final class PrivateDeviceOperator {
             launch = service.startActivityAndWait(intent);
         }
         if (launch == null || launch.result.result < ActivityManager.START_SUCCESS || launch.result.timeout ||
-                launch.taskId < 0 || launch.exitReceipt == null)
+                launch.taskId < 0 || launch.exitReceipt == null) {
+            System.out.println("launch-failed\tnot-ready");
             throw new IllegalStateException("Private activity did not become ready");
+        }
         if (!keep) {
             IActivityTaskManager tasks = IActivityTaskManager.Stub.asInterface(ServiceManager.getService("activity_task"));
             if (tasks == null || !tasks.removeTask(launch.taskId))

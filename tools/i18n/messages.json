@@ -226,6 +226,18 @@
       "en": "The Android application could not be opened.\n\n{0}",
       "he": "לא ניתן לפתוח את יישום ה־Android.\n\n{0}"
     },
+    "protected_launch_missing": {
+      "en": "The app is not installed on the protected device. Check the installed apps in the Control Center.",
+      "he": "האפליקציה אינה מותקנת במכשיר המוגן. ניתן לבדוק את רשימת האפליקציות בלוח הבקרה."
+    },
+    "protected_launch_not_ready": {
+      "en": "The app did not finish starting. Export the Gesher logs from the Control Center for details.",
+      "he": "האפליקציה לא סיימה להיפתח. לפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה."
+    },
+    "protected_launch_failed": {
+      "en": "Gesher could not start the app in the protected device (status {0}).\nExport the Gesher logs from the Control Center for details.",
+      "he": "גשר לא הצליח להפעיל את היישום במכשיר המוגן (קוד {0}).\nלפרטים נוספים, ייצא את יומני גשר דרך לוח הבקרה."
+    },
     "install_update_incompatible": {
       "en": "The application ⁨{0}⁩ is already installed, but signed with a different signing key than this file.\n\nTo install this file, first remove the installed application (in the Gesher Control Center, or: gesher-app uninstall {0}). Its app data will be deleted.",
       "he": "היישום ⁨{0}⁩ כבר מותקן, אבל חתום במפתח חתימה שונה מזה של הקובץ הזה.\n\nכדי להתקין את הקובץ, יש להסיר קודם את היישום המותקן (בלוח הבקרה של גשר, או: gesher-app uninstall {0}). נתוני היישום יימחקו."
