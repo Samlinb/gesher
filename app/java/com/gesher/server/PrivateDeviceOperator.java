@@ -240,6 +240,17 @@ public final class PrivateDeviceOperator {
                     System.out.println("app-isolation\t" + name + "\t" + service.appIsolation(name, "status"));
                     result = 0; break;
                 }
+                case 16: {
+                    if (args.size() != 1) throw new IllegalArgumentException("Expected one device admin package");
+                    boolean active;
+                    try {
+                        active = service.deviceAdmin(packageName(args.get(0)), false);
+                    } catch (UnsupportedOperationException unavailable) {
+                        result = 4; break; // Same unavailable-service status as Launcher.deviceAdmin.
+                    }
+                    System.out.println("device-admin\t" + (active ? "active" : "inactive"));
+                    result = 0; break;
+                }
                 default: throw new IllegalArgumentException("Unknown private command");
             }
         } catch (Throwable failure) {

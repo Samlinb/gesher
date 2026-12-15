@@ -6,10 +6,11 @@ package com.gesher.server;
 
 import android.location.Location;
 import android.os.SystemClock;
+import java.io.IOException;
 
 /**
- * Windows' location service (Windows.Devices.Geolocation.Geolocator, through
- * compat/devices/location_win.cc): the source of {@link LocationManagerService}'s gps,
+ * Windows' location service (desktop ILocation in the protected runtime, direct
+ * WinRT elsewhere) backs {@link LocationManagerService}'s gps,
  * network and fused providers (docs/devices.md). Windows decides whether this desktop
  * program may have the location (Settings, Privacy &amp; security, Location: "Let desktop
  * apps access your location"); without that, or without a location service at all, the
@@ -54,7 +55,10 @@ public final class WindowsLocation {
     private WindowsLocation() {
     }
 
-    /** A failed Geolocator call, with its HRESULT. */
+    private static final int ACCESS_DENIED = 0x80070005;
+    private static final int INVALID_DATA = 0x8007000D;
+
+    /** A failed Windows location call, with its HRESULT. */
     public static final class WindowsException extends Exception {
         public final int hr;
 
@@ -68,20 +72,48 @@ public final class WindowsLocation {
         return String.format("HRESULT 0x%08X", hr);
     }
 
-    /**
-     * Asks Windows now (RequestAccessAsync, then LocationStatus): may take a moment the
-     * first time. Returns the access, one of the constants above.
-     */
+    // A successful desktop response has a fixed shape. A provider failure
+    // returns only its HRESULT. Transport errors are never permission grants.
+    private static int result(String[] answer, int size) throws IOException {
+        if (answer != null && answer.length > 0) {
+            for (String value : answer) if (value == null) throw new IOException();
+            int hr = Integer.parseInt(answer[0]);
+            if ((hr == 0 && answer.length == size) || (hr < 0 && answer.length == 1)) return hr;
+        }
+        throw new IOException("Malformed desktop location reply");
+    }
+
+    /** Asks Windows now. This does not read a position. */
     public static int refreshAccess() {
         int[] hr = new int[1];
         int access;
         int status = -1;
         try {
-            access = nativeAccess(hr);
-            if (access != UNAVAILABLE) {
-                int[] statusHr = new int[1];
-                status = nativeStatus(statusHr);
+            if (ProtectedRuntime.enabled()) {
+                String[] answer = DesktopFiles.locationStatus();
+                hr[0] = result(answer, 2);
+                if (hr[0] == ACCESS_DENIED) {
+                    access = DENIED;
+                    status = STATUS_DISABLED;
+                } else if (hr[0] < 0) {
+                    access = UNAVAILABLE;
+                } else {
+                    // ILocation::GetReportStatus, REPORT_RUNNING or REPORT_INITIALIZING.
+                    if ("4".equals(answer[1])) status = 0;
+                    else if ("3".equals(answer[1])) status = 1;
+                    else throw new IOException("Invalid location status");
+                    access = ALLOWED;
+                }
+            } else {
+                access = nativeAccess(hr);
+                if (access != UNAVAILABLE) {
+                    int[] statusHr = new int[1];
+                    status = nativeStatus(statusHr);
+                }
             }
+        } catch (IOException | NumberFormatException e) {
+            access = UNAVAILABLE;
+            hr[0] = INVALID_DATA;
         } catch (UnsatisfiedLinkError e) {
             access = UNAVAILABLE;
             hr[0] = 0x80004001;  // E_NOTIMPL
@@ -152,6 +184,36 @@ public final class WindowsLocation {
         }
     }
 
+    // An earlier GPS/network/passive fix must not survive revocation of the
+    // desktop user's Windows permission, even within the status refresh interval.
+    static boolean mayUseCached(Location location) {
+        return location.isMock() || !ProtectedRuntime.enabled()
+                || (refreshAccess() == ALLOWED && sStatus == 0);
+    }
+
+    private static int desktopFix(boolean high, long maxAgeMs, long timeoutMs, double[] v)
+            throws IOException {
+        String[] answer = DesktopFiles.locationFix(high, maxAgeMs, timeoutMs);
+        int hr = result(answer, 9);
+        if (hr == ACCESS_DENIED) {
+            synchronized (WindowsLocation.class) {
+                sAccess = DENIED;
+                sStatus = STATUS_DISABLED;
+                sAccessHr = hr;
+                sAccessAt = SystemClock.elapsedRealtime();
+            }
+        }
+        if (hr < 0) return hr;
+        for (int i = 0; i < 7; i++) v[i] = Double.parseDouble(answer[i + 1]);
+        v[7] = Long.parseLong(answer[8]);
+        v[8] = -1; // no claim about which sensor Windows used
+        if (!(Math.abs(v[0]) <= 90 && Math.abs(v[1]) <= 180 && v[2] >= 0 && v[2] <= Float.MAX_VALUE)
+                || Double.isInfinite(v[3]) || Double.isInfinite(v[4]) || v[4] < 0 || v[4] > Float.MAX_VALUE
+                || v[5] < 0 || v[5] > 360 || v[6] < 0 || v[6] > Float.MAX_VALUE
+                || v[7] <= 0 || v[7] > System.currentTimeMillis()) return INVALID_DATA;
+        return 0;
+    }
+
     /**
      * One position from Windows (blocks up to {@code timeoutMs}), as a Location of
      * {@code provider}. {@code high}: DesiredAccuracy High (satellites when there are any).
@@ -161,11 +223,15 @@ public final class WindowsLocation {
         double[] v = new double[9];
         int hr;
         try {
-            hr = nativeGetFix(high, maxAgeMs, timeoutMs, v);
+            hr = ProtectedRuntime.enabled()
+                    ? desktopFix(high, maxAgeMs, timeoutMs, v)
+                    : nativeGetFix(high, maxAgeMs, timeoutMs, v);
+        } catch (IOException | NumberFormatException e) {
+            throw new WindowsException("Desktop location", INVALID_DATA);
         } catch (UnsatisfiedLinkError e) {
-            throw new WindowsException("Geolocator", 0x80004001);
+            throw new WindowsException("Windows location", 0x80004001);
         }
-        if (hr < 0) throw new WindowsException("Geolocator.GetGeopositionAsync", hr);
+        if (hr < 0) throw new WindowsException("Windows location", hr);
         Location l = new Location(provider);
         l.setLatitude(v[0]);
         l.setLongitude(v[1]);

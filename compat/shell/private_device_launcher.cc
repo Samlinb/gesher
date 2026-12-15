@@ -424,6 +424,10 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   else if (command == L"export-logs") request.operation = PrivateDeviceOperation::kExportLogs;
   else if (command == L"status") request.operation = PrivateDeviceOperation::kStatus;
   else if (command == L"list") request.operation = PrivateDeviceOperation::kList;
+  // Only the single-package status query returns on the caller's console.
+  // Revocation and every other device-admin form remain sensitive commands.
+  else if (command == L"device-admin" && argc == start + 2)
+    request.operation = PrivateDeviceOperation::kDeviceAdminStatus;
   else if (command == L"app-isolation" && (argc == start + 2 ||
       (argc == start + 3 && std::wstring_view(argv[start + 2]) == L"status"))) {
     request.operation = PrivateDeviceOperation::kIsolationStatus;

@@ -82,12 +82,23 @@ public final class DesktopFiles {
             String extension, boolean multiple, boolean localOnly, int ownerPid, BooleanSupplier active) throws IOException {
         return nativePick(mode, title, suggested, initial, filter, extension, multiple, localOnly, ownerPid, active);
     }
+    // desktop_filesystem_wire.h. Separate status and position channels:
+    // asking whether location is enabled must never request coordinates.
+    static String[] locationStatus() throws IOException {
+        return nativeQuery(13, new String[0], 0);
+    }
+    static String[] locationFix(boolean high, long maxAgeMs, long timeoutMs) throws IOException {
+        return nativeQuery(14, new String[]{Long.toString(Math.min(maxAgeMs, 86_400_000L)),
+                Long.toString(timeoutMs)}, high ? 1 : 0);
+    }
     static boolean openUrl(String url) throws IOException {
         if (url == null || url.length() > 32768 || url.indexOf('\0') >= 0 || url.indexOf('\r') >= 0 || url.indexOf('\n') >= 0)
             return false;
         int colon = url.indexOf(':');
-        if (colon <= 0 || !java.util.Set.of("http", "https", "mailto", "tel", "sms", "geo")
-                .contains(url.substring(0, colon).toLowerCase(java.util.Locale.ROOT))) return false;
+        if (colon <= 0) return false;
+        if (!"ms-settings:privacy-location".equals(url)
+                && !java.util.Set.of("http", "https", "mailto", "tel", "sms", "geo")
+                        .contains(url.substring(0, colon).toLowerCase(java.util.Locale.ROOT))) return false;
         return answer(nativeQuery(10, new String[]{url}, 0));
     }
     static boolean hasUrlHandler(String scheme) throws IOException {

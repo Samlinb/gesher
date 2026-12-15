@@ -4,9 +4,12 @@
 // private application execution and consent run in installed CI.
 #include "../../compat/shell/private_device_launcher.h"
 #include "../../compat/usb_storage/private_device_control.h"
+#include "../../compat/usb_storage/private_device_wire.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
 #include "../../compat/usb_storage/published_device_file.h"
 #include "../../compat/usb_storage/confirmed_install_inputs.h"
+#include "../../compat/framework/held_installation_code.h"
+#include <aclapi.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -503,11 +506,56 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   return transport;
 }
 }
+void HeldCodeCheck() {
+  wchar_t temp[MAX_PATH];
+  Check(GetTempPathW(MAX_PATH, temp) != 0, "code fixture temporary root");
+  const auto base = std::wstring(temp) + L"gesher-held-" + std::to_wstring(GetCurrentProcessId())
+      + L"-" + std::to_wstring(GetTickCount64());
+  using gesher::zygote::HeldInstallationCode;
+  auto code = base + L"-code", trash = base + L"-trash";
+  const auto apk = code + L"\\base.apk", split = code + L"\\split_config.apk";
+  Check(CreateDirectoryW(code.c_str(), nullptr) && CreateDirectoryW(trash.c_str(), nullptr), "code move fixture");
+  for (const auto& file : {apk, split}) {
+    Check(WriteText(file, "apk"), "write fixture APK");
+    Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY), "published code");
+  }
+  Check(!HeldInstallationCode(code, trash).held, "no lock without a reader");
+  {
+    HANDLE reader = CreateFileW(split.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(reader != INVALID_HANDLE_VALUE, "open split for reading");
+    Check(HeldInstallationCode(code, trash).held, "read-only split has a real reader");
+    // Keep that same reader open while denying the destination's required
+    // directory-create permission. An unrelated denial must still fail.
+    PSECURITY_DESCRIPTOR security = nullptr;
+    PACL current = nullptr, restricted = nullptr;
+    Check(GetNamedSecurityInfoW(trash.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &current, nullptr, &security) == ERROR_SUCCESS, "read fixture DACL");
+    BYTE sid[SECURITY_MAX_SID_SIZE]{}; DWORD size = sizeof(sid);
+    Check(CreateWellKnownSid(WinWorldSid, nullptr, sid, &size), "fixture SID");
+    EXPLICIT_ACCESSW deny{};
+    deny.grfAccessMode = DENY_ACCESS;
+    deny.grfAccessPermissions = FILE_ADD_SUBDIRECTORY;
+    BuildTrusteeWithSidW(&deny.Trustee, sid);
+    Check(SetEntriesInAclW(1, &deny, current, &restricted) == ERROR_SUCCESS &&
+        SetNamedSecurityInfoW(trash.data(), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION, nullptr, nullptr, restricted, nullptr) == ERROR_SUCCESS, "deny destination create");
+    LocalFree(restricted); LocalFree(security);
+    const auto result = HeldInstallationCode(code, trash);
+    Check(!result.held && result.error == ERROR_ACCESS_DENIED &&
+          std::strcmp(result.reason, "target-create") == 0, "denied quarantine cannot be deferred even with a reader");
+    CloseHandle(reader);
+  }
+  for (const auto& file : {apk, split})
+    Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL) && DeleteFileW(file.c_str()), "release probe handles");
+  Check(RemoveDirectoryW(code.c_str()) && RemoveDirectoryW(trash.c_str()), "remove code move fixture");
+}
 int wmain(int argc, wchar_t** argv) {
   if (argc > 1) {
     if (std::wstring(argv[1]) == L"public-shell-helper") return PublicShellHelper(argc, argv);
     return ERROR_INVALID_PARAMETER;
   }
+  HeldCodeCheck();
   PublishedFiles();
   ConfirmedInputs();
   const auto block = [](std::initializer_list<const wchar_t*> entries) {
@@ -550,6 +598,25 @@ int wmain(int argc, wchar_t** argv) {
   }
   Check(Route({L"app-isolation", L"org.example.app", L"isolated"}) == ERROR_SUCCESS &&
       captured.operation == PrivateDeviceOperation::kCommand, "changing isolation remains sensitive");
+  constexpr auto admin = PrivateDeviceOperation::kDeviceAdminStatus;
+  Check(static_cast<uint32_t>(admin) == 16 && private_device_wire::Valid(admin, 1) &&
+      !private_device_wire::Valid(admin, 0) && !private_device_wire::Valid(admin, 2) &&
+      !private_device_wire::Sensitive(admin), "the status wire accepts exactly one package for operator case 16");
+  Check(Route({L"device-admin", L"org.example.app"}) == ERROR_SUCCESS && captured.operation == admin &&
+      captured.arguments == std::vector<std::u16string>{u"org.example.app"},
+      "device admin status stays on the original authenticated connection");
+  response = ERROR_ACCESS_DENIED;
+  Check(Route({L"device-admin", L"org.example.app"}) == ERROR_ACCESS_DENIED && captured.operation == admin,
+      "a denied device admin query cannot become an inactive result");
+  for (const auto* action : {L"revoke", L"other"}) {
+    Check(Route({L"device-admin", L"org.example.app", action}) == ERROR_ACCESS_DENIED &&
+        captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+        "device admin mutations and extra arguments still require elevation");
+  }
+  Check(Route({L"uninstall", L"org.example.app"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kUninstall && private_device_wire::Sensitive(captured.operation),
+      "uninstall still requires elevation");
+  response = ERROR_SUCCESS;
   SetEnvironmentVariableW(L"GESHER_DISPLAY", L"800x400@160");
   SetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", L"1");
   SetEnvironmentVariableW(L"GESHER_APP_WINDOW", L"hidden");

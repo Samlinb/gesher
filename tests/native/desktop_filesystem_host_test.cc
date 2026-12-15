@@ -4,6 +4,7 @@
 #include "../../compat/binder/desktop_filesystem_wire.h"
 #include "../../compat/binder/desktop_media_wire.h"
 #include "../../compat/binder/launch_channel.h"
+#include "desktop_location_fixture.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,9 @@ void Need(bool okay, const char *message) {
 }
 int wmain(int argc, wchar_t **argv) {
   Need(argc == 2, "arguments");
+  Need(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "test-com");
+  location_fixture::Check(Need);
+  CoUninitialize();
   File data, data_child, policy, policy_child;
   Need(launch::PrivatePipe(&data, &data_child) &&
            launch::PrivatePipe(&policy, &policy_child),
@@ -70,6 +74,20 @@ int wmain(int argc, wchar_t **argv) {
     CloseHandle(handle);
   CloseHandle(created.hThread);
   File helper(created.hProcess);
+  // This fixture starts the production helper under the calling desktop
+  // account. Installed WTS-token selection remains an integration check.
+  auto logon = [](HANDLE process) {
+    HANDLE raw = nullptr;
+    Need(OpenProcessToken(process, TOKEN_QUERY, &raw), "helper-token");
+    File token(raw);
+    TOKEN_STATISTICS info{};
+    DWORD size = 0;
+    Need(GetTokenInformation(raw, TokenStatistics, &info, sizeof(info), &size), "logon");
+    return info.AuthenticationId;
+  };
+  const auto desktop = logon(GetCurrentProcess()), child = logon(helper.get());
+  Need(desktop.LowPart == child.LowPart && desktop.HighPart == child.HighPart,
+       "desktop-location-logon");
   data_child.reset();
   policy_child.reset();
   std::atomic<bool> complete{false};
@@ -144,6 +162,20 @@ int wmain(int argc, wchar_t **argv) {
                             std::to_wstring(GetCurrentProcessId());
   Need(CreateDirectoryW(root.c_str(), nullptr), "fixture-directory");
   std::vector<std::wstring> result;
+  // The actual desktop account may allow, deny or lack location. This
+  // status operation must never request coordinates or prompt for access.
+  Need(query(fs::kLocationStatus, {}, 0, nullptr, &result) == 0 &&
+           ((result.size() == 1 && _wtoi(result[0].c_str()) < 0) ||
+            (result.size() == 2 && result[0] == L"0" && (result[1] == L"3" || result[1] == L"4"))),
+       "desktop-location-status");
+  Need(query(fs::kLocationStatus, {L"extra"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kLocationFix, {L"1", L"30001"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kLocationFix, {L"-1", L"10"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kLocationFix, {L"1", L"1"}, 2, nullptr, &result) == ERROR_INVALID_PARAMETER,
+       "reject-malformed-location");
+  Need(query(fs::kOpenUrl, {L"ms-settings:privacy-location?extra"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kOpenUrl, {L"ms-settings:other"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER,
+       "reject-arbitrary-settings");
   const auto a = root + L"\\original.bin", b = root + L"\\renamed.bin",
              dir = root + L"\\folder";
   Need(query(fs::kCreate, {a}, 0, nullptr, &result) == 0, "create-original");

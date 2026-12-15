@@ -5,6 +5,7 @@
 #include "../devsvc/url_handlers_win.h"
 #include "../locale/preferred_languages.h"
 #include "desktop_filesystem_wire.h"
+#include "desktop_location.h"
 #include "desktop_media_wire.h"
 #include <algorithm>
 #include <cerrno>
@@ -417,6 +418,9 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
   };
   if (!live())
     return ERROR_CANCELLED;
+  if (operation == fs::kLocationStatus || operation == fs::kLocationFix)
+    return gesher::desktop_location::Query(operation == fs::kLocationFix, args,
+                                            flags, live, out);
   if (operation == fs::kPcRooted)
     return PcRooted(args, flags, offered, out);
   if (operation == fs::kOpenUrl || operation == fs::kUrlHandler) {
@@ -431,7 +435,8 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
           [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + 32 : c; });
       if (colon == args[0].npos ||
           args[0].find_first_of(L"\r\n") != args[0].npos ||
-          (scheme != L"http" && scheme != L"https" && scheme != L"mailto" &&
+          (args[0] != L"ms-settings:privacy-location" &&
+           scheme != L"http" && scheme != L"https" && scheme != L"mailto" &&
            scheme != L"tel" && scheme != L"sms" && scheme != L"geo"))
         return ERROR_INVALID_PARAMETER;
       available = gesher::devsvc::OpenUrl(U16(args[0]));

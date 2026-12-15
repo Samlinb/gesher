@@ -87,12 +87,38 @@ from the persistent registry. Failed or interrupted uninstalls restore all
 three. Committed removals reap the quarantined generation, so reinstall cannot
 inherit either old area or an old layout marker.
 
+On protected Windows devices an open descendant can prevent a directory
+[rename](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+After the acknowledged installation stop, a failed move of the original
+code directory alone may defer its deletion. The server verifies the
+installation owner and directory identity, source DELETE and destination
+directory creation rights, regular read-only APKs and an independent sharing
+violation from an existing reader. A denial alone cannot authorize deferral.
+The server logs the probe outcome and Windows status without the path.
+
+The synced `held-code` record binds the owner to the directory volume and
+file ID. Precommit recovery keeps this generation and restores mutable
+state. Registry removal and native retirement still have to complete.
+Committed cleanup reaps the private data and logs independently of the
+reader. The journal reserves the retired code name against reinstall and
+boot orphan cleanup. At startup, recovery retries the original move or
+finishes deleting the same directory in `item-0` after an interrupted reap.
+A changed directory or two occupied locations keep the reservation. A
+reader that remains open across boots can continue to consume disk space
+for that generation.
+
 The original quarantine names `item-0` through `item-4` retain their exact old
 meaning. Added areas use fixed names `device-protected-data` and `storage-layout`.
 This preserves recovery of old journals and avoids collisions with other PRs
 that add named quarantine slots.
 
 ## Verification and remaining gates
+
+The host removal test uses real permission failures and substitutes only
+the Windows reader probe for its held-code cases. The native launcher test
+checks actual Windows sharing and denied destination permissions. Installed
+private device QA keeps an APK open through uninstall and reinstall, then
+closes it and checks recovery on restart.
 
 `tools/test_app_data_storage.py` compiles the exact production `AppDataStorage`
 and `PackageRemovalStorage` sources against only two host boundary adapters

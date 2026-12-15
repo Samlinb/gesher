@@ -47,6 +47,7 @@ def main() -> None:
         subprocess.run([str(args.java_home / "bin/javac"), "-encoding", "UTF-8", "-cp", classpath,
                         "-d", str(classes), str(source),
                         str(ROOT / "tests/location/LocationRegistrationHost.java"),
+                        str(ROOT / "tests/location/DesktopLocationHost.java"),
                         str(ROOT / "tests/dex-services/gesher/services/LocationRegistrationContractTest.java")], check=True)
         # Use the supplied Android Cleaner classes for real NativeAllocationRegistry,
         # in their owning JDK module. The Binder holder itself is the declared JNI seam.
@@ -57,6 +58,7 @@ def main() -> None:
         for entry in cleaner_inputs:
             shutil.copy2(entry, cleaner / entry.name)
         environment = os.environ.copy()
+        environment.pop("TEST_LOCATION_DESKTOP", None)
         environment["ANDROID_DATA"] = str(work / "data")
         environment["GESHER_MICROG_SPOOF"] = "0"
         environment["GESHER_IP_GEOLOCATION"] = "0"
@@ -65,6 +67,13 @@ def main() -> None:
                         "-cp", str(classes) + os.pathsep + classpath,
                         "LocationRegistrationHost", str(library), args.case],
                        check=True, env=environment, timeout=60)
+        if not args.source_ref and args.case == "all":
+            environment.update(TEST_LOCATION_DESKTOP="1", GESHER_DESKTOP_RESOURCES="fixture")
+            subprocess.run([str(args.java_home / "bin/java"), "-XX:-UsePerfData",
+                            "--patch-module", "jdk.unsupported=" + str(work / "cleaner"),
+                            "-cp", str(classes) + os.pathsep + classpath,
+                            "com.gesher.server.DesktopLocationHost", str(library)],
+                           check=True, env=environment, timeout=30)
 
 
 if __name__ == "__main__":

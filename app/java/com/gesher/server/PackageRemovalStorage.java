@@ -14,6 +14,7 @@ final class PackageRemovalStorage {
     private static java.util.function.Predicate<Path> sReaper = PackageRemovalStorage::deleteNoFollow;
     private final Path root, directory, logs;
     private final String name, code;
+    private String fencedCode;
     private final LinkedHashMap<Path, Path> paths = new LinkedHashMap<>();
     private final List<Path> adjacentLogSlots = new ArrayList<>(2);
 
@@ -181,7 +182,16 @@ final class PackageRemovalStorage {
 
     void beginNativeFence(String owner) throws IOException {
         verifyRestoredOwner(owner);
+        fencedCode = generationIdentity(root.resolve(code), owner);
         writeFence("native-fence", owner);
+    }
+
+    // Guest UnixFileKey includes the backing volume and file ID. A path alone
+    // does not authorize reaping a replacement after a restart.
+    private static String generationIdentity(Path path, String owner) throws IOException {
+        BasicFileAttributes info = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!info.isDirectory() || info.fileKey() == null) return null;
+        return owner + "\n" + info.fileKey();
     }
 
     void acknowledgeNativeStop(String owner) throws IOException {
@@ -210,6 +220,10 @@ final class PackageRemovalStorage {
         Files.delete(directory.resolve("native-fence"));
     }
     void stage() throws IOException {
+        stage(null);
+    }
+
+    void stage(java.util.function.BiPredicate<Path, Path> heldCode) throws IOException {
         for (Map.Entry<Path, Path> path : paths.entrySet()) {
             checkParents(path.getKey());
             if (!present(path.getKey())) continue;
@@ -227,10 +241,50 @@ final class PackageRemovalStorage {
                     android.os.SystemClock.sleep(100);
                 }
             }
-            if (last != null) throw last;
+            if (last == null) continue;
+            // Windows can deny moving a whole directory while an APK reader
+            // survives the process stop. Never relax the transaction for data,
+            // a denied ACL, an occupied slot, or a different installation.
+            if (!(last instanceof AccessDeniedException) || heldCode == null || fencedCode == null
+                    || !path.getKey().equals(root.resolve(code)) || present(path.getValue())
+                    || !Files.isDirectory(path.getKey(), LinkOption.NOFOLLOW_LINKS)) throw last;
+            String owner = readOwner(directory.resolve("native-fence"));
+            if (!owner.equals(readOwner(directory.resolve("native-stopped")))) throw last;
+            verifyRestoredOwner(owner);
+            if (!fencedCode.equals(generationIdentity(path.getKey(), owner))
+                    || !heldCode.test(path.getKey(), directory)) throw last;
+            // A missing item-0 already means that rollback leaves the code in
+            // place. Until registry commit it remains the original generation.
+            writeFence("held-code", fencedCode);
         }
     }
+    private Path verifyHeldCode(String owner, boolean rollback) throws IOException {
+        Path marker = directory.resolve("held-code");
+        Path source = root.resolve(code), slot = paths.get(source);
+        checkParents(source);
+        boolean original = present(source), moved = present(slot);
+        if (original && moved || rollback && !original) {
+            throw new IOException("Ambiguous held code generation");
+        }
+        BasicFileAttributes info = Files.readAttributes(marker, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!info.isRegularFile() || info.size() > 512) throw new IOException("Invalid held code marker");
+        if (!original && !moved) return null; // Committed reap completed before journal cleanup.
+        String identity = generationIdentity(original ? source : slot, owner);
+        try (InputStream input = Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS)) {
+            if (identity == null || !Arrays.equals(identity.getBytes(StandardCharsets.US_ASCII),
+                    input.readNBytes(513))) throw new IOException("Held code generation changed");
+        }
+        return original ? source : slot;
+    }
+
     void rollback() throws IOException {
+        if (present(directory.resolve("held-code"))) {
+            String owner = readOwner(directory.resolve("native-fence"));
+            if (!owner.equals(readOwner(directory.resolve("native-stopped")))) {
+                throw new IOException("Missing stop acknowledgment for held code");
+            }
+            verifyHeldCode(owner, true);
+        }
         List<Map.Entry<Path, Path>> reverse = new ArrayList<>(paths.entrySet());
         Collections.reverse(reverse);
         for (Map.Entry<Path, Path> path : reverse) {
@@ -241,8 +295,40 @@ final class PackageRemovalStorage {
             checkParents(path.getKey());
             moveUnoccupied(path.getValue(), path.getKey());
         }
+        Files.deleteIfExists(directory.resolve("held-code"));
     }
-    void discard() {
+
+    /** Only after registry commit and native retirement. Leave a failed reap
+     * reserved for recover(), including a crash after the directory move. */
+    void discardCommitted() {
+        Path marker = directory.resolve("held-code");
+        try {
+            if (present(marker)) {
+                String owner = readOwner(directory.resolve("native-fence"));
+                if (!owner.equals(readOwner(directory.resolve("native-stopped")))
+                        || !owner.equals(readOwner(directory.resolve("package-enabled-owner")))) return;
+                Path source = root.resolve(code), slot = paths.get(source);
+                // A long-lived reader must not also pin retired data. Retain
+                // only the transaction records needed to identify the code.
+                for (Path other : paths.values()) {
+                    if (!other.equals(slot) && !other.equals(directory.resolve("package-enabled-owner"))
+                            && !adjacentLogSlots.contains(other)) sReaper.test(other);
+                }
+                discardAdjacentLogs();
+                Path held = verifyHeldCode(owner, false);
+                if (source.equals(held)) {
+                    moveUnoccupied(source, slot);
+                    held = verifyHeldCode(owner, false);
+                }
+                if (held != null && (!slot.equals(held) || !sReaper.test(slot))) return;
+                Files.delete(marker);
+            }
+        } catch (IOException | SecurityException pending) {
+            return;
+        }
+        discard();
+    }
+    private boolean discardAdjacentLogs() {
         try {
             for (Path slot : adjacentLogSlots) {
                 checkParents(slot);
@@ -252,9 +338,12 @@ final class PackageRemovalStorage {
             }
         } catch (IOException | SecurityException failure) {
             // Retain the main journal until every external slot is reaped.
-            return;
+            return false;
         }
-        sReaper.test(directory);
+        return true;
+    }
+    void discard() {
+        if (discardAdjacentLogs()) sReaper.test(directory);
     }
 
     /** Registry is the commit point: restore precommit moves, reap committed quarantine. */
@@ -311,7 +400,8 @@ final class PackageRemovalStorage {
                         old.releaseNativeFence();
                     }
                 }
-                old.discard();
+                if (rollback) old.discard();
+                else old.discardCommitted();
             }
         }
     }

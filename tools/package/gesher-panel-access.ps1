@@ -62,6 +62,12 @@ function Invoke-PanelSpecialAccess([string[]] $arguments,
         }
         $process.WaitForExit()
         $null = $errors.Result
+        # A separate elevated process returns only its exit code. Read the
+        # resulting state once through the authenticated status operation.
+        if ($command -eq 'device-admin' -and $arguments.Count -eq 2 -and $arguments[1] -ceq 'revoke' -and
+                $process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($output.Result)) {
+            return Invoke-PanelSpecialAccess @($arguments[0]) 'device-admin'
+        }
         return [PSCustomObject]@{ ExitCode = $process.ExitCode; Lines = @($output.Result -split "`r?`n") }
     } finally { $process.Dispose() }
 }

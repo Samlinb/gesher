@@ -84,7 +84,7 @@ add_executable(desktop_filesystem_host_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc)
 target_compile_options(desktop_filesystem_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_options(desktop_filesystem_host_test PRIVATE -municode)
-target_link_libraries(desktop_filesystem_host_test PRIVATE bcrypt advapi32)
+target_link_libraries(desktop_filesystem_host_test PRIVATE bcrypt advapi32 ole32)
 add_dependencies(desktop_filesystem_host_test gesher-filesystem-host)
 
 add_library(gesher_media OBJECT

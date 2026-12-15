@@ -17,7 +17,9 @@ enum Operation : uint32_t {
   kFrame,
   kOpenUrl,
   kUrlHandler,
-  kPcRooted
+  kPcRooted,
+  kLocationStatus,
+  kLocationFix
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion, operation = 0, flags = 0,

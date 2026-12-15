@@ -356,7 +356,8 @@ final class Installer {
         File[] dirs = codeRoot().listFiles();
         if (dirs != null) {
             for (File d : dirs) {
-                if (d.isDirectory() && !kept.contains(d.getName())) {
+                if (d.isDirectory() && !kept.contains(d.getName())
+                        && !PackageRemovalStorage.reserves(d.toPath())) {
                     SystemServer.log("removing " + d + ": no installed package's");
                     deleteTree(d);
                 }
@@ -1308,7 +1309,9 @@ final class Installer {
                 quarantine.acknowledgeNativeStop(target.enabledStateOwner());
             }
             try (PackageUids.Admission identity = PackageUids.prepareRetire(target)) {
-                quarantine.stage();
+                quarantine.stage(nativeStopped ? (code, trash) ->
+                        Zygote.nativeHeldInstallationCode(Zygote.windowsPath(code.toString()),
+                                Zygote.windowsPath(trash.toString())) : null);
                 identity.commit();
                 mEntries.remove(packageName);
                 mAttributions.remove(packageName);
@@ -1347,7 +1350,7 @@ final class Installer {
         }
         if (removalOwner != null && !Zygote.retireProtectedInstallation(packageName, removalOwner))
             throw new IOException("Package removal committed; native installation retirement remains pending for " + packageName);
-        quarantine.discard(); // Locked remnants stay private and are reaped at next boot.
+        quarantine.discardCommitted(); // Locked remnants stay private and are reaped at next boot.
         Dexopt.deleteProfiles(packageName);
         AppSandbox.deleteContainer(packageName, container);
         mPm.packageRemoved(target, this);

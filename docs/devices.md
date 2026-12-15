@@ -10,7 +10,7 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | Piece | Where |
 |---|---|
 | Location service (`location`) | `app/java/com/gesher/server/LocationManagerService.java` (registered in `Services.create`) |
-| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/devices/location_win.cc` (Windows.Devices.Geolocation.Geolocator through its ABI), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
+| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop ILocation), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
@@ -32,17 +32,30 @@ Windows without them (no location service, no Media Foundation) gets clean
   location service uses for high-accuracy fixes). Google Play filters apps that
   require `location.gps` on it. `isLocationEnabled()` is Windows' setting for desktop
   apps ("Let desktop apps access your location"), or a test provider being on.
-  (Unless microG's signature spoofing is on, the network provider's IP-address
-  fallback, a position from ip-api.com, also counts as location being on.) `Settings.Secure`
+  The protected runtime uses Windows alone for real positions. The older direct
+  runtime also counts the network provider's IP fallback unless microG suppresses it. `Settings.Secure`
   `location_mode` (`LOCATION_MODE_ON` / `LOCATION_MODE_OFF`) answers the same state,
   as Android's location service keeps it, since apps read it instead
   (react-native-wifi-reborn before a Wi-Fi scan). Writes to it are ignored, as
   `setLocationEnabledForUser` is: Windows' setting turns location on and off.
   (`location_providers_allowed` no longer exists from Android S on.)
-- Permissions: the app's manifest must ask for ACCESS_FINE_LOCATION or
-  ACCESS_COARSE_LOCATION (Gesher grants what an app requests; there is no
-  runtime prompt yet), else a SecurityException as on Android; coarse-only apps
-  get locations snapped to a 2 km grid, without altitude, speed or bearing.
+- In a protected runtime the private SystemServer asks the existing desktop
+  helper, launched as the authenticated Windows session user. Only that server
+  can use the two location operations. The helper uses
+  [ILocation status](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/ne-locationapi-location_report_status)
+  without reading coordinates or showing a permission prompt. The prompt on
+  denial offers the exact Windows location privacy page.
+- A fix requests the desired accuracy and waits for a bounded time for a
+  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport).
+  Only a running provider with a current report can supply a fix. The helper
+  checks permission again before returning the result. It preserves the
+  report's UTC time and radius, and any supplied altitude, vertical accuracy,
+  true heading and speed. It makes no claim about the sensor source.
+  No coordinates are supplied on timeout, cancellation or denial. No separate
+  lookup of a default position or IP fallback runs in this mode.
+- Apps still need Android coarse or fine location permission and the relevant
+  app operation. Coarse-only apps get locations snapped to a 2 km grid,
+  without altitude, speed or bearing.
 - Requests: listeners and PendingIntents (`KEY_LOCATION_CHANGED`,
   `KEY_LOCATIONS`, `KEY_PROVIDER_ENABLED`, `KEY_FLUSH_COMPLETE`),
   `getCurrentLocation` (a last location under 30 s old, else the next one
@@ -58,7 +71,8 @@ Windows without them (no location service, no Media Foundation) gets clean
   (with `EXTRA_LOCATION_ENABLED`) when location as a whole turns on or off; observers of
   `location_mode` are notified too. Windows has no notification for its setting:
   a change is seen when a request polls Windows, a test provider changes, or
-  `location_mode` is read (Windows is asked again at most every 10 s).
+  `location_mode` is read (background refresh after 10 s). The protected
+  runtime also checks Windows before disclosing a cached real position.
 - Not there: a geocoder (`Geocoder.isPresent()` is false and its calls throw
   IOException; final: Windows.Services.Maps' MapLocationFinder answers
   InvalidCredentials without a Bing Maps key, checked on the runners by

@@ -30,3 +30,16 @@ JNIEXPORT jint JNICALL Java_dalvik_system_VMRuntime_getNotifyNativeInterval(JNIE
 JNIEXPORT void JNICALL Java_dalvik_system_VMRuntime_notifyNativeAllocationsInternal(JNIEnv* env, jobject self) { }
 JNIEXPORT void JNICALL Java_dalvik_system_VMRuntime_registerNativeAllocation(JNIEnv* env, jobject self, jlong size) { }
 JNIEXPORT void JNICALL Java_dalvik_system_VMRuntime_registerNativeFree(JNIEnv* env, jobject self, jlong size) { }
+
+// Native process admission and desktop IPC boundaries for DesktopLocationHost.
+// Registration tests run separately with their original direct-host boundary.
+JNIEXPORT jboolean JNICALL Java_com_gesher_server_Zygote_nativeProtectedRuntimeEnabled(JNIEnv* env, jclass type) {
+    return getenv("TEST_LOCATION_DESKTOP") != NULL;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_gesher_server_DesktopFiles_nativeQuery(
+        JNIEnv* env, jclass type, jint op, jobjectArray args, jint flags) {
+    jclass host = (*env)->FindClass(env, "com/gesher/server/DesktopLocationHost");
+    if (!host) return NULL;
+    jmethodID query = (*env)->GetStaticMethodID(env, host, "query", "(I[Ljava/lang/String;I)[Ljava/lang/String;");
+    return query ? (*env)->CallStaticObjectMethod(env, host, query, op, args, flags) : NULL;
+}

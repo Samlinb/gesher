@@ -70,6 +70,7 @@ public final class Zygote {
     private static native int nativePrepareProtectedIsolation(String packageName, long high, long low, boolean desktop);
     private static native int nativeCommitProtectedIsolation(String packageName, long high, long low, boolean desktop);
     private static native boolean nativeRetireProtectedInstallation(String packageName, long high, long low);
+    static native boolean nativeHeldInstallationCode(String codeDirectory, String quarantineDirectory);
     private static native boolean nativeChangeProtectedInstallation(String packageName, long installHigh,
             long installLow, boolean revoke);
     private static native boolean nativeStopProtectedInstallation(String packageName, long installHigh,

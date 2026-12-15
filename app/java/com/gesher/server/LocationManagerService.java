@@ -683,6 +683,7 @@ public final class LocationManagerService extends ILocationManager.Default {
             }
             return null;
         }
+        if (last != null && !WindowsLocation.mayUseCached(last)) last = null;
         if (last == null && !isTest(provider) && !LocationManager.PASSIVE_PROVIDER.equals(provider)) {
             if (WindowsLocation.enabled()) {
                 // Windows keeps a last position too: a cached one, if any, quickly.
@@ -745,7 +746,9 @@ public final class LocationManagerService extends ILocationManager.Default {
             last = mLast.get(provider);
         }
         if (last != null && ageMillis(last) <= CURRENT_MAX_AGE_MS) {
-            r.deliver(last);
+            if (WindowsLocation.mayUseCached(last)) r.deliver(last);
+            else if (!WindowsLocation.enabled()) r.providerEnabledChanged(false);
+            // While Windows initializes, leave the request pending for a fresh fix.
         }
         return transport;
     }
@@ -1210,7 +1213,7 @@ public final class LocationManagerService extends ILocationManager.Default {
                 fix = WindowsLocation.fix(providers.get(0), high, mPollInterval,
                         Math.min(Math.max(mPollInterval, 5000), 30_000));
             } catch (WindowsLocation.WindowsException e) {
-                log("Windows gave no position: " + e.getMessage() + ", trying IP geolocation fallback");
+                log("Windows gave no position: " + e.getMessage());
             }
         }
         if (fix == null && isIpFallbackEnabled(providers.get(0))) {
@@ -1230,6 +1233,9 @@ public final class LocationManagerService extends ILocationManager.Default {
     private static volatile boolean sIpFallbackAvailable = true;
 
     private boolean isIpFallbackEnabled(String provider) {
+        // The protected desktop channel follows the Windows user's consent.
+        // Another source must not turn a denial into an enabled provider.
+        if (ProtectedRuntime.enabled()) return false;
         if (GmsSignatureSpoofing.isEnabled()
                 && !"1".equals(System.getenv("GESHER_IP_GEOLOCATION"))) return false;
         if (provider != null && LocationManager.GPS_PROVIDER.equals(provider)) {

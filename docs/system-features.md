@@ -181,7 +181,7 @@ Not reported:
 | `android.hardware.audio.output` | an audio render endpoint that is active or an unplugged jack (MMDevice `eRender`, `DEVICE_STATE_ACTIVE \| DEVICE_STATE_UNPLUGGED`): CDD 7.8.2 requires the feature for a speaker or an audio output port, and forbids it without one | AudioTrack/AAudio/OpenSL to the WASAPI sink (docs/media.md). While there is no default endpoint (a jack with nothing in it) the engine plays to a null sink and retries every 5 s, so output starts when something is plugged in. Without any render endpoint (disabled or none) no output is claimed, and the audio APIs keep working as no-ops (CDD 7.8.2 C-2-2) |
 | `android.hardware.microphone` | an audio capture device | AudioRecord |
 | `android.hardware.ethernet` | a hardware wired Ethernet interface (`GetIfTable2`: `IF_TYPE_ETHERNET_CSMACD`, `NdisPhysicalMedium802_3`, `HardwareInterface`), connected or not | ConnectivityManager's `TRANSPORT_ETHERNET` networks (docs/network.md) |
-| `android.hardware.location`, `.location.network` | always | LocationManagerService, Windows location with IP fallback |
+| `android.hardware.location`, `.location.network` | always | LocationManagerService, Windows location (legacy IP fallback only outside the protected runtime) |
 | `android.hardware.location.gps` | Windows has a GNSS receiver (`WindowsLocation.hasGnssReceiver`) | the gps provider gets its fixes |
 | `android.hardware.bluetooth`, `.bluetooth_le` | Windows radio / LE support | docs/bluetooth.md |
 | `android.hardware.camera.any` | a Windows camera, or the selected-image camera while the Control Center's "Allow choosing an image from the PC instead of taking a photo" setting is on at the device's start (CONTRIBUTING.md, PR #487) | CameraService (docs/devices.md) |

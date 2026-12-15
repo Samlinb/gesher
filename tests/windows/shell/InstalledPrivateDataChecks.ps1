@@ -7,6 +7,22 @@ $ErrorActionPreference = 'Stop'
 $app = $RuntimeDirectory
 $null = New-Item -ItemType Directory -Force $EvidenceDirectory
 $package = 'com.gesher.lifecycle'
+# Run the installed panel's query through the real private operator and Binder.
+# CI is elevated, so the native routing test separately checks the UAC boundary.
+& {
+    param($here, $pkg)
+    . (Join-Path $here 'gesher-panel-access.ps1')
+    $result = Invoke-PanelSpecialAccess @($pkg) 'device-admin'
+    $lines = @($result.Lines | Where-Object { $_ -ne '' })
+    if ($result.ExitCode -ne 0 -or $lines.Count -ne 1 -or $lines[0] -cne "device-admin`tinactive") {
+        throw "Expected one inactive device admin receipt for the installed lifecycle fixture ($($result.ExitCode))"
+    }
+    $missing = Invoke-PanelSpecialAccess @('com.gesher.absentadminfixture') 'device-admin'
+    if ($missing.ExitCode -eq 0 -or ($missing.Lines -cmatch '^device-admin\t')) {
+        throw 'Missing package returned a device admin state'
+    }
+    Write-Host 'PASS  installed panel reads device admin status and rejects an absent package'
+} $app $package
 # The clean installed profile has one active view. Check the real lowbox
 # writer's output, including files beyond MAX_PATH.
 $views = [IO.Directory]::GetDirectories((Join-Path $script:PrivateRealm 'system-views'), 'system-*')
@@ -161,3 +177,53 @@ if ($LASTEXITCODE -ne 0) { throw 'The cleared installation could not be admitted
 $remainingStages = @(Get-ChildItem -LiteralPath (Join-Path $script:PrivateRealm stage) -Directory -Filter 'operator-*')
 if ($remainingStages.Count) { throw 'Completed private commands left operator staging files behind' }
 'PASS  installed private service: real backup preserves data across realm restart; clear removes data and the app launches again'
+
+# Keep a real APK reader outside the stopped application's job. On NTFS it
+# blocks renaming the installed directory, including after the normal retries.
+$codeRoot = Join-Path $privateData 'app'
+$old = @(Get-ChildItem -LiteralPath $codeRoot -Directory -Filter "$package-*")
+if ($old.Count -ne 1) { throw 'Expected exactly one installed lifecycle generation' }
+$oldCode = $old[0].FullName
+$base = Join-Path $oldCode 'base.apk'
+if (-not (Get-Item -LiteralPath $base).IsReadOnly) { throw 'Installed lifecycle APK was writable' }
+$null = New-Item -ItemType Directory -Force (Split-Path $file)
+[IO.File]::WriteAllText($file, 'retire with this generation')
+$listed = '(?m)^package\tcom\.gesher\.lifecycle\t'
+$reader = [IO.File]::Open($base, 'Open', 'Read', 'ReadWrite')
+try {
+    Invoke-InstalledGesher uninstall $package | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'A held APK blocked the installed uninstall transaction' }
+    $list = Invoke-InstalledGesher list | Out-String
+    if ($LASTEXITCODE -ne 0 -or $list -match $listed -or (Test-Path -LiteralPath $file)) {
+        throw 'Uninstall left the package registered or its data live'
+    }
+    $trash = Join-Path $privateData 'system/uninstall-trash'
+    $held = @(Get-ChildItem -LiteralPath $trash -Directory -Filter 'uninstall-*' | Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_.FullName 'held-code')) -and
+            ((Get-Content -LiteralPath (Join-Path $_.FullName 'journal')) -contains "package=$package")
+    })
+    if ($held.Count -ne 1 -or -not (Test-Path -LiteralPath $base) -or
+            (Test-Path -LiteralPath (Join-Path $held[0].FullName 'item-1'))) {
+        throw 'Expected a reserved held generation with retired CE data reaped'
+    }
+    Invoke-InstalledGesher install "$app\lifecycle.apk" | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Reinstallation while the old APK was held failed' }
+    $new = @(Get-ChildItem -LiteralPath $codeRoot -Directory -Filter "$package-*" |
+        Where-Object { $_.FullName -ne $oldCode })
+    if ($new.Count -ne 1 -or (Test-Path -LiteralPath $file) -or -not (Test-Path -LiteralPath $base)) {
+        throw 'Reinstallation reused held code or old application data'
+    }
+} finally {
+    $reader.Dispose()
+}
+Invoke-InstalledGesher shutdown | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Could not stop the device after releasing the APK' }
+Invoke-InstalledGesher start | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Could not recover the device after releasing the APK' }
+$list = Invoke-InstalledGesher list | Out-String
+if ($LASTEXITCODE -ne 0 -or $list -notmatch $listed -or (Test-Path -LiteralPath $oldCode) -or
+        (Test-Path -LiteralPath $held[0].FullName) -or
+        -not (Test-Path -LiteralPath (Join-Path $new[0].FullName 'base.apk'))) {
+    throw 'Restart failed to reap only the retired generation'
+}
+'PASS  held APK uninstall retires data, reserves code, permits fresh installation and reaps on restart'

@@ -165,6 +165,24 @@ exit 4
     Assert-Access (@($result.Lines) -contains 'args:special-access|com.example.app|android:get_usage_stats|allow') 'The switch and choice reach the launcher'
     $state = Set-AppSpecialAccess 'com.example.app' 'android:get_usage_stats' $true
     Assert-Access ($null -eq $state) 'A nonzero launcher exit is a failure through the real process boundary'
+    # UAC returns an exit code without the elevated child's stdout. A success
+    # must query the real state once, even when the grant is still active.
+    [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
+param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'admin.log'), ($Arguments -join '|') + [Environment]::NewLine)
+switch ($Arguments -join '|') {
+    'device-admin|com.example.app|revoke' { exit 0 }
+    'device-admin|com.example.app' { Write-Output "device-admin`tactive"; exit 0 }
+    default { exit 1 }
+}
+'@)
+    $worker = Start-PanelSpecialAccess @('com.example.app', 'revoke') 'device-admin'
+    $result = Receive-PanelSpecialAccess $worker
+    Assert-Access ($result.ExitCode -eq 0 -and $result.Lines -ccontains "device-admin`tactive") 'The worker rechecks status after a silent elevated revoke'
+    $result = Invoke-PanelSpecialAccess @('com.example.denied', 'revoke') 'device-admin'
+    Assert-Access ($result.ExitCode -eq 1) 'A failed revocation keeps its exit status'
+    $adminCalls = [IO.File]::ReadAllLines((Join-Path $here 'admin.log'))
+    Assert-Access (($adminCalls -join ',') -ceq 'device-admin|com.example.app|revoke,device-admin|com.example.app,device-admin|com.example.denied|revoke') 'Only successful silent revocation triggers one read, never a repeated mutation'
     [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
 Start-Sleep -Milliseconds 1500

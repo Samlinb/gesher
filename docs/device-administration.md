@@ -50,6 +50,10 @@ of that application's enrolled receivers. The button waits for the authenticated
 host command's answer and keeps retry access when revocation fails.
 The same host-only control is available as `gesher-app device-admin PACKAGE`
 (query) or `gesher-app device-admin PACKAGE revoke`. It cannot grant authority.
+The installed launcher sends a read-only query for one package through the
+authenticated private service. Revocation still requires Windows elevation.
+When the elevated child returns only a successful exit code, the Control Center
+queries the service again to display the actual state.
 Enabled and disabled broadcasts are dispatched after committed state changes.
 
 This is not a complete enterprise policy controller. Device/profile-owner
