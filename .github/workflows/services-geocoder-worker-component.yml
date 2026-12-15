@@ -47,9 +47,10 @@ jobs:
             # admission, explicit fixture permissions, the camera callback-admission
             # gate, the stationary accelerometer and the camera autofocus contract
             # checks, the CamcorderProfile camera-profile checks (#647) and the camera
-            # session-capability checks (#56 C01). Its geocoder implementation and the
+            # session-capability checks (#56 C01) and the protected (AppContainer) camera
+            # run through the camera broker (#785). Its geocoder implementation and the
             # other nine source pins are unchanged.
-            'tests/windows/tracks/58-devices.ps1' = '91f72a31b04001899cb147149373a98b7e98739a'
+            'tests/windows/tracks/58-devices.ps1' = 'e7cd505719d016c9c5f28c8824a1fc91d4ead86b'
           }
           foreach ($path in $expected.Keys) {
             $actual = git hash-object $path

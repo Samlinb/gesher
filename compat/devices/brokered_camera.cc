@@ -15,11 +15,21 @@ constexpr ULONGLONG kReleaseMs = 1500;
 constexpr DWORD kMaxText = 8192;
 constexpr uint32_t kMaxDevices = 64;
 constexpr uint32_t kMaxModes = 512;
+// Frame durations carried for one size; a device offering more keeps its fastest.
+constexpr uint32_t kMaxRatesPerSize = 64;
 constexpr DWORD kMaxFrameBytes = 128 * 1024 * 1024;
 constexpr uint8_t kRead = 1;
 constexpr uint8_t kAck = 2;
 constexpr uint8_t kFocus = 3;
 constexpr uint8_t kClose = 4;
+constexpr uint8_t kRate = 5;
+
+// Version 2 carries frame rates (gesher-runtime/gesher#785). The host's device list and
+// both sides of the open exchange start with it, so a host and a guest of different
+// versions fail closed instead of misreading each other: a version-1 guest reads it as a
+// status length above kMaxText and a version-1 host as a frame width above 32768, and
+// both refuse those.
+constexpr uint32_t kProtocolVersion = 0x47430002;
 
 struct Geometry {
   int32_t width;
@@ -31,9 +41,9 @@ struct OpenReply {
   Geometry size;
 };
 
-// Private success values keep the open reply and ACK byte-compatible with
-// older peers. Only the camera pipe sees these values. A legacy S_OK carries no
-// backend identity. Capture failures keep their original HRESULT unchanged.
+// A successful open reply carries the capture backend as one of these private success
+// values; only the camera pipe sees them. A host of this protocol version never answers
+// S_OK, so the guest refuses it. Capture failures keep their original HRESULT unchanged.
 constexpr HRESULT kOpenMfDevice = MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x200);
 constexpr HRESULT kOpenMfTest = MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x201);
 constexpr HRESULT kOpenSoftwareTest = MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x202);
@@ -42,6 +52,13 @@ struct FocusReply {
   HRESULT result;
   long value;
   long flags;
+};
+
+// One size of a listed device with its rates, as Device keeps them (camera_mf.h).
+struct ListedSize {
+  Geometry size;
+  int64_t min_frame_duration_ns;
+  std::vector<int64_t> frame_durations_ns;
 };
 
 DWORD Nv12Bytes(Geometry size) {
@@ -104,12 +121,26 @@ bool Acknowledge(HANDLE pipe, bool write, ULONGLONG deadline) {
   return Transfer(pipe, value, write, deadline) && value == kAck;
 }
 
+bool SendVersion(HANDLE pipe, ULONGLONG deadline) {
+  uint32_t version = kProtocolVersion;
+  return Transfer(pipe, version, true, deadline);
+}
+
+// Reads the peer's protocol version: false when the pipe fails, otherwise *same tells
+// whether the peer speaks this one.
+bool ReceiveVersion(HANDLE pipe, ULONGLONG deadline, bool* same) {
+  uint32_t version = 0;
+  if (!Transfer(pipe, version, false, deadline)) return false;
+  *same = version == kProtocolVersion;
+  return true;
+}
+
 #ifndef GESHER_CAMERA_BROKER_HOST
+// What the guest reports when the host speaks another protocol version.
+const HRESULT kVersionMismatch = HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+
 bool ParseOpenBackend(HRESULT result, bool test_device, CaptureBackend* backend) {
   switch (result) {
-    case S_OK:
-      *backend = CaptureBackend::kUnreported;
-      return true;
     case kOpenMfDevice:
       *backend = CaptureBackend::kMfDevice;
       return !test_device;
@@ -122,6 +153,48 @@ bool ParseOpenBackend(HRESULT result, bool test_device, CaptureBackend* backend)
     default:
       return false;
   }
+}
+
+// A size's rates as Device keeps them (camera_mf.h): positive, fastest first, none
+// repeated; the minimum is the fastest, or 0 when the device states no rate.
+bool ValidRates(const ListedSize& listed) {
+  const auto& rates = listed.frame_durations_ns;
+  if (rates.empty()) return listed.min_frame_duration_ns == 0;
+  if (rates.front() != listed.min_frame_duration_ns) return false;
+  for (size_t i = 0; i < rates.size(); ++i) {
+    if (rates[i] <= 0 || (i > 0 && rates[i] <= rates[i - 1])) return false;
+  }
+  return true;
+}
+
+bool ReceiveSize(HANDLE pipe, ULONGLONG deadline, ListedSize* listed) {
+  uint32_t rates = 0;
+  if (!Transfer(pipe, listed->size, false, deadline) || !Nv12Bytes(listed->size) ||
+      !Transfer(pipe, listed->min_frame_duration_ns, false, deadline) ||
+      !Transfer(pipe, rates, false, deadline) || rates > kMaxRatesPerSize) return false;
+  listed->frame_durations_ns.resize(rates);
+  return TransferBytes(pipe, listed->frame_durations_ns.data(),
+                       rates * static_cast<DWORD>(sizeof(int64_t)), false, deadline) &&
+         ValidRates(*listed);
+}
+
+bool ReceiveDevice(HANDLE pipe, ULONGLONG deadline, Device* device) {
+  uint32_t sizes = 0;
+  uint8_t autofocus = 0;
+  if (!ExchangeText(pipe, device->id, false, deadline) ||
+      !ExchangeText(pipe, device->name, false, deadline) || device->id.empty() ||
+      !Transfer(pipe, autofocus, false, deadline) || autofocus > 1 ||
+      !Transfer(pipe, sizes, false, deadline) || sizes > kMaxModes) return false;
+  device->autofocus = autofocus != 0;
+  device->test = device->id == kTestDeviceId;
+  for (uint32_t i = 0; i < sizes; ++i) {
+    ListedSize listed{};
+    if (!ReceiveSize(pipe, deadline, &listed)) return false;
+    device->sizes.emplace_back(listed.size.width, listed.size.height);
+    device->min_frame_durations_ns.push_back(listed.min_frame_duration_ns);
+    device->frame_durations_ns.push_back(std::move(listed.frame_durations_ns));
+  }
+  return true;
 }
 
 class CameraPipe {
@@ -142,11 +215,13 @@ class CameraPipe {
 
 class BrokerCapture final : public Capture {
  public:
-  BrokerCapture(HANDLE pipe, Geometry size, DWORD bytes, CaptureBackend source)
+  BrokerCapture(HANDLE pipe, Geometry size, DWORD bytes, CaptureBackend source,
+                int64_t configured_frame_duration_ns)
       : pipe_(pipe), bytes_(bytes) {
     width = size.width;
     height = size.height;
     backend = source;
+    frame_duration_ns = configured_frame_duration_ns;
   }
 
   ~BrokerCapture() override {
@@ -202,6 +277,35 @@ class BrokerCapture final : public Capture {
     return reply.result;
   }
 
+  // The host runs Capture::SetRate on its capture and answers with its result and the
+  // rate the device then runs at, which a failed change leaves as it was.
+  HRESULT SetRate(int max_fps, bool* reachable) override {
+    std::lock_guard lock(exchange_);
+    *reachable = true;
+    if (failed_) return E_ABORT;
+    const auto deadline = GetTickCount64() + kExchangeMs;
+    uint8_t command = kRate;
+    int32_t requested = max_fps;
+    HRESULT result = E_ABORT;
+    uint8_t reached = 0;
+    int64_t duration = 0;
+    if (!Transfer(pipe_.get(), command, true, deadline) ||
+        !Transfer(pipe_.get(), requested, true, deadline) ||
+        !Transfer(pipe_.get(), result, false, deadline) ||
+        !Transfer(pipe_.get(), reached, false, deadline) ||
+        !Transfer(pipe_.get(), duration, false, deadline)) {
+      failed_ = true;
+      return E_ABORT;
+    }
+    if (reached > 1 || duration < 0) {
+      failed_ = true;
+      return E_UNEXPECTED;
+    }
+    *reachable = reached != 0;
+    frame_duration_ns = duration;
+    return result;
+  }
+
  private:
   CameraPipe pipe_;
   DWORD bytes_;
@@ -226,6 +330,51 @@ HRESULT OpenSuccess(CaptureBackend backend) {
 constexpr ULONGLONG kAuthorizationProbeMs = 50;
 constexpr DWORD kCommandPollMs = 5;
 
+// `device`'s sizes a guest can read as NV12, at most kMaxModes, each with its rates.
+std::vector<ListedSize> ListedSizes(const Device& device) {
+  std::vector<ListedSize> listed;
+  for (size_t k = 0; k < device.sizes.size() && listed.size() < kMaxModes; ++k) {
+    const Geometry size{device.sizes[k].first, device.sizes[k].second};
+    if (!Nv12Bytes(size)) continue;
+    ListedSize entry{size, 0, {}};
+    if (k < device.min_frame_durations_ns.size()) {
+      entry.min_frame_duration_ns = device.min_frame_durations_ns[k];
+    }
+    if (k < device.frame_durations_ns.size()) {
+      const auto& rates = device.frame_durations_ns[k];
+      const size_t kept = std::min<size_t>(rates.size(), kMaxRatesPerSize);
+      entry.frame_durations_ns.assign(rates.begin(), rates.begin() + kept);
+    }
+    listed.push_back(std::move(entry));
+  }
+  return listed;
+}
+
+bool SendSize(HANDLE pipe, ListedSize& listed, ULONGLONG deadline) {
+  auto rates = static_cast<uint32_t>(listed.frame_durations_ns.size());
+  return Transfer(pipe, listed.size, true, deadline) &&
+         Transfer(pipe, listed.min_frame_duration_ns, true, deadline) &&
+         Transfer(pipe, rates, true, deadline) &&
+         TransferBytes(pipe, listed.frame_durations_ns.data(),
+                       rates * static_cast<DWORD>(sizeof(int64_t)), true, deadline);
+}
+
+bool SendDevice(HANDLE pipe, const Device& device, ULONGLONG deadline) {
+  std::string id = device.id;
+  std::string name = device.name;
+  uint8_t autofocus = device.autofocus;
+  std::vector<ListedSize> sizes = ListedSizes(device);
+  auto count = static_cast<uint32_t>(sizes.size());
+  if (!ExchangeText(pipe, id, true, deadline) || !ExchangeText(pipe, name, true, deadline) ||
+      !Transfer(pipe, autofocus, true, deadline) || !Transfer(pipe, count, true, deadline)) {
+    return false;
+  }
+  for (ListedSize& size : sizes) {
+    if (!SendSize(pipe, size, deadline)) return false;
+  }
+  return true;
+}
+
 bool ServeList(HANDLE pipe, const std::function<bool()>& live) {
   std::string status;
   const auto devices = EnumerateBrokerDevices(&status);
@@ -238,24 +387,29 @@ bool ServeList(HANDLE pipe, const std::function<bool()>& live) {
   }
   const auto deadline = GetTickCount64() + kExchangeMs;
   auto count = static_cast<uint32_t>(listed.size());
-  if (!live() || !ExchangeText(pipe, status, true, deadline) ||
+  if (!live() || !SendVersion(pipe, deadline) || !ExchangeText(pipe, status, true, deadline) ||
       !Transfer(pipe, count, true, deadline)) return false;
   for (const Device* device : listed) {
-    std::string id = device->id;
-    std::string name = device->name;
-    std::vector<Geometry> sizes;
-    for (const auto& [width, height] : device->sizes) {
-      if (Nv12Bytes({width, height}) && sizes.size() < kMaxModes) sizes.push_back({width, height});
-    }
-    auto modes = static_cast<uint32_t>(sizes.size());
-    uint8_t autofocus = device->autofocus;
-    if (!ExchangeText(pipe, id, true, deadline) || !ExchangeText(pipe, name, true, deadline) ||
-        !Transfer(pipe, autofocus, true, deadline) ||
-        !Transfer(pipe, modes, true, deadline) || !TransferBytes(
-            pipe, sizes.data(), modes * sizeof(Geometry), true, deadline)) return false;
+    if (!SendDevice(pipe, *device, deadline)) return false;
   }
   // DisconnectNamedPipe would discard bytes still buffered by the pipe.
   return Acknowledge(pipe, false, deadline);
+}
+
+// A rate change between reads, as nativeSetRate makes one in process under
+// jni_read_mutex: this loop is the capture's only caller, so no read is in flight.
+// False when the exchange fails or the camera grant is gone.
+bool ServeRate(HANDLE pipe, Capture& capture, const std::function<bool()>& admitted) {
+  const auto deadline = GetTickCount64() + kExchangeMs;
+  int32_t max_fps = 0;
+  if (!Transfer(pipe, max_fps, false, deadline) || !admitted()) return false;
+  bool reachable = true;
+  HRESULT result = capture.SetRate(max_fps, &reachable);
+  uint8_t reached = reachable ? 1 : 0;
+  int64_t frame_duration_ns = capture.frame_duration_ns;
+  return admitted() && Transfer(pipe, result, true, deadline) &&
+         Transfer(pipe, reached, true, deadline) &&
+         Transfer(pipe, frame_duration_ns, true, deadline);
 }
 
 bool AwaitCommand(HANDLE pipe, uint8_t* command, const std::function<bool()>& keep_capturing,
@@ -310,6 +464,12 @@ static std::vector<Device> GetBrokeredDevices(std::string* status) {
   *status = "The protected camera broker is unavailable";
   if (!pipe.valid()) return {};
   const auto deadline = GetTickCount64() + kExchangeMs;
+  bool same_version = false;
+  if (!ReceiveVersion(pipe.get(), deadline, &same_version)) return {};
+  if (!same_version) {
+    *status = "The protected camera broker uses another protocol version";
+    return {};
+  }
   std::string description;
   uint32_t count = 0;
   if (!ExchangeText(pipe.get(), description, false, deadline) ||
@@ -317,19 +477,7 @@ static std::vector<Device> GetBrokeredDevices(std::string* status) {
   std::vector<Device> devices;
   for (uint32_t i = 0; i < count; ++i) {
     Device device;
-    uint32_t modes = 0;
-    uint8_t autofocus = 0;
-    if (!ExchangeText(pipe.get(), device.id, false, deadline) ||
-        !ExchangeText(pipe.get(), device.name, false, deadline) || device.id.empty() ||
-        !Transfer(pipe.get(), autofocus, false, deadline) || autofocus > 1 ||
-        !Transfer(pipe.get(), modes, false, deadline) || modes > kMaxModes) return {};
-    device.autofocus = autofocus != 0;
-    device.test = device.id == kTestDeviceId;
-    for (uint32_t j = 0; j < modes; ++j) {
-      Geometry size{};
-      if (!Transfer(pipe.get(), size, false, deadline) || !Nv12Bytes(size)) return {};
-      device.sizes.emplace_back(size.width, size.height);
-    }
+    if (!ReceiveDevice(pipe.get(), deadline, &device)) return {};
     if (!device.sizes.empty()) devices.push_back(std::move(device));
   }
   if (!Acknowledge(pipe.get(), true, deadline)) return {};
@@ -352,22 +500,32 @@ std::unique_ptr<Capture> OpenBrokered(const std::string& id, int width, int heig
   std::string symbol = id;
   Geometry size{width, height};
   OpenReply reply{};
+  int64_t frame_duration_ns = 0;
+  bool same_version = false;
   const auto deadline = GetTickCount64() + kExchangeMs;
-  if (!Transfer(pipe.get(), size, true, deadline) ||
+  if (!SendVersion(pipe.get(), deadline) || !Transfer(pipe.get(), size, true, deadline) ||
       !ExchangeText(pipe.get(), symbol, true, deadline) ||
       !Transfer(pipe.get(), attribution, true, deadline) ||
-      !Transfer(pipe.get(), reply, false, deadline) ||
+      !ReceiveVersion(pipe.get(), deadline, &same_version)) return nullptr;
+  if (!same_version) {
+    *hr = kVersionMismatch;
+    return nullptr;
+  }
+  if (!Transfer(pipe.get(), reply, false, deadline) ||
+      !Transfer(pipe.get(), frame_duration_ns, false, deadline) ||
       !Acknowledge(pipe.get(), true, deadline)) return nullptr;
   *hr = reply.result;
   if (FAILED(*hr)) return nullptr;
   const DWORD bytes = Nv12Bytes(reply.size);
   CaptureBackend backend{};
-  if (bytes == 0 || !ParseOpenBackend(reply.result, id == kTestDeviceId, &backend)) {
+  if (bytes == 0 || frame_duration_ns < 0 ||
+      !ParseOpenBackend(reply.result, id == kTestDeviceId, &backend)) {
     *hr = E_UNEXPECTED;
     return nullptr;
   }
   *hr = S_OK;
-  return std::make_unique<BrokerCapture>(pipe.release(), reply.size, bytes, backend);
+  return std::make_unique<BrokerCapture>(pipe.release(), reply.size, bytes, backend,
+                                         frame_duration_ns);
 }
 #else
 void ServeBrokeredCamera(HANDLE pipe, bool info_only, const std::function<bool()>& live,
@@ -381,6 +539,13 @@ void ServeBrokeredCamera(HANDLE pipe, bool info_only, const std::function<bool()
     return;
   }
   const auto deadline = GetTickCount64() + kExchangeMs;
+  bool same_version = false;
+  if (!ReceiveVersion(pipe, deadline, &same_version)) return;
+  if (!same_version) {
+    // Tell a newer guest which version this is; nothing is opened.
+    SendVersion(pipe, deadline);
+    return;
+  }
   std::string id;
   Geometry requested{};
   capture_policy::Attribution attribution;
@@ -415,8 +580,10 @@ void ServeBrokeredCamera(HANDLE pipe, bool info_only, const std::function<bool()
   }
   if (FAILED(reply.result)) capture.reset();
   if (!capture) finish();
+  int64_t frame_duration_ns = capture ? capture->frame_duration_ns : 0;
   const auto handshake_deadline = GetTickCount64() + kExchangeMs;
-  if (!Transfer(pipe, reply, true, handshake_deadline)) return;
+  if (!SendVersion(pipe, handshake_deadline) || !Transfer(pipe, reply, true, handshake_deadline) ||
+      !Transfer(pipe, frame_duration_ns, true, handshake_deadline)) return;
   if (!capture) {
     Acknowledge(pipe, false, handshake_deadline);
     return;
@@ -442,6 +609,10 @@ void ServeBrokeredCamera(HANDLE pipe, bool info_only, const std::function<bool()
         focus.result = capture->Focus(operation, &focus.value, &focus.flags);
       }
       if (!admitted() || !Transfer(pipe, focus, true, focus_deadline)) return;
+      continue;
+    }
+    if (command == kRate) {
+      if (!ServeRate(pipe, *capture, admitted)) return;
       continue;
     }
     if (command != kRead) return;

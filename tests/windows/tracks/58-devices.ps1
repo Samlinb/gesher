@@ -376,6 +376,157 @@ if (-not $capOut.Contains('devices: capture: done')) {
   Write-Host '--- com.gesher.camera.log'
   Get-Content (Join-Path $root 'logs/com.gesher.camera.log') -ErrorAction SilentlyContinue | Select-Object -Last 80 | Out-Host
 }
+# The same test camera for an application that really runs in an AppContainer: the
+# production protected route (GESHER_SANDBOX=appcontainer-trusted, as 54-web3 and 39-rtl
+# start it) on a device of its own (separate ANDROID_DATA and GESHER_LOGS). devices.apk's
+# camera reaches the camera through the protected camera broker and must see the rates it
+# sees in process (gesher-runtime/gesher#785): CameraTestCheck's "min frame durations" and
+# "AE target FPS ranges" lines, and the configured frame duration of the open.
+# GESHER_CAMERA_TEST is an explicit test switch: the device's own binderd serves the camera
+# in this dev-tree route and reads it from the environment it inherits from this launcher
+# (the installed protected runtime's gesher-media-host gets a closed environment and never
+# sees it, so this fixture camera cannot be reached there).
+if (-not ('GesherDevicesAppContainer' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GesherDevicesAppContainer {
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool i, uint p);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetProcessTimes(IntPtr p, out long created, out long exited, out long kernel, out long user);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern bool GetTokenInformation(IntPtr t, int c, out uint value, int size, out int written);
+  // The live process' actual token: TokenIsAppContainer (class 29). Throws when the
+  // process cannot be inspected or is not alive before and after the inspection.
+  public static string Inspect(uint pid) {
+    IntPtr process = OpenProcess(0x101000, false, pid), token = IntPtr.Zero;
+    try {
+      if (process == IntPtr.Zero || WaitForSingleObject(process, 0) != 258 || !OpenProcessToken(process, 8, out token))
+        throw new InvalidOperationException("Cannot inspect the live process token of pid " + pid);
+      long birth, exited, kernel, user;
+      if (!GetProcessTimes(process, out birth, out exited, out kernel, out user))
+        throw new InvalidOperationException("Cannot pin the birth of pid " + pid);
+      uint contained; int written;
+      if (!GetTokenInformation(token, 29, out contained, 4, out written) || written != 4)
+        throw new InvalidOperationException("Cannot read the AppContainer state of pid " + pid);
+      if (WaitForSingleObject(process, 0) != 258)
+        throw new InvalidOperationException("pid " + pid + " ended during its token inspection");
+      return "pid=" + pid + " birth=" + birth + " appcontainer=" + (contained != 0 ? "1" : "0");
+    } finally {
+      if (token != IntPtr.Zero) CloseHandle(token);
+      if (process != IntPtr.Zero) CloseHandle(process);
+    }
+  }
+}
+'@
+}
+
+# Starts dalvikvm with $Arguments (the launcher), reads its log until the app's process is reported, inspects that
+# live process' token, and waits for the launcher to end. Returns the launcher's output,
+# its exit code and the token inspection (or the reason it failed).
+function DevProtectedLaunch([string[]] $Arguments, [string] $Package, [int] $Seconds) {
+  $exe = (Resolve-Path -LiteralPath "$Dir/dalvikvm.exe" -ErrorAction Stop).Path
+  $log = Join-Path $env:RUNNER_TEMP "devices-protected-$([guid]::NewGuid().ToString('N')).log"
+  $quoted = ($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
+  $psi = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /s /c `"`"$exe`" $quoted > `"$log`" 2>&1`"")
+  $psi.UseShellExecute = $false
+  $p = [Diagnostics.Process]::Start($psi)
+  $inspection = "the app process of $Package was never reported"
+  $inspected = $false
+  $deadline = (Get-Date).AddSeconds($Seconds)
+  while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
+    if (-not $inspected) {
+      $text = "$(Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue)"
+      $m = [regex]::Match($text, '(?m)^gesher-app: app process for ' + [regex]::Escape($Package) + ': pid (\d+)')
+      if ($m.Success) {
+        $inspected = $true
+        try { $inspection = [GesherDevicesAppContainer]::Inspect([uint32]$m.Groups[1].Value) }
+        catch { $inspection = "$_" }
+      }
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $timedOut = -not $p.HasExited
+  if ($timedOut) { $p.Kill($true); $p.WaitForExit() }
+  $code = if ($timedOut) { -1 } else { $p.ExitCode }
+  $text = "$(Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue)"
+  if ($timedOut) { $text += "`n(timed out after $Seconds s)" }
+  return @{ Output = $text; Code = $code; Inspection = $inspection }
+}
+
+if ($env:GESHER_CAMERA_TEST -cne '1') { throw 'The protected camera run needs GESHER_CAMERA_TEST=1' }
+$null = DevRun "$Dir/dalvikvm.exe" ($launcherDev + 'shutdown') 120
+$protectedSaved = @{}
+foreach ($name in 'ANDROID_DATA', 'GESHER_LOGS', 'GESHER_SANDBOX', 'GESHER_SHORTCUTS', 'GESHER_DEVICES_STEPS') {
+  $protectedSaved[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+$protectedData = Join-Path $root 'data-devices-protected'
+$protectedLogs = Join-Path $root 'logs-devices-protected'
+try {
+  New-Item -ItemType Directory -Force $protectedData | Out-Null
+  $env:GESHER_SANDBOX = 'appcontainer-trusted'
+  $env:ANDROID_DATA = NoDrive $protectedData
+  $env:GESHER_LOGS = NoDrive $protectedLogs
+  $env:GESHER_SHORTCUTS = '0'
+  $env:GESHER_DEVICES_STEPS = 'camera'
+  # The application's identity in this device's data, as the unprotected device's setup
+  # derives it (a standalone package manager before the device starts).
+  $protectedSetup = DevRun "$Dir/dalvikvm.exe" ($dvmDev + '-cp', (NoDrive "$Dir/services-tests.dex"),
+    'gesher.services.FixturePermissionSetup', (NoDrive "$Dir/devices.apk"),
+    'android.permission.CAMERA') 90 '' @{ GESHER_UID = '1000'; GESHER_BINDER_UID = '1000'; GESHER_SANDBOX = '' }
+  if ($LASTEXITCODE -ne 0 -or -not $protectedSetup.Contains('FixturePermissionSetup persisted grants verified') -or
+      $protectedSetup -notmatch 'FixturePermissionSetup UID ([0-9]+) package com\.gesher\.devices') {
+    throw "Protected devices identity prerequisite failed: $protectedSetup"
+  }
+  $protectedUid = [int]$Matches[1]
+  if ($protectedUid -lt 10000 -or $protectedUid -gt 19999) { throw 'Protected devices fixture did not receive an ordinary application UID' }
+  $installProtected = DevRun "$Dir/dalvikvm.exe" ($launcherDev + 'install', (NoDrive "$Dir/devices.apk")) 300
+  if ($LASTEXITCODE -ne 0) { throw "Protected devices installation prerequisite failed: $installProtected" }
+  $deviceState = Get-Content -LiteralPath (Join-Path $protectedData 'system/gesher-device') -Raw -ErrorAction SilentlyContinue
+  if (-not "$deviceState".Contains('protected_binder=true')) {
+    throw "The devices run did not start a protected device: $deviceState"
+  }
+  # An explicit test-operator decision after the real installation, through the running
+  # protected server (the fixture is admitted as the protected operator).
+  $protectedPermission = DevRun "$Dir/dalvikvm.exe" ($dvmDev + '-cp', (NoDrive "$Dir/services-tests.dex"),
+    'gesher.services.FixturePermissionSetup', '--remote', [string]$protectedUid, 'com.gesher.devices',
+    'android.permission.CAMERA') 90 '' @{ GESHER_UID = '2000'; GESHER_BINDER_UID = '2000' }
+  if ($LASTEXITCODE -ne 0 -or -not $protectedPermission.Contains('FixturePermissionSetup live installed grants verified') -or
+      -not $protectedPermission.Contains("FixturePermissionSetup remote UID $protectedUid package com.gesher.devices source ")) {
+    throw "Protected devices permission prerequisite failed: $protectedPermission"
+  }
+  Write-Host $protectedPermission
+  $run = DevProtectedLaunch ($dvmDev + 'com.gesher.app.Launcher' + 'launch' + (NoDrive "$Dir/devices.apk") + '--window') 'com.gesher.devices' 500
+  $protectedCode = $run.Code
+  $protectedOut = $run.Output
+  foreach ($file in 'binderd.log', 'system_server.log', 'com.gesher.devices.log') {
+    $protectedOut += "`n" + (Get-Content (Join-Path $protectedLogs $file) -Raw -ErrorAction SilentlyContinue)
+  }
+  if ($run.Inspection -match 'appcontainer=1') {
+    Write-Host "PASS  devices: camera (protected Gesher device): the app process of com.gesher.devices holds an actual AppContainer token ($($run.Inspection))"
+  } else {
+    Write-Host "FAIL  devices: camera (protected Gesher device): the app process of com.gesher.devices is not shown to hold an AppContainer token ($($run.Inspection))"
+    $script:failed++
+  }
+  CameraTestCheck 'protected Gesher device' $protectedOut $protectedCode
+  # The check above skips the backend line when the app's own log is not in the output;
+  # here the open's line is required, with the duration the host's capture ran at.
+  $durationName = 'devices: camera (protected Gesher device): the broker reports the configured frame duration at open'
+  if ($protectedCode -eq 0 -and $protectedOut -match 'camera: opened gesher-test at 640x480 through [^\r\n]*; frame duration 33333334 ns') {
+    Write-Host "PASS  $durationName"
+  } else {
+    Write-Host "FAIL  $durationName (exit $protectedCode; missing the configured duration on the 640x480 open line)"
+    $script:failed++
+  }
+} finally {
+  $null = DevRun "$Dir/dalvikvm.exe" ($launcherDev + 'shutdown') 120
+  foreach ($entry in $protectedSaved.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+  }
+}
 Remove-Item Env:GESHER_SENSOR_TEST
 Remove-Item Env:GESHER_CAMERA_TEST
 $null = DevRun "$Dir/dalvikvm.exe" ($launcherDev + 'shutdown') 120
