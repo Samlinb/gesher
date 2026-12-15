@@ -194,6 +194,7 @@ Source: "gesher-panel-status.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-recents.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-device-settings.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-diagnostics.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gesher-diagnostics-filter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-app-context-menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-repair-protected-permissions.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion

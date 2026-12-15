@@ -137,7 +137,7 @@ the protected directory; this avoids Explorer's permission-changing **Continue**
 flow. Legacy desktop-owned log folders remain directly browsable. Explorer is
 not elevated and protected ACLs are not changed.
 
-**Export full diagnostics**, also available in error dialogs, requests UAC for
+**Export diagnostics…**, also available in error dialogs, requests UAC for
 protected collection and saves a ZIP selected by the desktop user. The authority
 authenticates the original desktop session, including when a different admin
 supplies UAC credentials. It collects broker lifecycle records and every regular
@@ -146,6 +146,44 @@ migration and boot. It opens destination files under the desktop token, rejects
 reparse points and hard-linked source logs, and does not change source data.
 The unelevated helper adds the desktop profile's logs. Live files are copied to
 their initial length; subsequent appends belong to a later collection.
+
+### Filtered export from the Control Center
+
+The **Export diagnostics…** button, protected-folder export offer and error-dialog
+export all ask which archive to create. **Yes** selects personal-detail filtering
+(the default); **No** explicitly selects a full archive for private support;
+**Cancel** creates nothing. Full export can contain personal information. The
+native `export-logs` CLI remains a full collection operation.
+
+Filtering runs on collected copies, never the active logs. The ZIP includes only
+the filtered output directory. Original names become `log-NNNN.txt`, and original
+collection reports and `root-security.txt` are replaced by a fixed-label
+`collection.txt` with collection status and inclusion/omission counts. Binary
+logcat and unknown formats are omitted; the process text logs carry the mirrored
+messages. Full export retains the originals when that extra evidence is needed.
+
+Known patterns cover credential fields and headers, Google tokens and JWTs,
+account protocol records, local Windows user/computer/domain names, absolute
+paths, common relative Windows paths, URLs, email addresses, phone/long decimal
+numbers, user SIDs and network/device identifiers. Common percent and Unicode
+escapes are decoded before matching. Path-bearing and sensitive-field tails may
+be dropped to avoid guessing the end of an unquoted value. Stack frames,
+exception class names, standard leading timestamps and Windows error codes are
+preserved where they do not contain a matching personal detail.
+
+Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
+text, private-key blocks and ambiguous escaped-quote or multiline credentials cause that file to
+be omitted, with a visibly partial result. A filter setup or archive-write failure
+never falls back to a full archive. Cancellation leaves an existing destination
+untouched. Neither mode uploads anything.
+
+**Filtering is not a guarantee of anonymity.** Arbitrary names, message bodies,
+unlabelled identifiers and unrecognized encodings can remain in application
+text. Review the resulting files before publishing. The dialog and archive say
+this explicitly. For exact local ACL/SID diagnosis, use a full archive privately;
+the filtered archive deliberately omits that evidence.
+
+### Full archive collection reports
 
 `collection.txt` records collection time and desktop-side failures;
 `protected/collection.tsv` records each protected source and its Win32 result.
@@ -176,7 +214,7 @@ diagnostics rather than opening protected log directories through Explorer.
 
 For this specific accidental grant, close Gesher/Explorer windows and open
 Windows PowerShell **as administrator**, then invoke the installed helper with
-the original desktop user's exact SID from the diagnostics ACL report:
+the original desktop user's exact SID from a **full, private** diagnostics ACL report:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Gesher\gesher-repair-protected-permissions.ps1" -DesktopSid 'S-1-5-21-REPLACE-WITH-THE-REPORTED-DESKTOP-SID'

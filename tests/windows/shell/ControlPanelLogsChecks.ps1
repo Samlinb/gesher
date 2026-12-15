@@ -4,7 +4,18 @@ $ErrorActionPreference = 'Stop'
 $package = Split-Path ([IO.Path]::GetFullPath($PanelPath))
 . (Join-Path $package 'gesher-diagnostics.ps1')
 $script:Started = [Collections.Generic.List[object]]::new()
-function Start-Process([string] $FilePath, [string[]] $ArgumentList) {
+$script:NativeExportExit = 0
+function Start-Process([string] $FilePath, [string[]] $ArgumentList, [string] $WindowStyle, [switch] $Wait, [switch] $PassThru) {
+    if ($ArgumentList[0] -eq 'export-logs') {
+        if ($script:NativeExportExit -ne 1223) {
+            $target = $ArgumentList[1].Trim('"')
+            [void][IO.Directory]::CreateDirectory($target)
+            [IO.File]::WriteAllText((Join-Path $target 'SAFE_MARKER protected.log'), 'protected win32=87 password=SAFE_MARKER')
+            [IO.File]::WriteAllText((Join-Path $target 'collection.tsv'), 'SAFE_MARKER private source path')
+            [IO.File]::WriteAllText((Join-Path $target 'root-security.txt'), 'SAFE_MARKER private SID')
+        }
+        return [pscustomobject]@{ ExitCode = $script:NativeExportExit }
+    }
     $script:Started.Add([pscustomobject]@{ FilePath = $FilePath; ArgumentList = $ArgumentList })
 }
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('gesher panel logs ' + [Guid]::NewGuid().ToString('N'))
@@ -44,7 +55,7 @@ try {
         throw 'A resolved protected location must not become browsable when the native executable disappears'
     }
     $zip = Join-Path $scratch 'diagnostics.zip'
-    if (-not (Export-PanelDiagnostics $runtime $profile $zip)) { throw 'Legacy collection failed' }
+    if (-not (Export-PanelDiagnostics $runtime $profile $zip 'Full')) { throw 'Legacy collection failed' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         foreach ($item in $archive.Entries) {
@@ -59,8 +70,119 @@ try {
     # No silent full-success result when a log is unavailable.
     $locked = [IO.File]::Open((Join-Path $logs 'locked.log'), 'CreateNew', 'Write', 'None')
     try {
-        if (Export-PanelDiagnostics $runtime $profile (Join-Path $scratch 'partial.zip')) { throw 'Partial export reported full success' }
+        if (Export-PanelDiagnostics $runtime $profile (Join-Path $scratch 'partial.zip') 'Full') { throw 'Partial export reported full success' }
     } finally { $locked.Dispose() }
     if ([IO.File]::ReadAllText((Join-Path $logs 'system_server.log')) -cne 'kept') { throw 'Source log modified' }
+    # Exercise default export through real collection, filtering and ZIP writing.
+    $beforeUser = $env:USERNAME
+    $env:USERNAME = 'User'
+    try {
+        $fixture = @'
+2026-12-15 10:20:30.405 win32=87 status=0xc0000005 java.lang.ExceptionInInitializerError
+Caused by: java.nio.file.AccessDeniedException: C:\Users\SAFE_MARKER\secret document.txt
+    at com.gesher.server.Installer.install(Installer.java:432)
+user=SAFE_MARKER
+User@SAFE_MARKER.example
+X-Goog-Api-Key: SAFE_MARKER
+Cookie: SAFE_MARKER
+account64 TYPE U0FGRV9NQVJLRVI=
+http://example.test/?q=SAFE_MARKER
+mailto:person@example.test?subject=SAFE_MARKER
+file C:%5cUsers%5cSAFE_MARKER%5cprivate
+file \Device\HarddiskVolume3\Users\SAFE_MARKER\secret.log
+secret=first%0ASAFE_MARKER
+password=first\u000ASAFE_MARKER
+phone: +972-50-123-4567
+IPv4 192.0.2.42 IPv6 fe80::42 MAC 12:34:56:78:9a:bc
+O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
+'@
+        $personal = Join-Path $logs 'SAFE_MARKER document.log'
+        [IO.File]::WriteAllText($personal, $fixture, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllBytes((Join-Path $logs 'SAFE_MARKER.logcat'), [Text.Encoding]::UTF8.GetBytes('GOLG SAFE_MARKER'))
+        [IO.File]::WriteAllBytes((Join-Path $logs 'invalid.log'), [byte[]]@(255,254,0,65))
+        [IO.File]::WriteAllText((Join-Path $logs 'oversized.log'), ('x' * 65537))
+        [IO.File]::WriteAllText((Join-Path $logs 'embedded-nul.log'), "before`0SAFE_MARKER")
+        $filteredZip = Join-Path $scratch 'filtered.zip'
+        if (Export-PanelDiagnostics $runtime $profile $filteredZip) { throw 'Unsupported text must produce a partial result' }
+        $archive = [IO.Compression.ZipFile]::OpenRead($filteredZip)
+        $combined = ''
+        try {
+            foreach ($entry in $archive.Entries) {
+                if ($entry.FullName -notmatch '^(collection|log-[0-9]{4})\.txt$') { throw 'Original or binary filename reached filtered ZIP' }
+                $reader = [IO.StreamReader]::new($entry.Open())
+                try { $combined += $reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+        foreach ($private in @('SAFE_MARKER','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime)) {
+            if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
+        }
+        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3')) {
+            if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
+        }
+        if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
+        # Every ambiguous physical multiline credential omits its whole copy.
+        . (Join-Path $package 'gesher-diagnostics-filter.ps1')
+        $cases = @(
+            "Authorization: Bearer`n  SAFE_MARKER",
+            "Authorization: Basic`n SAFE_MARKER",
+            "Bearer`nSAFE_MARKER",
+            "--password `"first`nSAFE_MARKER`"",
+            "Cookie: a=123;`n  b=SAFE_MARKER",
+            "{`"user`":`"test`",`"password`":`"first`nSAFE_MARKER`"}",
+            "password:`nSAFE_MARKER",
+            "account64`nSAFE_MARKER",
+            ('{"password": "begin\"quote' + "`nSAFE_MARKER`"}"),
+            ('{"password": "begin\"' + "`nSAFE_MARKER`"}"),
+            ('{"password": "begin\", test' + "`nSAFE_MARKER`"}"),
+            ("password='foo\'" + "`nSAFE_MARKER'"),
+            "-----BEGIN RSA PRIVATE KEY-----`nSAFE_MARKER"
+        )
+        $caseSource = Join-Path $scratch 'cases'
+        [void][IO.Directory]::CreateDirectory($caseSource)
+        $caseNumber = 0
+        foreach ($case in $cases) {
+            $caseNumber++
+            [IO.File]::WriteAllText((Join-Path $caseSource ('case-{0}.log' -f $caseNumber)), $case)
+        }
+        $caseTarget = Join-Path $scratch 'case-filtered'
+        if (Write-FilteredDiagnostics $caseSource $caseTarget $true) { throw 'Ambiguous physical continuations accepted' }
+        if (@(Get-ChildItem -LiteralPath $caseTarget).Count -ne 1) { throw 'Ambiguous file contents leaked' }
+        # Exercise the protected collector boundary too; the ZIP and filtering
+        # are production code. Actual UAC/native authentication runs in Windows.
+        [IO.File]::WriteAllBytes($native, [byte[]]@())
+        $protectedZip = Join-Path $scratch 'protected-filtered.zip'
+        [void](Export-PanelDiagnostics $runtime $profile $protectedZip)
+        $archive = [IO.Compression.ZipFile]::OpenRead($protectedZip)
+        $protectedText = ''
+        try {
+            foreach ($entry in $archive.Entries) {
+                if ($entry.FullName -notmatch '^(collection|log-[0-9]{4})\.txt$') { throw 'Protected raw filename reached ZIP' }
+                $reader = [IO.StreamReader]::new($entry.Open())
+                try { $protectedText += $reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+        if ($protectedText.Contains('SAFE_MARKER') -or -not $protectedText.Contains('protected win32=87')) {
+            throw 'Protected collector output bypassed filtering or was lost'
+        }
+        $script:NativeExportExit = 1223
+        $cancelledZip = Join-Path $scratch 'cancelled.zip'
+        [IO.File]::WriteAllText($cancelledZip, 'unchanged')
+        $cancelled = $false
+        try { Export-PanelDiagnostics $runtime $profile $cancelledZip } catch [OperationCanceledException] { $cancelled = $true }
+        if (-not $cancelled -or [IO.File]::ReadAllText($cancelledZip) -cne 'unchanged') { throw 'UAC cancellation replaced destination' }
+        Remove-Item -LiteralPath $native
+        # A filter initialization/execution failure cannot silently export raw.
+        $missingHelper = Join-Path $scratch 'missing-filter'
+        [void][IO.Directory]::CreateDirectory($missingHelper)
+        $copiedDiagnostics = Join-Path $missingHelper 'gesher-diagnostics.ps1'
+        Copy-Item -LiteralPath (Join-Path $package 'gesher-diagnostics.ps1') -Destination $copiedDiagnostics
+        . $copiedDiagnostics
+        $existing = Join-Path $scratch 'existing.zip'
+        [IO.File]::WriteAllText($existing, 'keep existing archive')
+        $failed = $false
+        try { Export-PanelDiagnostics $runtime $profile $existing } catch { $failed = $true }
+        if (-not $failed -or [IO.File]::ReadAllText($existing) -cne 'keep existing archive') { throw 'Filter failure overwrote destination or fell back to raw' }
+    } finally { $env:USERNAME = $beforeUser }
+
 } finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
-Write-Host 'PASS: protected logs export-only, legacy browsing, full ZIP, partial results and unchanged source logs'
+Write-Host 'PASS: full and default filtered ZIPs, credential/privacy patterns, multiline and binary omission, preserved diagnostics, fail-closed export and unchanged source logs'

@@ -51,10 +51,12 @@ function Write-PanelDiagnosticsZip([string] $Source, [string] $Destination) {
         } finally { $archive.Dispose() }
     } finally { $stream.Dispose() }
 }
-function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [string] $Destination) {
+function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [string] $Destination,
+    [ValidateSet('Filtered','Full')][string] $Mode = 'Filtered') {
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $staging = Join-Path ([IO.Path]::GetTempPath()) ('Gesher-diagnostics-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($staging)
+    $filtered = $staging + '-filtered'
     $temporaryZip = $Destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     $issues = [Collections.Generic.List[string]]::new()
     try {
@@ -97,11 +99,20 @@ function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [stri
         $summary = @("Collected UTC: $([DateTime]::UtcNow.ToString('o'))", "Profile: $ProfileRoot", "Runtime: $Runtime",
             'Live files were copied to their initial length; writers may append afterwards.', 'Errors (empty means collection completed):') + @($issues)
         [IO.File]::WriteAllLines((Join-Path $staging 'collection.txt'), [string[]]$summary, [Text.UTF8Encoding]::new($false))
-        Write-PanelDiagnosticsZip $staging $temporaryZip
+        $archiveSource = $staging
+        if ($Mode -eq 'Filtered') {
+            . (Join-Path $PSScriptRoot 'gesher-diagnostics-filter.ps1')
+            if (-not (Write-FilteredDiagnostics $staging $filtered ($issues.Count -eq 0))) {
+                $issues.Add('Some files could not be filtered and were omitted.')
+            }
+            $archiveSource = $filtered
+        }
+        Write-PanelDiagnosticsZip $archiveSource $temporaryZip
         Move-Item -LiteralPath $temporaryZip -Destination $Destination -Force
         return $issues.Count -eq 0
     } finally {
         Remove-Item -LiteralPath $temporaryZip -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $filtered -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -120,11 +131,18 @@ if ($Action) {
                 (Get-GesherText 'cp_title'), 'YesNo', 'Information')
             if ($answer -ne 'Yes') { exit 0 }
         }
+        # Filtered is the default, including the Open fallback and error dialogs.
+        # A full archive needs a separate explicit choice on every export.
+        $mode = 'Filtered'
+        $choice = [System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_choose_mode'),
+            (Get-GesherText 'cp_title'), 'YesNoCancel', 'Question', 'Yes')
+        if ($choice -eq 'Cancel') { exit 0 }
+        if ($choice -eq 'No') { $mode = 'Full' }
         $picker = [Microsoft.Win32.SaveFileDialog]::new()
         $picker.Filter = 'ZIP (*.zip)|*.zip'
-        $picker.FileName = 'Gesher-diagnostics-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip'
+        $picker.FileName = ('Gesher-diagnostics-' + $mode.ToLowerInvariant() + '-') + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.zip'
         if (-not $picker.ShowDialog()) { exit 0 }
-        $complete = Export-PanelDiagnostics $PSScriptRoot $ProfileRoot $picker.FileName
+        $complete = Export-PanelDiagnostics $PSScriptRoot $ProfileRoot $picker.FileName $mode
         if (-not $complete) {
             [void][System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_partial'), (Get-GesherText 'cp_title'), 'OK', 'Warning')
         }
