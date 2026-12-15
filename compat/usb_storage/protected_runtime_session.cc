@@ -923,14 +923,17 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (!GetTokenInformation(desktop, TokenUser, user, sizeof(user), &bytes)) return GetLastError();
   desktop_sid_ = SidText(reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
   if (desktop_sid_.empty()) return ERROR_INVALID_SID;
+  startup_stage_ = "data.installation-state-root";
   owner_state_ = directory_ + L"\\installation-state";
   status = PrivateDirectory(owner_state_, nullptr, false);
   if (status != ERROR_SUCCESS) return status;
+  startup_stage_ = "data.installation-state-owner";
   owner_state_ += L"\\" + desktop_sid_;
   status = PrivateDirectory(owner_state_, nullptr, false);
   if (status != ERROR_SUCCESS) return status;
   root_ = parent + L"\\" + desktop_sid_;
   if (options_.persistent_device) {
+    startup_stage_ = "data.desktop-owner-root";
     status = PrivateDirectory(root_, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
     // The private runtime user opens its data component by component from
@@ -938,21 +941,25 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     // user's directory only contains the profile roots: traverse, no listing.
     status = container::Grant(root_, identity_->sid(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
     if (status != ERROR_SUCCESS) return status;
+    startup_stage_ = "data.desktop-profile-hash";
     std::wstring profile_hash; status = HashText(options_.desktop_profile, &profile_hash);
     if (status != ERROR_SUCCESS) return status;
     root_ += L"\\desktop-" + profile_hash;
     owner_state_ += L"\\desktop-" + profile_hash;
+    startup_stage_ = "data.installation-state-profile";
     status = PrivateDirectory(owner_state_, nullptr, false);
     if (status != ERROR_SUCCESS) return status;
     // Legacy SAF IDs beginning with '/' were relative to the desktop
     // executable's drive. Bind that actual launch drive once, before import;
     // moving the installed runtime later must never reinterpret saved URIs.
+    startup_stage_ = "data.documents-drive.open";
     const auto path = owner_state_ + L"\\documents-drive";
     Handle record(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (record.get() == INVALID_HANDLE_VALUE) {
       const DWORD error = GetLastError();
       if (error != ERROR_FILE_NOT_FOUND) return error;
+      startup_stage_ = "data.documents-drive.source-profile";
       std::wstring source = options_.desktop_profile;
       if (source.empty()) {
         PWSTR local = nullptr;
@@ -960,17 +967,23 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
         if (FAILED(found)) return HRESULT_CODE(found);
         source = local; CoTaskMemFree(local); source += L"\\Gesher";
       }
+      startup_stage_ = "data.documents-drive.scan-grants";
       bool legacy_grants = false;
       for (const auto* suffix : {L"\\system\\urigrants.xml", L"\\system\\urigrants.xml.bak"}) {
         status = LegacyDocumentsNeedDrive(source + L"\\data" + suffix, desktop, &legacy_grants);
         if (status == ERROR_SUCCESS) status = LegacyDocumentsNeedDrive(root_ + L"\\data" + suffix, nullptr, &legacy_grants);
         if (status != ERROR_SUCCESS) return status;
       }
+      startup_stage_ = "data.documents-drive.original-drive-required";
       if (legacy_grants && !options_.legacy_documents_drive) return ERROR_INVALID_DRIVE;
+      startup_stage_ = "data.documents-drive.consent";
       if (legacy_grants && !options_.elevated_migration_consent) return ERROR_ELEVATION_REQUIRED;
+      startup_stage_ = "data.documents-drive.validate-choice";
       if (!legacy_grants && options_.legacy_documents_drive) return ERROR_INVALID_PARAMETER;
       const wchar_t source_drive = legacy_grants ? options_.legacy_documents_drive : options_.desktop_launcher_drive;
+      startup_stage_ = "data.documents-drive.launcher-drive";
       if (source_drive < L'A' || source_drive > L'Z') return ERROR_INVALID_DRIVE;
+      startup_stage_ = "data.documents-drive.write";
       const auto pending = path + L"." + std::to_wstring(GetTickCount64()) + L".pending";
       struct RemovePending { std::wstring path; ~RemovePending() { DeleteFileW(path.c_str()); } } remove_pending{pending};
       Handle created(CreateFileW(pending.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
@@ -984,6 +997,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
       if (!MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
       documents_drive_ = source_drive;
     } else {
+      startup_stage_ = "data.documents-drive.read";
       if (options_.legacy_documents_drive) return ERROR_ALREADY_INITIALIZED;
       BY_HANDLE_FILE_INFORMATION info{}; char value[2]{}; DWORD read = 0;
       if (!GetFileInformationByHandle(record.get(), &info) ||

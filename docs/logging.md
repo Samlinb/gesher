@@ -147,6 +147,19 @@ reparse points and hard-linked source logs, and does not change source data.
 The unelevated helper adds the desktop profile's logs. Live files are copied to
 their initial length; subsequent appends belong to a later collection.
 
+### Startup drive diagnostics
+
+A failure at `data.documents-drive.original-drive-required` with `win32=15`
+means saved drive-relative document grants need their original Windows drive
+before the first private import. Follow [Importing saved document grants](sandbox.md#importing-saved-document-grants);
+do not guess a drive or delete grants. `data.documents-drive.launcher-drive`
+with the same code instead means the launcher's drive could not be established.
+The remaining `data.documents-drive.*` stages distinguish reading the immutable
+binding, locating the source, scanning grants, consent and writing the binding.
+They contain no file paths, user identities or saved URIs. Older builds reported
+all these operations under `data.desktop-token-user`; that older stage alone
+does not identify which one failed.
+
 ### Filtered export from the Control Center
 
 The **Export diagnostics…** button, protected-folder export offer and error-dialog

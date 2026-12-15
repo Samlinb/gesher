@@ -810,6 +810,10 @@
       "en": "The operation failed (exit code {0}).",
       "he": "הפעולה נכשלה (קוד יציאה {0})."
     },
+    "cp_start_drive_help": {
+      "en": "Windows could not resolve a drive. After an upgrade, saved document permissions may require the drive letter from which Gesher originally ran. Do not guess the drive or delete data. Recovery instructions: https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md#importing-saved-document-grants . If the original drive is unknown, export filtered diagnostics and ask for help.",
+      "he": "Windows לא הצליח לזהות כונן. לאחר שדרוג, הרשאות מסמכים שמורות עשויות לדרוש את אות הכונן שממנו גשר הופעל במקור. אין לנחש את הכונן או למחוק נתונים. הוראות שחזור: https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md#importing-saved-document-grants . אם הכונן המקורי אינו ידוע, יש לייצא לוגים מסוננים ולבקש עזרה."
+    },
     "cp_action_finish": {
       "en": "Wait for the current operation to finish before closing.",
       "he": "יש להמתין לסיום הפעולה הנוכחית לפני הסגירה."

@@ -57,7 +57,15 @@ function New-PanelActionWorker([string] $operation, $request) {
             function Invoke-PanelApp([string[]] $arguments) {
                 $global:LASTEXITCODE = 0
                 & (Join-Path $here 'gesher-app.ps1') @arguments 6>$null | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw (Get-GesherText 'cp_action_failed' @($LASTEXITCODE)) }
+                if ($LASTEXITCODE -ne 0) {
+                    $message = Get-GesherText 'cp_action_failed' @($LASTEXITCODE)
+                    # ERROR_INVALID_DRIVE also has other causes; offer the
+                    # documented import recovery without guessing a drive or retrying.
+                    if ($LASTEXITCODE -eq 15 -and $arguments.Count -eq 1 -and $arguments[0] -eq 'start') {
+                        $message += "`n`n" + (Get-GesherText 'cp_start_drive_help')
+                    }
+                    throw $message
+                }
             }
             $failures = [Collections.Generic.List[string]]::new()
             try {

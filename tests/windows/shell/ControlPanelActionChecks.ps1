@@ -240,6 +240,23 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
         Assert-Action ($calls[0].AndroidLocales -ceq 'fr-FR,en-US' -and $env:GESHER_LOCALES -ceq 'fr-FR,en-US') 'Display-language reuse changed Android application locales'
         Assert-Action ([Environment]::GetEnvironmentVariable('GESHER_PANEL_UI_LANGUAGE','Process') -ceq $savedEnvironment['GESHER_PANEL_UI_LANGUAGE']) 'Child display-language override leaked into parent environment'
     }
+    foreach ($language in 'he', 'en') {
+        $script:GesherUiLanguage = $language
+        foreach ($command in 'start', 'shutdown') {
+            Reset-Action
+            $script:Fixture.Exit = 15; Save-ActionFixture
+            [void](Start-PanelAction 'Device' @{ Command = $command }); Drain-Action
+            $calls = Read-ActionCalls
+            $expected = Get-GesherText 'cp_action_failed' @(15)
+            if ($command -eq 'start') { $expected += "`n`n" + (Get-GesherText 'cp_start_drive_help') }
+            Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq $expected) 'Drive failure lost its localized recovery guidance or changed an unrelated operation'
+            Assert-Action ($calls.Count -eq 1 -and $calls[0].Parts.Count -eq 1 -and $calls[0].Parts[0] -eq $command) 'Drive failure guessed a drive or retried a mutation'
+        }
+        Reset-Action
+        $script:Fixture.Exit = 5; Save-ActionFixture
+        [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
+        Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(5))) 'An unrelated startup failure received drive advice'
+    }
     $script:GesherUiLanguage = 'en'
 
     Reset-Action
