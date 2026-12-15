@@ -3,6 +3,7 @@
 // Exact-object migration over an owned Windows tree, never real app data.
 #include <aclapi.h>
 #include <sddl.h>
+#include <winioctl.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,25 @@ void File(const std::wstring &p) {
   Check(WriteFile(f, "sentinel", 8, &n, nullptr) && n == 8,
         "actual sentinel bytes");
   CloseHandle(f);
+}
+bool HasGrant(const std::wstring& path, PSID trustee) {
+  HANDLE file = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  PACL acl = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  Check(file != INVALID_HANDLE_VALUE &&
+        GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                        &acl, nullptr, &descriptor) == ERROR_SUCCESS && acl, "read actual FIFO ACL");
+  bool found = false;
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    void* raw = nullptr;
+    Check(GetAce(acl, i, &raw), "read FIFO ACE");
+    auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(&ace->SidStart, trustee)) found = true;
+  }
+  LocalFree(descriptor);
+  CloseHandle(file);
+  return found;
 }
 std::vector<BYTE> Dacl(const std::wstring &p) {
   DWORD n = 0;
@@ -61,6 +81,20 @@ int wmain(int argc, wchar_t **argv) {
         "actual recursive explicit legacy grants");
   Directory(root + L"/current/inherited");
   File(root + L"/current/inherited/private");
+  // A migrated FIFO can inherit the desktop grant. Do not silently skip it.
+  const auto fifo = root + L"/current/inherited/fifo";
+  HANDLE pipe_leaf = CreateFileW(fifo.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  struct { DWORD tag; WORD length, reserved; } tag{0x80000024, 0, 0};
+  DWORD returned = 0;
+  Check(pipe_leaf != INVALID_HANDLE_VALUE &&
+        DeviceIoControl(pipe_leaf, FSCTL_SET_REPARSE_POINT, &tag, sizeof(tag), nullptr, 0, &returned, nullptr),
+        "create LX FIFO under inherited grant");
+  CloseHandle(pipe_leaf);
+  Check(HasGrant(fifo, old), "inherited grant reaches FIFO");
+  Check(container::RevokeTree(fifo, old) == ERROR_ACCESS_DENIED, "reject a reparse root");
+  Check(container::RequireNoGrantTree(root + L"/current/inherited", old) == ERROR_ACCESS_DENIED,
+        "inherited grant must remain visible");
   Check(container::RequireNoGrantTree(root + L"/current", old) ==
             ERROR_ACCESS_DENIED,
         "new install cannot attach to old still-canonical userdata");
@@ -83,6 +117,13 @@ int wmain(int argc, wchar_t **argv) {
         "exact-tree legacy grant removal");
   Check(container::RequireNoGrantTree(root + L"/current", old) == 0,
         "all explicit descendant legacy grants actually absent");
+  Check(!HasGrant(fifo, old), "FIFO inherited grant was revoked");
+  Check(container::Grant(root + L"/current", old, FILE_GENERIC_READ, true) == 0 &&
+        HasGrant(fifo, old), "grant reaches migrated FIFO");
+  Check(container::RevokeTree(root + L"/current", old) == 0 && !HasGrant(fifo, old),
+        "revoke existing FIFO grant");
+  Check((GetFileAttributesW(fifo.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) && DeleteFileW(fifo.c_str()),
+        "revoke preserved FIFO");
   Check(container::Grant(root + L"/current/child/private", old,
                          FILE_GENERIC_READ, false) == 0,
         "actual stale leaf only control");

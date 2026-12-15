@@ -20,8 +20,14 @@ function Invoke-PrivateDesktopCommand([string[]] $Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "Private desktop command failed ($LASTEXITCODE)" }
     return $result
 }
+$script:PrivateMicrogLoaded = $null
 function Sync-PrivateDesktopState {
-    if (-not $script:PrivateDesktop -or (Get-PrivateDeviceStatus) -ne 'ready') { return }
+    $script:PrivateMicrogLoaded = $null
+    if (-not $script:PrivateDesktop) { return }
+    $status = Get-PrivateDeviceStatus
+    if ($status -eq 'stopped') { return }
+    $script:PrivateMicrogLoaded = $false
+    if ($status -ne 'ready') { return }
     try {
         $records = @(Invoke-PrivateDesktopCommand @('desktop-state'))
         [void][IO.Directory]::CreateDirectory($script:PanelRequestsDir)
@@ -29,6 +35,10 @@ function Sync-PrivateDesktopState {
             $fields = $record -split "`t", 2
             if ($fields.Count -ne 2) { continue }
             $name = $fields[0]
+            if ($name -ceq 'microg') {
+                $script:PrivateMicrogLoaded = $fields[1] -ceq 'MQ=='
+                continue
+            }
             if ($name -in @('camera.properties', 'pc-storage.properties', 'app-windows.properties', 'proxy.properties')) {
                 $path = Join-Path $script:DesktopCache $name
             } elseif ($name -cmatch '\Arequest/([0-9]{19}-(?:host-)?[0-9a-f]{32}\.request)\z') {

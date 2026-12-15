@@ -522,6 +522,10 @@
       "en": "Google Play services are enabled",
       "he": "שירותי Google Play מופעלים ופעילים"
     },
+    "cp_microg_staged": {
+      "en": "Google Play services configured for next startup",
+      "he": "שירותי Google Play הוגדרו להפעלה הבאה"
+    },
     "cp_microg_disabled": {
       "en": "Google Play services are not enabled",
       "he": "שירותי Google Play אינם מופעלים"

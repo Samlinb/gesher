@@ -228,6 +228,12 @@ public final class PrivateDeviceOperator {
                 case 11:
                     if (args.size() != 1) throw new IllegalArgumentException("Missing public package name");
                     System.out.print(service.publicShell(args.get(0).startsWith("@") ? args.get(0) : packageName(args.get(0)))); result = 0; break;
+                case 15: {
+                    if (args.size() != 1) throw new IllegalArgumentException("Missing isolation package name");
+                    String name = packageName(args.get(0));
+                    System.out.println("app-isolation\t" + name + "\t" + service.appIsolation(name, "status"));
+                    result = 0; break;
+                }
                 default: throw new IllegalArgumentException("Unknown private command");
             }
         } catch (Throwable failure) {

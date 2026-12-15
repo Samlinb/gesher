@@ -310,8 +310,11 @@ DWORD AclTreePath(const std::wstring& path, std::wstring* result) {
   return result->size() < 32768 ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
 
+constexpr DWORD kLxFifo = 0x80000024;
+
 DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
-                      HeldFile* open, bool* directory, const char** phase = nullptr) {
+                      HeldFile* open, bool* directory, const char** phase = nullptr,
+                      bool allow_fifo = false) {
   const auto stage = [phase](const char* name) { if (phase) *phase = name; };
   stage("target-path");
   if (path.empty()) return ERROR_INVALID_PARAMETER;
@@ -326,8 +329,16 @@ DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
   if (!GetFileInformationByHandle(file, &info)) return GetLastError();
   if (GetFileType(file) != FILE_TYPE_DISK) return ERROR_ACCESS_DENIED;
   *directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-      (!*directory && info.nNumberOfLinks != 1)) {
+  // An LX FIFO is an NTFS leaf, never a redirected path (ADR 0097). Manage
+  // its actual ACL just like a regular file, including inherited
+  // grants. No other reparse type or multiply linked file is admitted.
+  bool reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  if (reparse && allow_fifo && !*directory) {
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag))) return GetLastError();
+    if (tag.ReparseTag == kLxFifo) reparse = false;
+  }
+  if (reparse || (!*directory && info.nNumberOfLinks != 1)) {
     if (descendant) return ERROR_SUCCESS;
     return ERROR_ACCESS_DENIED;
   }
@@ -421,7 +432,7 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
   bool directory = false;
   const char* phase = nullptr;
   DWORD error = OpenGrantTarget(path, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 descendant, &held, &directory, &phase);
+                                 descendant, &held, &directory, &phase, descendant);
   if (error != ERROR_SUCCESS || held.handle == nullptr) return failed(error, phase);
   HANDLE file = held.handle;
   PACL dacl = nullptr;
@@ -453,7 +464,8 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
       do {
         const std::wstring name(entry.cFileName);
         if (name != L"." && name != L".." &&
-            (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            (!(entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+             (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && entry.dwReserved0 == kLxFifo))) {
           error = GrantExact(prefix + name, trustee, access, true, true, failure);
         }
         if (error != ERROR_SUCCESS) break;
@@ -538,12 +550,12 @@ DWORD RemoveHeldTreeGrants(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl,
 }
 
 DWORD RevokeTreeExact(const std::wstring& path, PSID trustee, unsigned depth, unsigned* remaining,
-                     bool remove, const std::vector<PSID>* allowed = nullptr) {
+                     bool remove, const std::vector<PSID>* allowed = nullptr, bool child = false) {
   if (!depth || !*remaining) return ERROR_NOT_ENOUGH_QUOTA;
   --*remaining;
   HeldFile held;
   bool directory = false;
-  DWORD error = OpenGrantTarget(path, FILE_SHARE_READ | FILE_SHARE_WRITE, false, &held, &directory);
+  DWORD error = OpenGrantTarget(path, FILE_SHARE_READ | FILE_SHARE_WRITE, false, &held, &directory, nullptr, child);
   if (error != ERROR_SUCCESS || !held.handle) return error != ERROR_SUCCESS ? error : ERROR_ACCESS_DENIED;
   PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -565,7 +577,7 @@ DWORD RevokeTreeExact(const std::wstring& path, PSID trustee, unsigned depth, un
     } else {
       do {
         const std::wstring name(entry.cFileName);
-        if (name != L"." && name != L"..") error = RevokeTreeExact(prefix + name, trustee, depth - 1, remaining, remove, allowed);
+        if (name != L"." && name != L"..") error = RevokeTreeExact(prefix + name, trustee, depth - 1, remaining, remove, allowed, true);
         if (error != ERROR_SUCCESS) break;
       } while (FindNextFileW(search, &entry));
       const DWORD last = GetLastError();

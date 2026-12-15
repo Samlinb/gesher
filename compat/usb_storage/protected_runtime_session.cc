@@ -1101,7 +1101,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   }
   if (options_.persistent_device) {
     startup_stage_ = "data.desktop-resources-create";
-    status = DesktopResources::Create(desktop, options_.desktop_profile, data_, runtime_, runtime_capability_.value,
+    status = DesktopResources::Create(desktop, options_.desktop_profile, data_, runtime_, identity_->sid(), runtime_capability_.value,
                                       &desktop_resources_, &startup_stage_);
     if (status != ERROR_SUCCESS) return status;
   }
@@ -2939,6 +2939,9 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   startup_stage_ = "runtime.server-logs";
   status = MakeLogs(*system);
   if (status != ERROR_SUCCESS) return status;
+  std::vector<std::wstring> server_environment;
+  if (desktop_resources_ && desktop_resources_->StageMicrog(stage_))
+    server_environment.push_back(L"GESHER_MICROG_INPUT=" + GuestPath(stage_));
   Entry* server = nullptr;
   const std::wstring arguments = VmOptions() + L" -Xusejit:false com.gesher.server.SystemServer " +
       (options_.persistent_device ? L"--persistent --protected-launch" :
@@ -2946,7 +2949,8 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   {
     std::lock_guard lock(mutex_);
     startup_stage_ = "runtime.create-system-server";
-    status = StartEntry(std::move(system), runtime_ + L"\\dalvikvm.exe", arguments, {}, &server, &launch_stage_);
+    status = StartEntry(std::move(system), runtime_ + L"\\dalvikvm.exe", arguments,
+                        std::move(server_environment), &server, &launch_stage_);
   }
   if (status != ERROR_SUCCESS) return status;
   if (options_.persistent_device) {

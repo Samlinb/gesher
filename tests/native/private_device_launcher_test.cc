@@ -358,6 +358,15 @@ int wmain(int argc, wchar_t** argv) {
   Check(Route({L"list"}) == ERROR_INVALID_DATA, "invalid IPC reply cannot become a legacy launch");
   transport = ERROR_SUCCESS; response = ERROR_SUCCESS;
   Check(Route({L"list"}) == ERROR_SUCCESS, "actual service success is preserved");
+  for (bool explicit_status : {false, true}) {
+    const auto status = explicit_status ? Route({L"app-isolation", L"org.example.app", L"status"})
+                                        : Route({L"app-isolation", L"org.example.app"});
+    Check(status == ERROR_SUCCESS && captured.operation == PrivateDeviceOperation::kIsolationStatus &&
+        captured.arguments == std::vector<std::u16string>{u"org.example.app"},
+        "read-only isolation query returns on the original console");
+  }
+  Check(Route({L"app-isolation", L"org.example.app", L"isolated"}) == ERROR_SUCCESS &&
+      captured.operation == PrivateDeviceOperation::kCommand, "changing isolation remains sensitive");
   SetEnvironmentVariableW(L"GESHER_DISPLAY", L"800x400@160");
   SetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", L"1");
   SetEnvironmentVariableW(L"GESHER_APP_WINDOW", L"hidden");

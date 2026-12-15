@@ -57,10 +57,10 @@ function Update-DeviceView([bool] $deviceRunning) {
     }
 }
 
-function Update-MicrogView([bool] $microgEnabled) {
-    if ($script:ViewState.Microg -eq $microgEnabled) { return }
-    $script:ViewState.Microg = $microgEnabled
-    if ($microgEnabled) {
+function Update-MicrogView([string] $microgStatus) {
+    if ($script:ViewState.Microg -eq $microgStatus) { return }
+    $script:ViewState.Microg = $microgStatus
+    if ($microgStatus -eq 'active') {
         $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E9F5E9')
         $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#146C2E')
         $microgBadgeText.Text = Get-GesherText 'cp_microg_enabled'
@@ -72,12 +72,13 @@ function Update-MicrogView([bool] $microgEnabled) {
     } else {
         $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#EEF1F8')
         $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#44474E')
-        $microgBadgeText.Text = Get-GesherText 'cp_microg_disabled'
-        $btnEnableMicrog.Visibility = [System.Windows.Visibility]::Visible
+        $staged = $microgStatus -eq 'staged'
+        $microgBadgeText.Text = if ($staged) { Get-GesherText 'cp_microg_staged' } else { Get-GesherText 'cp_microg_disabled' }
+        $btnEnableMicrog.Visibility = if ($staged) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
         $btnGoogleLogin.Visibility = [System.Windows.Visibility]::Collapsed
         $btnMicrogSettings.Visibility = [System.Windows.Visibility]::Collapsed
         $btnManageAccounts.Visibility = [System.Windows.Visibility]::Collapsed
-        $btnDisableMicrog.Visibility = [System.Windows.Visibility]::Collapsed
+        $btnDisableMicrog.Visibility = if ($staged) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
     }
 }
 

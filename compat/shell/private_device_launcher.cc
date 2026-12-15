@@ -372,6 +372,11 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   else if (command == L"export-logs") request.operation = PrivateDeviceOperation::kExportLogs;
   else if (command == L"status") request.operation = PrivateDeviceOperation::kStatus;
   else if (command == L"list") request.operation = PrivateDeviceOperation::kList;
+  else if (command == L"app-isolation" && (argc == start + 2 ||
+      (argc == start + 3 && std::wstring_view(argv[start + 2]) == L"status"))) {
+    request.operation = PrivateDeviceOperation::kIsolationStatus;
+    argc = start + 2;
+  }
   else if (command == L"desktop-state") {
     request.operation = PrivateDeviceOperation::kPublicShell;
     if (argc == first_argument) request.arguments.push_back(u"@desktop");

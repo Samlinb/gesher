@@ -82,6 +82,16 @@ std::wstring WinPath(const std::string& path) {
   for (wchar_t& c : w) {
     if (c == L'/') c = L'\\';
   }
+  // Private system views have two generation components. Resolve the
+  // drive-less guest path before using extended names for files and staging.
+  if (!w.empty() && w.compare(0, 2, L"\\\\") != 0) {
+    std::wstring full(32768, L'\0');
+    DWORD n = GetFullPathNameW(w.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+    if (n > 3 && n < full.size() && full[1] == L':' && full[2] == L'\\') {
+      full.resize(n);
+      return L"\\\\?\\" + full;
+    }
+  }
   return w;
 }
 
@@ -372,18 +382,29 @@ void Sync() {
   const char* use_windows = getenv("GESHER_WINDOWS_CERTS");
   bool from_windows = use_windows == nullptr || strcmp(use_windows, "0") != 0;
   std::map<std::wstring, std::string> desktop;
+  desktop_resources::Failure failure;
   const auto snapshot = desktop_resources::Snapshot(
-      {L"ROOT.pem", L"CA.pem", L"AuthRoot.pem", L"Disallowed.pem", L"MicrosoftRootSha1.txt"}, &desktop);
+      {L"ROOT.pem", L"CA.pem", L"AuthRoot.pem", L"Disallowed.pem", L"MicrosoftRootSha1.txt"}, &desktop, &failure);
   std::set<Sha1> desktop_microsoft;
-  if (snapshot == desktop_resources::Result::kInvalid ||
-      (snapshot == desktop_resources::Result::kReady &&
-       ((!ReadDesktopStore(desktop[L"Disallowed.pem"], Take::kForDisallowed, &disallowed)) ||
-        !ReadDesktopRootMarks(desktop[L"MicrosoftRootSha1.txt"], &desktop_microsoft) ||
-        (from_windows && (!ReadDesktopStore(desktop[L"ROOT.pem"], Take::kAll, &roots) ||
-                         !ReadDesktopStore(desktop[L"AuthRoot.pem"], Take::kAll, &windows) ||
-                         !ReadDesktopStore(desktop[L"CA.pem"], Take::kSelfSigned, &windows)))))) {
-    fprintf(stderr, "gesher: the desktop certificate publication is unavailable or incomplete\n");
+  if (snapshot == desktop_resources::Result::kInvalid) {
+    fprintf(stderr, "gesher: the desktop certificate publication is unavailable or incomplete "
+                    "(%s, %ls, error %lu)\n", failure.stage, failure.file, failure.error);
     return;
+  }
+  if (snapshot == desktop_resources::Result::kReady) {
+    const auto parse = [&](const wchar_t* name, Take take, std::vector<Der>* result) {
+      if (ReadDesktopStore(desktop[name], take, result)) return true;
+      fprintf(stderr, "gesher: invalid desktop certificate store: %ls\n", name);
+      return false;
+    };
+    if (!ReadDesktopRootMarks(desktop[L"MicrosoftRootSha1.txt"], &desktop_microsoft)) {
+      fprintf(stderr, "gesher: invalid desktop certificate marks: MicrosoftRootSha1.txt\n");
+      return;
+    }
+    if (!parse(L"Disallowed.pem", Take::kForDisallowed, &disallowed) ||
+        (from_windows && (!parse(L"ROOT.pem", Take::kAll, &roots) ||
+                          !parse(L"AuthRoot.pem", Take::kAll, &windows) ||
+                          !parse(L"CA.pem", Take::kSelfSigned, &windows)))) return;
   }
   if (snapshot == desktop_resources::Result::kAbsent)
     for (DWORD location : {CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE}) {

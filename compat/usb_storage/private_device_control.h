@@ -10,7 +10,7 @@
 namespace gesher::usb_storage {
 enum class PrivateDeviceOperation : uint32_t {
   kEnsureDevice = 1, kStatus, kList, kInstall, kLaunch, kUninstall,
-  kClearData, kBackup, kShutdown, kCommand, kPublicShell, kReserveUsbSession, kLogsLocation, kExportLogs,
+  kClearData, kBackup, kShutdown, kCommand, kPublicShell, kReserveUsbSession, kLogsLocation, kExportLogs, kIsolationStatus,
 };
 struct PrivateDevicePresentation {
   std::u16string display;

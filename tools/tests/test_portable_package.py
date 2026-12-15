@@ -80,6 +80,8 @@ class PortablePackageTests(unittest.TestCase):
                          'App/framework/x86_64/boot.art', 'App/gesher-tts.apk', 'App/gesher-stt.apk', 'App/gesher-widgets.apk',
                          'App/webview-auth-extension/manifest.json', 'App/webview-auth-extension/worker.js'):
                 self.assertIn(prefix + name, names)
+            for name in ('core-oj.jar', 'hello.dex', 'framework-res.apk'):
+                self.assertEqual(z.read(prefix + 'App/' + name), (self.build / name).read_bytes())
             self.assertNotIn(prefix + 'App/unshipped-test-fixture.jar', names)
             self.assertNotIn(prefix + 'App/gesher-standalone-retirement.ps1', names)
             self.assertEqual(z.read(prefix + 'Gesher.exe'), (self.build / 'gesher-launch.exe').read_bytes())
@@ -93,6 +95,7 @@ class PortablePackageTests(unittest.TestCase):
         script = isolated / 'package-portable.ps1'
         shutil.copy2(ROOT / 'tools/package/package-portable.ps1', script)
         cases = (
+            ('Source: "example.jar"; DestDir: "{app}"; Flags: overwritereadonly unknown', 'flags'),
             ('Source: "unknown-setup-helper.ps1"; Flags: dontcopy', 'destination'),
             ('Source: "Gesher-standalone-retirement.ps1"; Flags: dontcopy', 'destination'),
             ('Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy ignoreversion', 'destination'),

@@ -300,12 +300,28 @@ public final class SystemServer {
         // (a persistent device's), then the APKs given here.
         List<ApkPackage> committed = persistent ? Installer.loadInstalled() : List.of();
         List<ApkPackage> packages = new ArrayList<>(committed);
-        if (GmsSignatureSpoofing.isEnabled()) {
-            // Deliberately only these addon slots, not arbitrary files in priv-app.
+        ApkPackage privateCore = null;
+        String privateInput = persistent && ProtectedRuntime.enabled()
+                ? System.getenv("GESHER_MICROG_INPUT") : null;
+        if (privateInput != null || (!ProtectedRuntime.enabled() && GmsSignatureSpoofing.isEnabled())) {
+            // Core is first. A missing, conflicting or invalid private core
+            // cannot enable companion slots or signature compatibility.
             for (String name : MicrogAddons.PACKAGES) {
-                File apk = new File(androidRoot, "priv-app/" + name + "/base.apk");
-                if (!apk.isFile()) continue;
-                ApkPackage staged = MicrogAddons.load(apk, name);
+                ApkPackage staged;
+                if (privateInput != null) {
+                    if (!GmsPackageSupport.PACKAGE_GMS.equals(name) && privateCore == null) break;
+                    try {
+                        staged = MicrogAddons.loadPrivate(java.nio.file.Path.of(privateInput), name);
+                        if (staged == null) continue;
+                    } catch (Exception failure) {
+                        log("microg addon " + name + " rejected: " + failure);
+                        continue;
+                    }
+                } else {
+                    File apk = new File(androidRoot, "priv-app/" + name + "/base.apk");
+                    if (!apk.isFile()) continue;
+                    staged = MicrogAddons.load(apk, name);
+                }
                 ApkPackage p = selectStagedAddon(packages, name, staged);
                 if (p == null) {
                     log("microg addon " + name + ": not loaded, the installed " + name
@@ -332,6 +348,8 @@ public final class SystemServer {
                                 + e.getMessage());
                     }
                 }
+                if (privateInput != null && GmsPackageSupport.PACKAGE_GMS.equals(name))
+                    privateCore = p;
                 packages.removeIf(old -> name.equals(old.packageName));
                 packages.add(p);
                 log("microg addon: " + p.describe());
@@ -353,6 +371,28 @@ public final class SystemServer {
             if (!cohostOwner) {
                 preparePackageStorage(committed, packages);
                 archiveLegacyKeyStores(packages);
+            }
+            if (privateCore != null) {
+                if (packages.contains(privateCore)) {
+                    GmsSignatureSpoofing.enablePrivateCore(privateCore);
+                } else {
+                    // Storage recovery filtered the core. Keep committed
+                    // applications ordinary and drop staged companions.
+                    List<ApkPackage> fallback = new ArrayList<>();
+                    for (ApkPackage previous : committed) {
+                        if (!previous.isSystemAddon()) continue;
+                        previous.setSystemAddon(false);
+                        // Only restore an older committed version when its
+                        // replacement passed both recovery checks above.
+                        if (packages.removeIf(p -> p != previous && p.isSystemAddon()
+                                && p.packageName.equals(previous.packageName))) {
+                            fallback.add(previous);
+                        }
+                    }
+                    packages.removeIf(p -> p.isSystemAddon() && !committed.contains(p));
+                    archiveLegacyKeyStores(fallback);
+                    packages.addAll(fallback);
+                }
             }
             identity.accept();
         }
@@ -801,6 +841,13 @@ public final class SystemServer {
         }
         @Override public String publicShell(String packageName) throws Exception {
             if (mInstaller == null) throw new UnsupportedOperationException("Installed device required");
+            if ("@desktop".equals(packageName)) {
+                ApkPackage core = mServices.pm.get(GmsPackageSupport.PACKAGE_GMS);
+                boolean loaded = core != null && core.isSystemAddon() && GmsSignatureSpoofing.isEnabled()
+                        && core.matchesEnabledApplication(0) && !mServices.pm.isRemovalPending(core.packageName);
+                // desktop-state values are base64 encoded ASCII bytes.
+                return DesktopControl.publicState(packageName) + "microg\t" + (loaded ? "MQ==" : "MA==") + "\n";
+            }
             if (packageName != null && packageName.startsWith("@")) return DesktopControl.publicState(packageName);
             synchronized (mInstaller) {
                 ApkPackage pkg = mServices.pm.get(packageName);

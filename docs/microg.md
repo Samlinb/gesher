@@ -64,7 +64,7 @@ The helper verifies the expected manifest package, signed APK contents and
 official signer offline before replacing any supplied slot. It stages files as
 `system/priv-app/<package>/base.apk` under the selected profile and writes
 `microg.enabled`. Startup verifies the fixed slots again before parsing/loading
-their application code; an unexpected or modified APK stops startup. As the
+their application code. In standalone mode an unexpected or modified APK stops startup. As the
 package manager does for a system package, startup then keeps each addon's native
 libraries for its best ABI in `system/priv-app/<package>/lib/<isa>` (its
 `nativeLibraryDir`, with `primaryCpuAbi`), so other processes that load its code,
@@ -76,7 +76,18 @@ does not use that directory: the addon then runs without its native libraries
 (Dynamite modules fail to load) until a later startup prepares them. `-Remove`
 deletes these extracted libraries too.
 
-The normal launcher uses `%LOCALAPPDATA%/Gesher` and enables
+The installed protected runtime reads the marker and the three fixed slots
+as the desktop user on each persistent boot. The service copies only bounded,
+regular, single-link APKs into private staging. The system server verifies the
+copies in fresh private package code directories before activating them.
+It prepares their native libraries there, leaving the system image read-only.
+An invalid staged addon is rejected and logged. Without a verified, selected
+GmsCore the private server leaves the integration off. It ignores desktop
+environment overrides and does not import permission grants from the staging
+directory. While running, Control Center reads the server's actual addon state.
+While stopped it shows the configuration for the next boot.
+
+The standalone launcher uses `%LOCALAPPDATA%/Gesher` and enables
 `GESHER_MICROG_SPOOF=1` when that profile's marker exists. An explicit environment
 value, including `0`, takes precedence. The helper's `-ProfileRoot` and
 `-RuntimeDir` support an isolated test harness; the harness must launch the same

@@ -12,10 +12,11 @@ namespace gesher::usb_storage {
 class DesktopResources {
  public:
   static DWORD Create(HANDLE verified_wts_token, const std::wstring& desktop_profile,
-      const std::wstring& private_data, const std::wstring& runtime, PSID runtime_capability,
+      const std::wstring& private_data, const std::wstring& runtime, PSID private_sid, PSID runtime_capability,
       std::unique_ptr<DesktopResources>* result, const char** startup_stage = nullptr);
   ~DesktopResources();
   const std::wstring& directory() const { return directory_; }
+  bool StageMicrog(const std::wstring& stage) const;
   DWORD RefreshNow(const char** startup_stage = nullptr) { std::lock_guard lock(refresh_mutex_); return Refresh(startup_stage); }
  private:
   DesktopResources() = default;

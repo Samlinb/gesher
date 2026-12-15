@@ -39,7 +39,18 @@ public final class GmsSignatureSpoofing {
 
     private GmsSignatureSpoofing() { }
 
+    private static volatile boolean verifiedPrivateCore;
+
+    static void enablePrivateCore(ApkPackage core) {
+        if (!GmsPackageSupport.PACKAGE_GMS.equals(core.packageName)
+                || !core.isSystemAddon() || !core.hasVerifiedMicrogSigner()) {
+            throw new SecurityException("Unverified private microG core");
+        }
+        verifiedPrivateCore = true;
+    }
+
     public static boolean isEnabled() {
+        if (verifiedPrivateCore) return true;
         String value = System.getenv(ENV_MICROG_SPOOF);
         return "1".equals(value) || "true".equalsIgnoreCase(value);
     }

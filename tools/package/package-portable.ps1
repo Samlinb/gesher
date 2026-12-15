@@ -75,7 +75,9 @@ foreach ($line in [IO.File]::ReadAllLines((Join-Path $packageDir 'gesher.iss')))
     if ($destination.Split('/') -contains '..') { throw 'Installer file destination escapes the runtime.' }
     $flags = @()
     if ($fields.ContainsKey('Flags')) { $flags = @($fields.Flags.Split(' ') | Where-Object { $_ }) }
-    if (@($flags | Where-Object { $_ -notin @('ignoreversion', 'recursesubdirs') }).Count) { throw "Unsupported installer file flags: $($fields.Flags)" }
+    # overwritereadonly applies only to Setup replacing an existing file.
+    # The portable archive always stages a new tree, never an in-place update.
+    if (@($flags | Where-Object { $_ -notin @('ignoreversion', 'recursesubdirs', 'overwritereadonly') }).Count) { throw "Unsupported installer file flags: $($fields.Flags)" }
     $sourceRoot = $packageDir
     $relative = $fields.Source
     if ($relative.StartsWith('{#BuildDir}\', [StringComparison]::Ordinal)) {

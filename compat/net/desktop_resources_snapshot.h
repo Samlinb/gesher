@@ -24,7 +24,10 @@ inline bool Read(const std::wstring& path, size_t limit, std::string* output) {
     DWORD read = 0;
     okay = ReadFile(file, output->data(), static_cast<DWORD>(output->size()), &read, nullptr) && read == output->size();
   }
-  CloseHandle(file); return okay;
+  const DWORD error = GetLastError();
+  CloseHandle(file);
+  if (!okay) SetLastError(error ? error : ERROR_INVALID_DATA);
+  return okay;
 }
 inline bool Generation(std::string_view state) {
   if (state.substr(0, sizeof("ready=true\n") - 1) != "ready=true\n") return false;
@@ -39,8 +42,13 @@ inline bool Generation(std::string_view state) {
 }
 // A sealed service-owned publication is a generation, not independently trusted
 // files. Never combine a new user root set with an older disallowed list.
+struct Failure {
+  const char* stage = "environment";
+  const wchar_t* file = L"GESHER_DESKTOP_RESOURCES";
+  DWORD error = ERROR_INVALID_DATA;
+};
 inline Result Snapshot(std::initializer_list<const wchar_t*> names,
-                       std::map<std::wstring, std::string>* output) {
+                       std::map<std::wstring, std::string>* output, Failure* failure = nullptr) {
   constexpr const wchar_t* variable = L"GESHER_DESKTOP_RESOURCES";
   SetLastError(ERROR_SUCCESS);
   const DWORD capacity = GetEnvironmentVariableW(variable, nullptr, 0);
@@ -59,15 +67,30 @@ inline Result Snapshot(std::initializer_list<const wchar_t*> names,
     std::string before, after;
     std::map<std::wstring, std::string> files;
     size_t bytes = 0;
-    bool okay = Read(root + L"\\state.properties", 1024, &before) && Generation(before);
+    const auto read = [&](const wchar_t* name, size_t limit, std::string* data) {
+      SetLastError(ERROR_SUCCESS);
+      if (Read(root + L"\\" + name, limit, data)) return true;
+      if (failure) *failure = {"read", name, GetLastError()};
+      return false;
+    };
+    bool okay = read(L"state.properties", 1024, &before);
+    if (okay && !Generation(before)) {
+      if (failure) *failure = {"not ready", L"state.properties", ERROR_NOT_READY};
+      okay = false;
+    }
     for (const auto* name : names) {
       if (!okay) break;
       auto& file = files[name];
-      okay = Read(root + L"\\" + name, 16 * 1024 * 1024, &file);
-      bytes += file.size(); okay = okay && bytes <= 32 * 1024 * 1024;
+      okay = read(name, 16 * 1024 * 1024, &file);
+      bytes += file.size();
+      if (bytes > 32 * 1024 * 1024) {
+        if (failure) *failure = {"size", name, ERROR_FILE_TOO_LARGE};
+        okay = false;
+      }
     }
-    if (okay && Read(root + L"\\state.properties", 1024, &after) && before == after) {
-      *output = std::move(files); return Result::kReady;
+    if (okay && read(L"state.properties", 1024, &after)) {
+      if (before == after) { *output = std::move(files); return Result::kReady; }
+      if (failure) *failure = {"generation changed", L"state.properties", ERROR_RETRY};
     }
     Sleep(10);
   }

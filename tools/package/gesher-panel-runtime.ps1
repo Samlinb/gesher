@@ -31,7 +31,16 @@ function Get-DeviceStatus {
 
 # Helper to query microG enabled state
 function Get-MicrogStatus {
+    if ($script:PrivateDesktop -and $null -ne $script:PrivateMicrogLoaded) {
+        if ($script:PrivateMicrogLoaded) { return 'active' }
+        return 'inactive'
+    }
+    # While stopped, show the configuration for the next boot.
     $marker = Join-Path $root 'microg.enabled'
     $gmsApk = Join-Path $root 'system/priv-app/com.google.android.gms/base.apk'
-    return (Test-Path -LiteralPath $marker) -and (Test-Path -LiteralPath $gmsApk)
+    if ((Test-Path -LiteralPath $marker) -and (Test-Path -LiteralPath $gmsApk)) {
+        if ($script:PrivateDesktop) { return 'staged' }
+        return 'active'
+    }
+    return 'inactive'
 }

@@ -97,7 +97,8 @@
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "android.test.mock.jar", "\system\framework")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "android.test.runner.jar", "\system\framework")
 
-// Shared-library declarations from this source checkout.
+// Trusted system policy and shared-library declarations from this checkout.
+#emit EmitRuntimeFile(AddBackslash(SourcePath) + "etc\permissions\privapp-permissions-microg.xml", "\system\etc\permissions")
 #emit EmitRuntimeFile(AddBackslash(SourcePath) + "etc\permissions\org.apache.http.legacy.xml", "\system\etc\permissions")
 #emit EmitRuntimeFile(AddBackslash(SourcePath) + "etc\permissions\com.android.location.provider.xml", "\system\etc\permissions")
 #emit EmitRuntimeFile(AddBackslash(SourcePath) + "etc\permissions\android.test.base.xml", "\system\etc\permissions")

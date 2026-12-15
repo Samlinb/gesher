@@ -8,6 +8,9 @@ import com.gesher.app.NativeLibs;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 
 /** Fixed addon slots; all checks precede manifest parsing and app code loading. */
 public final class MicrogAddons {
@@ -16,6 +19,26 @@ public final class MicrogAddons {
             GmsSignatureSpoofing.PACKAGE_GSF);
 
     private MicrogAddons() { }
+
+    // After Installer.loadInstalled has retired unreferenced generations, use
+    // a fresh private code directory. Never parse a desktop path or write into
+    // the immutable system view. The broker still pins the full APK manifest.
+    static ApkPackage loadPrivate(Path input, String name) throws Exception {
+        if (!PACKAGES.contains(name)) throw new IllegalArgumentException("Invalid addon slot");
+        Path source = input.resolve(name + ".apk");
+        if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return null;
+        Path code = Installer.createAddonCode(name);
+        Path base = code.resolve("base.apk");
+        try {
+            Files.move(source, base);
+            ApkPackage staged = load(base.toFile(), name);
+            ProtectedRuntime.verify(staged);
+            return staged;
+        } catch (Exception failure) {
+            PackageRemovalStorage.deleteNoFollow(code);
+            throw failure;
+        }
+    }
 
     static ApkPackage load(File apk, String expectedPackage) throws Exception {
         if (!GmsSignatureSpoofing.verifyAddonApk(expectedPackage, apk.getPath())) {

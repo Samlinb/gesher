@@ -45,6 +45,7 @@ inline bool Valid(PrivateDeviceOperation op, size_t count) {
     case PrivateDeviceOperation::kShutdown: return count == 0;
     case PrivateDeviceOperation::kReserveUsbSession:
     case PrivateDeviceOperation::kLogsLocation: return count == 0;
+    case PrivateDeviceOperation::kIsolationStatus:
     case PrivateDeviceOperation::kExportLogs: return count == 1;
     case PrivateDeviceOperation::kPublicShell: return count <= 1;
     case PrivateDeviceOperation::kInstall: return count >= 1 && count <= 128;

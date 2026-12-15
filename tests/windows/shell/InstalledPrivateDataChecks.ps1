@@ -7,6 +7,23 @@ $ErrorActionPreference = 'Stop'
 $app = $RuntimeDirectory
 $null = New-Item -ItemType Directory -Force $EvidenceDirectory
 $package = 'com.gesher.lifecycle'
+# The clean installed profile has one active view. Check the real lowbox
+# writer's output, including files beyond MAX_PATH.
+$views = [IO.Directory]::GetDirectories((Join-Path $script:PrivateRealm 'system-views'), 'system-*')
+if ($views.Count -ne 1) { throw 'Expected one installed private system view' }
+if (-not [IO.File]::Exists($views[0] + '\etc\permissions\privapp-permissions-microg.xml')) {
+    throw 'The protected system view is missing the microG permission policy'
+}
+$security = $views[0] + '\etc\security'
+$manifest = [IO.File]::ReadAllLines($security + '\.gesher-trust-state\.gesher-cacerts')
+if (-not $manifest.Count) { throw 'The protected Android trust store is empty' }
+foreach ($row in $manifest) {
+    if ($row -cnotmatch '^([0-9a-f]{8}\.[0-9]+) ([0-9a-f]{64})$' -or
+        -not [IO.File]::Exists($security + '\cacerts\' + $Matches[1])) {
+        throw 'Missing or invalid certificate in protected Android trust store'
+    }
+}
+Write-Host "PASS  protected system view has $($manifest.Count) certificates"
 # Emulate an upgraded/partially published desktop cache without modifying the
 # installed package or the sealed private data. Exercise the real service,
 # native start command and Java public-shell helper, then the panel's reader.
@@ -114,8 +131,28 @@ function Check-Backup([string] $Label) {
 Check-Backup before-restart
 Invoke-InstalledGesher shutdown | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Could not stop the private realm for persistence qualification' }
-Invoke-InstalledGesher start | Out-Host
-if ($LASTEXITCODE -ne 0) { throw 'Could not restart the private realm' }
+# In this disposable runner's empty addon slot, a marker alone must not
+# enable the addon. Require evidence that the actual server verified the copy.
+$markerPath = Join-Path $env:LOCALAPPDATA 'Gesher\microg.enabled'
+$slot = Join-Path $env:LOCALAPPDATA 'Gesher\system\priv-app\com.google.android.gms\base.apk'
+if ((Test-Path $markerPath) -or (Test-Path $slot)) { throw 'Expected a clean addon profile' }
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($slot))
+try {
+    [IO.File]::WriteAllText($slot, 'not an APK')
+    [IO.File]::WriteAllText($markerPath, "official-microg-v1`r`n")
+    Invoke-InstalledGesher start | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restart the private realm' }
+    $state = & "$app/gesher-app.exe" desktop-state | Out-String
+    if ($LASTEXITCODE -ne 0 -or $state -cnotmatch "(?m)^microg`tMA==\r?$") {
+        throw 'Private desktop did not report the rejected addon as inactive'
+    }
+    $serverLog = Get-Content -Raw -LiteralPath (Join-Path $script:PrivateRealm 'logs/system_server.log')
+    if ($serverLog -notmatch 'microg addon com\.google\.android\.gms rejected: .*Untrusted microG addon') {
+        throw 'The protected server did not exercise the official signer gate'
+    }
+} finally {
+    Remove-Item -LiteralPath $markerPath, $slot -Force -ErrorAction SilentlyContinue
+}
 Check-Backup after-restart
 Invoke-InstalledGesher clear-data $package | Out-Host
 if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $file)) { throw 'Private clear-data failed to remove application data' }

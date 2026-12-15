@@ -21,7 +21,7 @@ namespace {
 struct Handle { HANDLE value; ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); } };
 struct Local { void* value; ~Local() { if (value) LocalFree(value); } };
 struct Store { HCERTSTORE value; ~Store() { if (value) CertCloseStore(value, 0); } };
-DWORD ReadFixed(const std::wstring& path, std::string* output) {
+DWORD OpenFixed(const std::wstring& path, DWORD limit, Handle* source, DWORD* size) {
   if (path.size() < 4 || path[1] != L':' || path[2] != L'\\') return ERROR_INVALID_NAME;
   std::vector<HANDLE> parents;
   struct Close { std::vector<HANDLE>& handles; ~Close() { for (HANDLE handle : handles) CloseHandle(handle); } } close{parents};
@@ -35,16 +35,25 @@ DWORD ReadFixed(const std::wstring& path, std::string* output) {
     Handle own{pin}; BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(pin, &info)) return GetLastError();
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == file ||
-        (file && (info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow > 65536))) return ERROR_ACCESS_DENIED;
+        (file && (info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow > limit))) return ERROR_ACCESS_DENIED;
     if (file) {
-      output->resize(info.nFileSizeLow); DWORD read = 0;
-      if (!ReadFile(pin, output->data(), info.nFileSizeLow, &read, nullptr)) return GetLastError();
-      return read == info.nFileSizeLow && output->find('\0') == output->npos ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+      *size = info.nFileSizeLow;
+      source->value = pin;
+      own.value = nullptr;
+      return ERROR_SUCCESS;
     }
     parents.push_back(pin); own.value = nullptr;
     end = path.find(L'\\', end + (end == 3 ? 0 : 1));
     if (end == path.npos) end = path.size();
   }
+}
+DWORD ReadFixed(const std::wstring& path, std::string* output) {
+  Handle source{}; DWORD size = 0, read = 0;
+  const DWORD status = OpenFixed(path, 65536, &source, &size);
+  if (status != ERROR_SUCCESS) return status;
+  output->resize(size);
+  if (!ReadFile(source.value, output->data(), size, &read, nullptr)) return GetLastError();
+  return read == size && output->find('\0') == output->npos ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 std::string FixedProperties(const std::string& input, std::initializer_list<std::string_view> keys) {
   std::string output;
@@ -156,6 +165,47 @@ DWORD Certificates(const std::wstring& sid, const wchar_t* name, std::string* ou
   return ERROR_SUCCESS;
 }
 }
+// Only the desktop token opens desktop inputs. The server receives private
+// copies, never a path back to a desktop-owned APK or an additional grant.
+bool DesktopResources::StageMicrog(const std::wstring& stage) const {
+  constexpr const wchar_t* slots[] = {L"com.google.android.gms", L"com.android.vending", L"com.google.android.gsf"};
+  struct Input { Handle file{}; DWORD size = 0; };
+  Input inputs[std::size(slots)];
+  for (const auto* slot : slots) {
+    if (!DeleteFileW((stage + L"\\" + slot + L".apk").c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+      return false;
+  }
+  {
+    if (!ImpersonateLoggedOnUser(token_)) return false;
+    struct Revert { ~Revert() { if (!RevertToSelf()) std::abort(); } } revert;
+    std::string marker;
+    if (ReadFixed(desktop_profile_ + L"\\microg.enabled", &marker) != ERROR_SUCCESS ||
+        (marker != "official-microg-v1\r\n" && marker != "official-microg-v1\n" && marker != "official-microg-v1"))
+      return false;
+    for (size_t i = 0; i < std::size(slots); ++i) {
+      const auto path = desktop_profile_ + L"\\system\\priv-app\\" + slots[i] + L"\\base.apk";
+      const auto status = OpenFixed(path, 256 * 1024 * 1024, &inputs[i].file, &inputs[i].size);
+      if (i && (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)) continue;
+      if (status != ERROR_SUCCESS || !inputs[i].size) return false;
+    }
+  }
+  std::array<char, 65536> buffer;
+  for (size_t i = 0; i < std::size(slots); ++i) {
+    if (!inputs[i].size) continue;
+    Handle out{CreateFileW((stage + L"\\" + slots[i] + L".apk").c_str(), GENERIC_WRITE, 0,
+        nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+    if (out.value == INVALID_HANDLE_VALUE) return false;
+    while (inputs[i].size) {
+      const auto count = std::min<DWORD>(inputs[i].size, static_cast<DWORD>(buffer.size()));
+      DWORD read = 0, written = 0;
+      if (!ReadFile(inputs[i].file.value, buffer.data(), count, &read, nullptr) || read != count ||
+          !WriteFile(out.value, buffer.data(), count, &written, nullptr) || written != count) return false;
+      inputs[i].size -= count;
+    }
+  }
+  return true;
+}
+
 DesktopResources::~DesktopResources() {
   if (stop_) SetEvent(stop_);
   if (worker_.joinable()) worker_.join();
@@ -302,11 +352,11 @@ DWORD DesktopResources::Refresh(const char** startup_stage) {
   return Write(L"state.properties", "ready=true\ngeneration=" + generation + "\n");
 }
 DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_profile,
-    const std::wstring& data, const std::wstring& runtime, PSID capability,
+    const std::wstring& data, const std::wstring& runtime, PSID private_sid, PSID capability,
     std::unique_ptr<DesktopResources>* result, const char** startup_stage) try {
   const auto stage = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
   stage("data.desktop-resources.arguments");
-  if (!desktop || !capability || !IsValidSid(capability) || !result || *result || data.size() < 3 ||
+  if (!desktop || !private_sid || !IsValidSid(private_sid) || !capability || !IsValidSid(capability) || !result || *result || data.size() < 3 ||
       data[1] != L':' || data[2] != L'\\' || data.find_first_of(L"/*?\"") != data.npos) return ERROR_INVALID_PARAMETER;
   auto value = std::unique_ptr<DesktopResources>(new DesktopResources);
   alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
@@ -368,8 +418,12 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
   }
   stage("data.desktop-resources.capability-sid");
   const auto cap = Sid(capability);
-  if (cap.empty()) return ERROR_INVALID_SID;
-  const auto policy = L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;" + cap + L")";
+  const auto reader = Sid(private_sid);
+  if (cap.empty() || reader.empty()) return ERROR_INVALID_SID;
+  // The private account and its AppContainer capability both need read
+  // access. Keep publication SYSTEM-only, including inherited file ACLs.
+  const auto policy = L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;" + reader +
+      L")(A;OICI;0x1200a9;;;" + cap + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   stage("data.desktop-resources.security-descriptor");
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(policy.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return GetLastError();

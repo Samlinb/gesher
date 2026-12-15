@@ -3068,6 +3068,8 @@ jobs:
             foreach ($record in $cohostProcesses) {
               if ($record.Process.HasExited) { throw "The retained standalone $($record.Role) exited before Setup" }
             }
+            # Earlier installs may leave ART classpath files read-only.
+            (Get-Item -LiteralPath (Join-Path $app 'core-oj.jar')).IsReadOnly = $true
             $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
             $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru

@@ -8,6 +8,32 @@ $function = $ast.Find({ param($node) $node -is [System.Management.Automation.Lan
 $profile = Join-Path ([IO.Path]::GetTempPath()) ('gesher-defaults-test-' + [guid]::NewGuid())
 try {
     Initialize-MicrogDefaults $profile
+    # Exercise the panel's real state reader with isolated desktop replies.
+    & {
+        $root = $profile
+        $here = Join-Path $repoRoot 'tools/package'
+        . (Join-Path $here 'gesher-panel-private-desktop.ps1')
+        . (Join-Path $here 'gesher-panel-runtime.ps1')
+        $script:PrivateDesktop = $true
+        $script:DesktopCache = Join-Path $root 'desktop'
+        $script:PanelRequestsDir = Join-Path $script:DesktopCache 'requests'
+        $base = Join-Path $root 'system/priv-app/com.google.android.gms/base.apk'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($base))
+        [IO.File]::WriteAllText($base, 'fixture')
+        [IO.File]::WriteAllText((Join-Path $root 'microg.enabled'), 'official-microg-v1')
+        function Get-PrivateDeviceStatus { return $deviceStatus }
+        function Invoke-PrivateDesktopCommand { return $reply }
+        function Write-PanelLog($text) { throw $text }
+        $deviceStatus = 'ready'
+        foreach ($case in @(@("microg`tMA==", 'inactive'), @("microg`tMQ==", 'active'), @('', 'inactive'))) {
+            $reply = $case[0]
+            Sync-PrivateDesktopState
+            if ((Get-MicrogStatus) -cne $case[1]) { throw "Incorrect private addon state for '$reply'" }
+        }
+        $deviceStatus = 'stopped'
+        Sync-PrivateDesktopState
+        if ((Get-MicrogStatus) -cne 'staged') { throw 'Stopped device reported a running addon' }
+    }
     # Check-in and Cloud Messaging remain microG's own opt-in settings.
     $prefsDir = Join-Path $profile 'data/data/com.google.android.gms/shared_prefs'
     if (Test-Path -LiteralPath $prefsDir) { throw 'microG preferences must not be written by setup' }
@@ -34,6 +60,6 @@ try {
 } finally {
     # This path is created exclusively for this test beneath the temp directory.
     $full = [IO.Path]::GetFullPath($profile)
-    if ((Split-Path $full) -ne [IO.Path]::GetTempPath().TrimEnd('\')) { throw 'Unexpected test cleanup path' }
+    if ((Split-Path $full) -ne [IO.Path]::GetTempPath().TrimEnd('\', '/')) { throw 'Unexpected test cleanup path' }
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
 }

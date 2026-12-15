@@ -79,29 +79,31 @@ Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignore
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\manifest.json"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\worker.js"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
-Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion
+; Earlier runtimes marked these packaged code files read-only. Replace them
+; on upgrade without offering to keep incompatible versions of individual JARs.
+Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "{#BuildDir}\icudt*l.dat"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\hello.dex"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\framework-res.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\hello.dex"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
+Source: "{#BuildDir}\framework-res.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "{#BuildDir}\build.prop"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; The org.apache.http.legacy shared library (not on the boot class path), and
 ; its declaration: gesher-app.ps1 installs both under $ANDROID_ROOT.
-Source: "{#BuildDir}\org.apache.http.legacy.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\org.apache.http.legacy.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "etc\permissions\org.apache.http.legacy.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
-Source: "{#BuildDir}\com.android.location.provider.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\com.android.location.provider.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "etc\permissions\com.android.location.provider.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
 ; Android's android.test.base, android.test.mock and android.test.runner shared
 ; libraries (frameworks/base/test-*; JUnit 3 under the CPL, JUNIT-CPL-NOTICES.txt),
 ; with their declarations: gesher-app.ps1 installs them under $ANDROID_ROOT.
-Source: "{#BuildDir}\android.test.base.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\android.test.base.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "etc\permissions\android.test.base.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
-Source: "{#BuildDir}\android.test.mock.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\android.test.mock.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "etc\permissions\android.test.mock.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
-Source: "{#BuildDir}\android.test.runner.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\android.test.runner.jar"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 Source: "etc\permissions\android.test.runner.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
 Source: "licenses\JUNIT-CPL-NOTICES.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "etc\permissions\privapp-permissions-microg.xml"; DestDir: "{app}\etc\permissions"; Flags: ignoreversion
@@ -124,15 +126,15 @@ Source: "{#BuildDir}\dex2oat.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\profman.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; oatdump independently inspects this runtime's oat/vdex/app images (ADR 0065).
 Source: "{#BuildDir}\oatdump.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\lifecycle.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\lifecycle.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; Gesher Camera (ADR 0051): ACTION_IMAGE_CAPTURE's app, installed by the Gesher device when the PC has a camera.
-Source: "{#BuildDir}\gesher-camera.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-camera.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; Gesher Text-to-speech (docs/tts.md): the TextToSpeechService engine, installed by the Gesher device when Windows has voices.
-Source: "{#BuildDir}\gesher-tts.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-tts.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; Gesher Speech Recognition (docs/speech-recognition.md): the RecognitionService, installed by the Gesher device when Windows has speech recognizers.
-Source: "{#BuildDir}\gesher-stt.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-stt.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; Gesher Widgets (docs/app-widgets.md): the device's App Widget host, installed by the Gesher device at every start.
-Source: "{#BuildDir}\gesher-widgets.apk"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-widgets.apk"; DestDir: "{app}"; Flags: ignoreversion overwritereadonly
 ; The boot image (docs/boot-image.md): the boot class path's classes, verified
 ; and linked by dex2oat, which dalvikvm maps instead of loading them one by one.
 Source: "{#BuildDir}\framework\x86_64\*"; DestDir: "{app}\framework\x86_64"; Flags: ignoreversion
