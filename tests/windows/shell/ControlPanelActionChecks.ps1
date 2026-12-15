@@ -374,18 +374,21 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     [void](Start-PanelAction 'Uninstall' @{ Package = 'fixture.package'; Label = 'Literal {1} label' }); Drain-Action
     Assert-Action ($script:Messages[0].Message -ceq (Get-GesherText 'cp_uninstall_failed' @('Literal {1} label'))) 'Uninstall failure lost its literal label'
 
-    $store = Join-Path $here 'AuroraStore-4.8.4.apk'
+    $store = Join-Path $here 'AuroraStore-4.8.5.apk'
+    [IO.File]::WriteAllText((Join-Path $here 'AuroraStore-4.8.4.apk'), 'previous release')
     foreach ($fail in $true, $false) {
         Reset-Action
         $script:Fixture.DownloadFails = $fail; Save-ActionFixture
         [void](Start-PanelAction 'Store' @{}); Drain-Action
         $calls = Read-ActionCalls
         Assert-Action ($calls[0].Parts[0] -eq 'download' -and $calls[0].Timeout -eq 120) 'Store download was not bounded'
+        Assert-Action ($calls[0].Parts[1] -ceq 'https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.5.apk') 'Store download used the wrong release'
         Assert-Action (-not (Test-Path -LiteralPath $calls[0].Output)) 'Partial download was retained'
         if ($fail) {
             Assert-Action ($calls.Count -eq 1 -and -not (Test-Path -LiteralPath $store) -and $script:Messages.Count -eq 1) 'Failed download was published or installed'
         } else {
             Assert-Action ($calls.Count -eq 2 -and [IO.File]::ReadAllText($store) -eq 'complete fixture download') 'Completed store download was not published then installed'
+            Assert-Action ($calls[1].Parts[0] -eq 'install' -and $calls[1].Parts[1] -eq $store) 'Store install used the wrong cached APK'
         }
     }
     Reset-Action

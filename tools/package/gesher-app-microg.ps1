@@ -59,12 +59,12 @@ function Install-AuroraStore {
             $StoreApk
         } else {
             New-Item -ItemType Directory -Path $downloadRoot -Force | Out-Null
-            $tmp = Join-Path $downloadRoot "AuroraStore-4.8.4.apk"
+            $tmp = Join-Path $downloadRoot "AuroraStore-4.8.5.apk"
             if (-not (Test-Path $tmp)) {
                 Write-Host "Downloading Aurora Store..."
                 $partial = "$tmp.partial"
                 try {
-                    Invoke-WebRequest -Uri "https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.4.apk" -OutFile $partial -UseBasicParsing
+                    Invoke-WebRequest -Uri "https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.5.apk" -OutFile $partial -UseBasicParsing
                     Move-Item -LiteralPath $partial -Destination $tmp -Force
                 } finally {
                     if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
