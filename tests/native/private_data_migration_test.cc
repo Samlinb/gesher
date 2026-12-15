@@ -176,6 +176,58 @@ int wmain() try {
   Check(RemoveDirectoryW(junc_target.c_str()), "remove junction target");
   Check(RemoveDirectoryW(junc_base.c_str()), "remove junction base");
 
+  // Desktop-to-private package migration authorizes the source as the desktop
+  // user, who is deliberately not allowed into the private parent of the package
+  // directory. Reproduce the two distinct identities without privileges: the
+  // service is this process, the desktop user is the same account with its
+  // logon-session group deny-only, and only that group may enter the realm.
+  primitive_phase = "source authorization below a private parent";
+  {
+    DWORD size = 0; GetTokenInformation(token.value, TokenLogonSid, nullptr, 0, &size);
+    Check(GetLastError() == ERROR_INSUFFICIENT_BUFFER && size != 0, "logon group size");
+    std::vector<BYTE> logon(size); Check(GetTokenInformation(token.value, TokenLogonSid, logon.data(), size, &size), "logon group");
+    auto* groups = reinterpret_cast<TOKEN_GROUPS*>(logon.data()); Check(groups->GroupCount == 1, "one logon group");
+    const auto service = SidText(groups->Groups[0].Sid);
+    const auto user_sid = User(token.value);
+    const auto desktop = SidText(reinterpret_cast<const TOKEN_USER*>(user_sid.data())->User.Sid);
+    HANDLE raw_full = nullptr; Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &raw_full), "full token"); Handle full(raw_full);
+    SID_AND_ATTRIBUTES disable{groups->Groups[0].Sid, 0}; HANDLE raw_desktop = nullptr;
+    Check(CreateRestrictedToken(full.value, 0, 1, &disable, 0, nullptr, 0, nullptr, &raw_desktop), "desktop-like token"); Handle desktop_token(raw_desktop);
+    const auto make = [](const std::wstring& path, const std::wstring& sddl) {
+      Local descriptor; Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+          reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr), "protected descriptor");
+      SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor.value, FALSE};
+      Check(CreateDirectoryW(path.c_str(), &attributes), "protected directory");
+    };
+    const auto realm = base + L"-realm", readable_leaf = realm + L"\\package", denied_leaf = realm + L"\\denied", other_leaf = realm + L"\\other";
+    const auto private_only = L"D:P(A;OICI;FA;;;" + service + L")";
+    const auto desktop_grant = L"D:P(A;OICI;FA;;;" + service + L")(A;OICI;FR;;;" + desktop + L")";
+    make(realm, private_only); make(readable_leaf, desktop_grant); make(denied_leaf, private_only); make(other_leaf, desktop_grant);
+    const auto source_access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE;
+    const auto fails = [](const auto& call, DWORD code) { try { call(); } catch (const Failure& failure) { return failure.code == code; } return false; };
+    const auto reverted = [] { HANDLE impersonation = nullptr; const bool open = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &impersonation) != 0; if (open) CloseHandle(impersonation); return !open; };
+    {
+      Chain pinned(readable_leaf, source_access);
+      // The default chain check, unchanged, cannot pass: the desktop identity may not enter the realm.
+      Check(fails([&] { AuthorizeSource(pinned, readable_leaf, desktop_token.value, false); }, ERROR_ACCESS_DENIED) && reverted(), "desktop identity cannot traverse the private parent");
+      // The package directory itself, relative to the pinned parent, is authorized.
+      AuthorizeSource(pinned, readable_leaf, desktop_token.value, true); Check(reverted(), "impersonation reverted");
+      AuthorizeSource(pinned, readable_leaf, token.value, true);
+      // Wrong object: the same name under the pinned parent must be the pinned directory.
+      Chain other(other_leaf, source_access); pinned.pins.back() = std::move(other.pins.back());
+      Check(fails([&] { AuthorizeSource(pinned, readable_leaf, desktop_token.value, true); }, ERROR_NOT_SAME_OBJECT) && reverted(), "substituted source object refused");
+    }
+    {
+      Chain pinned(denied_leaf, source_access);
+      // Relaxing the traversal proof must not relax the read proof.
+      Check(fails([&] { AuthorizeSource(pinned, denied_leaf, desktop_token.value, true); }, ERROR_ACCESS_DENIED) && reverted(), "unreadable source directory refused");
+      AuthorizeSource(pinned, denied_leaf, token.value, true);
+    }
+    for (const auto* path : {&readable_leaf, &denied_leaf, &other_leaf}) Check(RemoveDirectoryW(path->c_str()), "remove realm leaf");
+    Check(RemoveDirectoryW(realm.c_str()), "remove realm");
+    std::puts("source authorization below a private parent passed: leaf read proven, traversal not required, wrong object and unreadable leaf refused");
+  }
+
   std::puts("private data primitives passed: real DPAPI purposes/tamper, exclusive read denial, ADS snapshot, scrubbed metadata-handle retirement"); return 0;
 }
 

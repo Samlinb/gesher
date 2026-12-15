@@ -242,6 +242,7 @@ $serverId = [int]$Matches[1]
 $initial = $null
 $overridden = $null
 $restored = $null
+$cleared = $null
 $needsRestore = $false
 try {
     Wait-Command (Start-InstalledCommand initial-status "app-isolation $package") isolated
@@ -257,9 +258,20 @@ try {
     $needsRestore = $false
     if (-not [GesherInstalledIsolation]::Exited($overridden.App, 30000)) { throw 'The prior unisolated process was not retired.' }
     $restored = Start-AppAndCheckToken restored-launch $true
+    # clear-data replaces both roots of this installation. A pre-refresh
+    # published-ID check would reject them and prevent admission on next boot.
+    $clear = Start-InstalledCommand clear-after-transition "clear-data $package"
+    try {
+        if (-not $clear.Process.WaitForExit(60000) -or $clear.Process.ExitCode -ne 0) {
+            Save-IsolationStage $clear
+            throw "Could not clear the restored installation. See $($clear.Log)"
+        }
+    } finally { $clear.Process.Dispose() }
+    if (-not [GesherInstalledIsolation]::Exited($restored.App, 30000)) { throw 'Clear left the restored app running.' }
+    $cleared = Start-AppAndCheckToken cleared-launch $true
     'PASS  installer: isolated app token, native warning cancel and accept, explicit override, and restored AppContainer token'
 } finally {
-    foreach ($run in @($initial, $overridden, $restored)) {
+    foreach ($run in @($initial, $overridden, $restored, $cleared)) {
         if ($run -and -not $run.Process.HasExited) {
             if (-not [GesherInstalledIsolation]::Exited($run.App, 0)) {
                 $null = [GesherInstalledIsolation]::PostMessage($run.Window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)

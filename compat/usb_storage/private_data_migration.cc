@@ -443,6 +443,29 @@ namespace {
 HANDLE SourceCrypto(const PrivateDataMigration& value) { return value.crypto_source_token ? value.crypto_source_token : value.desktop_token; }
 HANDLE TargetCrypto(const PrivateDataMigration& value) { return value.crypto_target_token ? value.crypto_target_token : value.private_token; }
 HANDLE SourceAuthorization(const PrivateDataMigration& value) { return value.source_authorization_token ? value.source_authorization_token : value.desktop_token; }
+// The identity behind token must be able to read this exact source directory,
+// not merely be the user who asked for the migration. By default it must also
+// reach the directory through every ancestor from the drive root. A directory
+// under the sealed private realm (parent_private) sits below a parent that only
+// the service may open, so a desktop identity can never traverse to it. It is
+// then proven on the directory itself, opened by name relative to the parent
+// handle this service already pins, and the result must be the same object.
+void AuthorizeSource(const Chain& source, const std::wstring& path, HANDLE token, bool parent_private) {
+  Win(ImpersonateLoggedOnUser(token));
+  try {
+    if (parent_private) {
+      const size_t slash = path.rfind(L'\\');
+      Need(source.pins.size() >= 2 && slash != path.npos && slash + 1 < path.size(), ERROR_INVALID_NAME);
+      Handle readable(Open(source.pins[source.pins.size() - 2].value, std::wstring_view(path).substr(slash + 1),
+          GENERIC_READ, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
+      Info(readable.value, true); Need(Same(Id(readable.value), Id(source.get())), ERROR_NOT_SAME_OBJECT);
+    } else {
+      Chain readable(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+      Need(Same(Id(readable.get()), Id(source.get())), ERROR_NOT_SAME_OBJECT);
+    }
+  } catch (...) { if (!RevertToSelf()) std::abort(); throw; }
+  if (!RevertToSelf()) std::abort();
+}
 void ClearReadOnly(HANDLE file) {
   FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)));
   if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) {
@@ -681,10 +704,7 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   Need(migration.elevated_consent, ERROR_ELEVATION_REQUIRED);
   mark("data.private-migration.source-authorization");
   if (fresh) {
-    Win(ImpersonateLoggedOnUser(SourceAuthorization(migration)));
-    try { Chain readable(source_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE); Need(Same(Id(readable.get()), Id(source->get())), ERROR_NOT_SAME_OBJECT); }
-    catch (...) { if (!RevertToSelf()) std::abort(); throw; }
-    if (!RevertToSelf()) std::abort();
+    AuthorizeSource(*source, source_path, SourceAuthorization(migration), migration.source_parent_private);
     try { Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES, FILE_OPEN, true)); throw Failure{ERROR_ALREADY_EXISTS}; }
     catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
   }
@@ -902,7 +922,12 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try 
       migration.journal_directory = spec.journal_directory; migration.private_token = spec.private_token; migration.desktop_token = spec.desktop_token;
       migration.crypto_source_token = state.desktop ? spec.desktop_token : spec.private_token;
       migration.crypto_target_token = spec.to_desktop ? spec.desktop_token : spec.private_token;
-      migration.source_authorization_token = state.desktop && !(state.empty & (1u << i)) ? spec.desktop_token : spec.private_token;
+      // Desktop-owned data is authorized as the desktop user, who is deliberately
+      // not allowed into the private parent verified above: prove access to the
+      // package directory itself, not to the path that leads to it.
+      const bool desktop_source = state.desktop && !(state.empty & (1u << i));
+      migration.source_authorization_token = desktop_source ? spec.desktop_token : spec.private_token;
+      migration.source_parent_private = desktop_source;
       migration.system_server_sid = spec.system_server_sid; migration.elevated_consent = true; migration.stop_legacy = spec.stop_installation;
       migration.diagnostic_stage = spec.diagnostic_stage;
       const DWORD status = MigratePrivateData(migration); Need(status == ERROR_SUCCESS, status);
@@ -942,9 +967,10 @@ DWORD CommitPrivatePackageTransition(const PrivatePackageTransition& spec) try {
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 
-DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition& spec) try {
+DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition& spec, bool& deferred) try {
   PackageTransaction transaction(spec, false); auto& state = transaction.state;
-  Need(!state.pending, ERROR_BUSY);
+  deferred = state.pending != 0;
+  if (deferred) return ERROR_SUCCESS;
   if (!transaction.exists || !state.generation) return ERROR_SUCCESS;
   Need(bool(spec.stop_installation), ERROR_INVALID_PARAMETER);
   const DWORD stopped = spec.stop_installation(); Need(stopped == ERROR_SUCCESS, stopped);

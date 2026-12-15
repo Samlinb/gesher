@@ -19,6 +19,12 @@ struct PrivateDataMigration {
   // ACLs ALWAYS use private_token, even when output DPAPI belongs to desktop.
   HANDLE crypto_source_token = nullptr, crypto_target_token = nullptr;
   HANDLE source_authorization_token = nullptr;
+  // The source directory sits below a parent only this service may open (the
+  // sealed private realm), which the caller already verified. The source
+  // authorization identity then has to prove read access to the source directory
+  // itself, opened relative to the service's pinned parent, instead of traversing
+  // every ancestor from the drive root. Default false: the full ancestor chain.
+  bool source_parent_private = false;
   bool elevated_consent = false;
   PSID system_server_sid = nullptr; // Exact authenticated per-realm profile SID.
   // Stops exact old-runtime jobs and retains their native launch fence until
@@ -68,5 +74,6 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition&);
 DWORD CommitPrivatePackageTransition(const PrivatePackageTransition&);
 // Trusted native maintenance ONLY, while the exact installation is stopped and
 // its durable native revoke fence is held; rebase roots replaced by clear-data.
-DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition&);
+// A pending isolation journal defers admission. Do not refresh its identities.
+DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition&, bool& deferred);
 }  // namespace gesher::usb_storage
