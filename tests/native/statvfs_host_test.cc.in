@@ -191,17 +191,30 @@ static HANDLE HandleFromFd(int fd) {
 }
 
 #if STATVFS_HAS_ROOTED_STORAGE
-// The ordinary host fixture has no AppContainer storage broker. Keep the
-// protected operations fail-closed if a regression dispatches to them.
-static int QueryFilesystemCapacity(HANDLE, rooted_storage_wire::Filesystem*) { std::abort(); }
+// In a protected process a held disk object can identify its volume even
+// when the process cannot list the root of that volume.
+static bool protected_process;
+static int capacity_error;
+static int QueryFilesystemCapacity(HANDLE h, rooted_storage_wire::Filesystem* out) {
+  if (!protected_process) std::abort();
+  if (capacity_error) return capacity_error;
+  const auto& v = volumes.at(handles.at(h).entry->root);
+  *out = {v.avail, v.total, v.free};
+  return 0;
+}
 namespace storage_root {
 struct Selection {
   explicit operator bool() const { return false; }
 };
-static bool HasBroker() { return false; }
+static bool HasBroker() { return protected_process; }
 static Selection Lookup(const std::wstring&) { return {}; }
 static std::wstring DescriptorPath(HANDLE) { return {}; }
-static int StatAndroidData(rooted_storage_wire::Filesystem*) { std::abort(); }
+static int StatAndroidData(rooted_storage_wire::Filesystem* out) {
+  if (!protected_process) std::abort();
+  const auto& v = volumes.at(L"\\\\?\\C:\\");
+  *out = {v.avail, v.total, v.free};
+  return 0;
+}
 static int Open(const Selection&, uint32_t, HANDLE*) { std::abort(); }
 }  // namespace storage_root
 #endif
@@ -443,6 +456,41 @@ static void errors(const Route& route) {
     }
   }
 }
+static void protected_storage(const Route& route) {
+#if STATVFS_HAS_ROOTED_STORAGE
+  reset();
+  gesher::protected_process = true;
+  const std::wstring c = L"\\\\?\\C:\\", d = L"\\\\?\\D:\\";
+  add_entry(L"C:\\profile\\data", c + L"profile\\data", c, true);
+  add_entry(L"C:\\profile\\data\\cache", c + L"profile\\data\\cache", c, true);
+  disk_error = ERROR_ACCESS_DENIED;
+  HostStats out{};
+  check("literal /data retains its broker route",
+        path_call(route, "/data", &out) == 0 && matches(out, c) && opened_paths.empty());
+  check("configured Android data directory does not require drive-root listing",
+        path_call(route, "/profile/data", &out) == 0 && matches(out, c));
+  final_error = ERROR_ACCESS_DENIED;
+  check("private cache does not require a visible DOS name",
+        path_call(route, "/profile/data/cache", &out) == 0 && matches(out, c));
+  check("a junction still reports its target volume rather than Android data",
+        path_call(route, "junction", &out) == 0 && matches(out, d));
+  volumes.at(c).avail = 0;
+  check("a real zero caller quota is not replaced with total free space",
+        fd_call(route, 8, &out) == 0 && matches(out, c) && out.f_bavail == 0 && out.f_bfree > 0);
+  gesher::capacity_error = EIO;
+  check("failed handle query propagates the error",
+        path_call(route, "/profile/data", &out) == -1 && errno == EIO);
+  gesher::capacity_error = 0;
+  open_errors[L"C:\\profile\\data"] = ERROR_ACCESS_DENIED;
+  check("denied open never obtains capacity from a different path",
+        path_call(route, "/profile/data", &out) == -1 && errno == EACCES);
+  check("no protected root lookup", disk_paths.empty() && volume_paths.empty());
+  lifetime();
+  gesher::protected_process = false;
+#else
+  (void)route;
+#endif
+}
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   gesher::bionic::RegisterFilesystemStatistics(symbols);
@@ -452,6 +500,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "namespaces") == 0) namespaces(route);
     else if (std::strcmp(argv[1], "fallback") == 0) fallback(route);
     else if (std::strcmp(argv[1], "errors") == 0) errors(route);
+    else if (std::strcmp(argv[1], "protected") == 0) protected_storage(route);
     else return 2;
   }
   std::printf("statvfs: %d assertions, %d failures\n", assertions, failures);

@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CASES = ("ordinary", "namespaces", "fallback", "errors")
+CASES = ("ordinary", "namespaces", "fallback", "errors", "protected")
 
 
 def section(source: str, first: str, following: str) -> str:

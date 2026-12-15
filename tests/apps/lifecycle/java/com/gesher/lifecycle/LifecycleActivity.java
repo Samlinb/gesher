@@ -10,6 +10,7 @@ import android.hardware.usb.UsbManager;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.StatFs;
+import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -146,6 +147,22 @@ public class LifecycleActivity extends Activity {
         if (filesystem.getBlockSizeLong() <= 0 || filesystem.getBlockCountLong() <= 0
                 || filesystem.getAvailableBlocksLong() > filesystem.getBlockCountLong()) {
             throw new AssertionError("Invalid Android data filesystem capacity");
+        }
+        // Exercise the app-facing storage service, not just the literal /data
+        // shortcut. This fixture uses the default low-space reserve (<= 500 MiB).
+        File cache = getCacheDir();
+        StorageManager storage = getSystemService(StorageManager.class);
+        try {
+            long available = storage.getAllocatableBytes(storage.getUuidForPath(cache));
+            long usable = cache.getUsableSpace();
+            if (available < 0 || available > filesystem.getTotalBytes()
+                    || (filesystem.getAvailableBytes() > 1024L * 1024 * 1024
+                        && (available == 0 || usable == 0))) {
+                throw new AssertionError("Unexpected private storage capacity: allocatable="
+                        + available + ", usable=" + usable);
+            }
+        } catch (IOException failure) {
+            throw new AssertionError("Cannot query app cache volume", failure);
         }
         String statePath = new File(Environment.getDataDirectory(), "system/gesher-device").getPath();
         try {

@@ -143,6 +143,11 @@ int RootedStatvfs(HANDLE file, struct statvfs* buf) {
 // drive prefix that can be removed. A handle also follows a file symlink or
 // directory junction to the volume containing the actual file.
 int StatvfsHandle(HANDLE h, struct statvfs* buf) {
+  // ANDROID_DATA in a protected installation is a profile path, not the
+  // literal "/data". Its storage service and app caches can hold an object
+  // on the volume without being allowed to resolve a DOS name or list the
+  // drive root. Query that object, preserving its volume and caller quota.
+  if (gesher::storage_root::HasBroker()) return RootedStatvfs(h, buf);
   constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
   DWORD needed = GetFinalPathNameByHandleW(h, nullptr, 0, flags);
   if (needed == 0) return gesher::FailWithLastError();
