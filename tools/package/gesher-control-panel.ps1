@@ -63,7 +63,7 @@ $flowDirection = if ($isHe) { 'RightToLeft' } else { 'LeftToRight' }
 # What the dashboard currently shows ($null = never drawn) and the live-refresh bookkeeping.
 # Hashtables are mutated in place so event handlers never need to assign script-scope variables.
 $script:IsBusy = $false
-$script:ActionState = @{ Worker = $null; Completing = $false; Closed = $false }
+$script:ActionState = @{ Worker = $null; Completing = $false; Closed = $false; CloseRequested = $false; Message = '' }
 $script:ViewState = @{ Device = $null; Microg = $null; Store = $null; AppsSignature = $null; AppFiles = @(); Icons = @{}; AppItems = @() }
 $script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null; Tick = 0; WasVisible = $false; RecoveryAt = $null }
 $script:MetadataMonitor = $null
@@ -268,7 +268,8 @@ $script:LiveTimer.Add_Tick({ Invoke-PanelHeartbeat })
 Initialize-PanelMetadata
 $window.Add_Closing({
     param($sender, $event)
-    if (-not (Test-PanelActionClose)) { $event.Cancel = $true; return }
+    # A running operation: ask whether to stop it (the window closes once it has).
+    if (-not (Test-PanelActionClose)) { $event.Cancel = $true; Confirm-PanelActionStop; return }
     # Finish or cancel the separate setup wizard before closing its progress view.
     # Checking and downloading can always be cancelled by closing this window.
     Complete-PanelUpdateInstallation

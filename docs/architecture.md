@@ -258,7 +258,33 @@ The panel dot-sources the action module at the former definition site, supplying
 `PowerShell`, `Handle`, `Disposed` record; its result contains `Errors`. The panel
 owns admission, polling, disposal and feedback. Workers receive data, never WPF
 controls, retaining helper ordering, exit codes and temporary-file cleanup.
-A committing install is not stopped on close.
+The worker also carries a `Cancel` event. The owner assigns each helper host to
+a job of its own before the host runs (it is created suspended until then), and
+setting `Cancel` ends every process in that job. The private device service
+watches its caller, so it ends the device start or operator it was running for
+that caller, as it does when the user closes `gesher-launch`'s progress window.
+If Windows refuses the job, the operation still runs and a stop ends only its
+host. Work the service, Android's system server or an elevated helper had
+already begun may still complete.
+
+After a stop the owner reconciles desktop entries, under a time limit, and only
+while `gesher-app status` reports a running device; it reads the state again
+before each `list` or `sync-shortcuts`, which would start a stopped device.
+After a stopped install it removes the public shell's sync receipt, so the next
+`gesher-app start` (the Control Center's Start) synchronizes every package; on a
+running device it also runs `sync-shortcuts` now and once more a few seconds
+later. After a stopped uninstall on a running device it reads the device's list
+for a few seconds and removes that package's desktop entry once the package is
+gone; the entry stays while the package is still listed. Errors in a stopped
+operation or its reconciliation are not shown: the refreshed dashboard shows
+the resulting state. A stopped microG change leaves the device stopped; its
+staged files replace the active ones only after every download and verification
+succeeded.
+
+Closing the window while an operation runs asks whether to stop it (Enter keeps
+waiting). If the user confirms, no new operation starts and the window closes
+once the worker and its reconciliation have finished, which can take up to
+about a minute. If not, the operation and the window both continue.
 
 Update orchestration stays with confirmation/rendering in the panel; transport
 and installer helpers already live in `gesher-update.ps1`. Further splitting

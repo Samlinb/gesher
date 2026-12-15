@@ -10,7 +10,8 @@ if ($errors.Count) { throw ($errors | Out-String) }
 $actionAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path $PanelPath) 'gesher-panel-actions.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in 'Set-Busy','Complete-DashboardAction','Install-PanelApk','New-PanelActionWorker',
-        'Start-PanelAction','Complete-PanelAction','Test-PanelActionClose') {
+        'Start-PanelAction','Complete-PanelAction','Test-PanelActionClose','Request-PanelActionStop',
+        'Confirm-PanelActionStop','Complete-PanelActionClose') {
     $sourceAst = if ($name -in 'Install-PanelApk','New-PanelActionWorker') { $actionAst } else { $ast }
     $definition = @($sourceAst.FindAll({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -40,6 +41,18 @@ function Assert-Action([bool] $value, [string] $message) {
     if (-not $value) { throw $message }
     $script:Checks++
 }
+function Show-ModernConfirmDialog {
+    # The close question's answer; the real dialog is a WPF window this check does not show.
+    # Same parameters as gesher-panel-dialogs.ps1, so a renamed or missing argument fails here.
+    param([Parameter(Mandatory)][string] $Title, [Parameter(Mandatory)][string] $Message, [string] $Detail = $null,
+        [string] $ConfirmText = '', [string] $CancelText = '', [switch] $IsDanger, [switch] $IsWarning, $IconImage = $null,
+        [string] $SubTitle = $null, [switch] $CancelIsDefault, [string] $SpecialAccessPackage = $null, [switch] $CloseOnly,
+        [System.Windows.Window] $OwnerWindow = $null)
+    $script:Confirmations++
+    $script:ConfirmDetail = $Detail
+    $script:ConfirmCancelDefault = [bool]$CancelIsDefault
+    return $script:ConfirmAnswer
+}
 function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError) {
     $script:Messages.Add([PSCustomObject]@{ Message = $Message; Thread = [Threading.Thread]::CurrentThread.ManagedThreadId })
 }
@@ -49,14 +62,16 @@ function Refresh-Dashboard {
     Assert-Action ([Threading.Thread]::CurrentThread.ManagedThreadId -eq $script:UiThread) 'Refresh crossed the dispatcher thread'
 }
 function Reset-Action {
-    $script:ActionState = @{ Worker = $null; Completing = $false; Closed = $false }
+    $script:ActionState = @{ Worker = $null; Completing = $false; Closed = $false; CloseRequested = $false; Message = '' }
+    $script:Confirmations = 0; $script:ConfirmAnswer = $false; $script:ConfirmDetail = $null; $script:ConfirmCancelDefault = $false
     $script:UpdateState = @{ Phase = 'Idle' }
     $script:IsBusy = $false
     $script:Messages = [Collections.Generic.List[object]]::new()
     $script:Refreshes = 0; $script:FailRefresh = $false
-    $script:Fixture = @{ Delay = 0; Exit = 0; MicrogExit = 0; DownloadFails = $false; NativeLogs = $true; LargeOutput = $false; ExitHost = $false }
+    $script:Fixture = @{ Delay = 0; Exit = 0; MicrogExit = 0; DownloadFails = $false; NativeLogs = $true; LargeOutput = $false; ExitHost = $false; Hang = $false; SyncExit = 0; Listed = ''; ListedCalls = 0 }
     Save-ActionFixture
     [IO.File]::WriteAllText((Join-Path $here 'calls.log'), '')
+    [IO.File]::Delete((Join-Path $here 'status.txt'))
     Set-Busy $false
 }
 function Save-ActionFixture {
@@ -64,6 +79,22 @@ function Save-ActionFixture {
 }
 function Read-ActionCalls {
     ,@(Get-Content -LiteralPath (Join-Path $here 'calls.log') -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+}
+function Wait-ActionCall([int] $count) {
+    # The helper runs on its own process; the dispatcher thread may block here.
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ($true) {
+        # The helper may be appending a line while it is read here.
+        $seen = try { (Read-ActionCalls).Count } catch { 0 }
+        if ($seen -ge $count) { return }
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'Fixture helper did not start' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+function Test-ProcessGone([int] $id) {
+    $process = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $process) { return $true }
+    try { return $process.WaitForExit(5000) } finally { $process.Dispose() }
 }
 function Drain-Action {
     # Real WPF dispatcher ticks while the real background runspace is blocked.
@@ -109,6 +140,28 @@ try {
     # parent-only language reader before varying TEMP beyond the ANSI code page;
     # the fresh child must use its selected language without compiling anything.
     . (Join-Path $repo 'tools/package/gesher-ui.ps1')
+    # gesher-app.exe (device status, desktop-entry helper) records its arguments
+    # and answers status from status.txt, as the stopped device does when absent; compiled
+    # before TEMP leaves the ANSI code page, then copied next to the fixture.
+    $appExe = Join-Path $scratchRoot ('panel-actions-app-' + [guid]::NewGuid().ToString('N') + '.exe')
+    Add-Type -OutputAssembly $appExe -OutputType ConsoleApplication -TypeDefinition @"
+using System; using System.IO; using System.Text;
+public static class GesherPanelActionAppFixture {
+    public static int Main(string[] args) {
+        var parts = new StringBuilder();
+        foreach (var arg in args) {
+            if (parts.Length > 0) parts.Append(',');
+            parts.Append('"').Append(arg.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+        }
+        var directory = Path.GetDirectoryName(typeof(GesherPanelActionAppFixture).Assembly.Location);
+        File.AppendAllText(Path.Combine(directory, "calls.log"), "{\"Parts\":[" + parts + "]}" + Environment.NewLine, new UTF8Encoding(false));
+        var status = Path.Combine(directory, "status.txt");
+        if (args.Length == 1 && args[0] == "status") Console.WriteLine(File.Exists(status) ? File.ReadAllText(status).Trim() : "stopped");
+        return 0;
+    }
+}
+"@
+    Copy-Item -LiteralPath $appExe -Destination (Join-Path $here 'gesher-app.exe')
     $env:TEMP = $here; $env:TMP = $here
     Copy-Item -LiteralPath (Join-Path $repo 'tools/package/ui-messages.json') -Destination $here
     $ui = [IO.File]::ReadAllText((Join-Path $repo 'tools/package/gesher-ui.ps1'))
@@ -140,6 +193,19 @@ Write-Output 'discarded helper output'
 Write-Host 'discarded helper information'
 if ($cfg.NativeLogs) { & $env:ComSpec /d /c 'echo successful native diagnostic 1>&2' }
 if ($cfg.ExitHost) { [Environment]::Exit(29) }
+if ($Parts[0] -eq 'sync-shortcuts') { exit $cfg.SyncExit }
+if ($Parts[0] -eq 'list' -and $cfg.Listed) {
+    # Android still lists the package for its first ListedCalls lists.
+    $lists = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.log') -Encoding UTF8 | Where-Object { $_ -like '*"Parts":`["list"`]*' }).Count
+    if ($lists -le $cfg.ListedCalls) { Write-Output "package`t$($cfg.Listed)`t1" }
+}
+if ($cfg.Hang -and $Parts[0] -in 'start', 'install', 'uninstall') {
+    # A stuck operation with a process of its own, as gesher-app.exe is to the host.
+    $child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', 'ping -n 300 127.0.0.1 >NUL' -WindowStyle Hidden -PassThru
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.log') -Value ([PSCustomObject]@{ Parts = @('hang'); Process = $PID; Child = $child.Id } | ConvertTo-Json -Compress) -Encoding UTF8
+    $child.WaitForExit()
+    exit 0
+}
 if ($cfg.LargeOutput) {
     $bytes = [byte[]]::new(8192)
     $stdout = [Console]::OpenStandardOutput(); $stderr = [Console]::OpenStandardError()
@@ -202,7 +268,9 @@ exit $cfg.MicrogExit
         Assert-Action $valid "Native structure layout does not match Win32: $($layout.Type.FullName)"
     }
     $valid = $true
-    foreach ($name in 'CreateFileW','InitializeProcThreadAttributeList','UpdateProcThreadAttribute','DeleteProcThreadAttributeList','CreateProcessW','WaitForSingleObject','GetExitCodeProcess','CloseHandle') {
+    foreach ($name in 'CreateFileW','InitializeProcThreadAttributeList','UpdateProcThreadAttribute','DeleteProcThreadAttributeList','CreateProcessW',
+            'WaitForSingleObject','WaitForMultipleObjects','GetExitCodeProcess','CreateJobObjectW','AssignProcessToJobObject','TerminateJobObject',
+            'TerminateProcess','ResumeThread','CloseHandle') {
         $method = [Gesher.PanelActionNative].GetMethod($name)
         $native = [Gesher.PanelActionNative].GetMethod(('Native' + $name), [Reflection.BindingFlags]'NonPublic,Static')
         $attribute = $native.GetCustomAttributes([Runtime.InteropServices.DllImportAttribute], $false)[0]
@@ -412,6 +480,127 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     [void](Start-PanelAction 'Store' @{}); Drain-Action
     Assert-Action ((Read-ActionCalls).Count -eq 1) 'Existing store cache was needlessly downloaded again'
 
+    # Stopping: the host and the processes it started end, nothing is reported as a
+    # failure, and the dashboard is refreshed to show what is left.
+    $script:PublicShellRoot = Join-Path $here 'public-shell'
+    $receipt = Join-Path $script:PublicShellRoot '.packages-synced-v1'
+    [void][IO.Directory]::CreateDirectory($script:PublicShellRoot)
+    Reset-Action
+    $script:Fixture.Hang = $true; Save-ActionFixture
+    Assert-Action (Start-PanelAction 'Device' @{ Command = 'start' } 'Starting fixture') 'Stoppable action did not start'
+    Wait-ActionCall 2
+    $hang = (Read-ActionCalls)[1]
+    Assert-Action (-not (Test-PanelActionClose)) 'A running action allowed the window to close'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Assert-Action (Request-PanelActionStop) 'A running action could not be stopped'
+    Assert-Action ($statusMessage.Text -eq (Get-GesherText 'cp_action_stopping')) 'Stopping was not shown'
+    Drain-Action
+    $watch.Stop()
+    Assert-Action ((Test-ProcessGone $hang.Process) -and (Test-ProcessGone $hang.Child)) 'Stopping left the helper host or its child process running'
+    Assert-Action ($script:Messages.Count -eq 0 -and $script:Refreshes -eq 1 -and -not $script:IsBusy -and -not $script:ActionState.Worker) 'A stopped action was reported as a failure or kept the guard'
+    Assert-Action ($statusMessage.Text -eq (Get-GesherText 'cp_action_stopped')) 'The stop was not reported'
+    Assert-Action ((Read-ActionCalls).Count -eq 2) 'A stopped device command ran a reconciliation'
+    Assert-Action (@(Get-ChildItem -LiteralPath $here -Directory -Filter 'gesher-panel-action-*').Count -eq 0) 'A stopped host retained its owned staging files'
+    Assert-Action (-not (Request-PanelActionStop)) 'An idle panel reported a stop'
+    Write-Host "Panel stop measurement: stop_ms=$($watch.ElapsedMilliseconds)"
+
+    # A stopped install retires the desktop receipt (Android may still commit the
+    # package), so the next device start synchronizes every package. A running
+    # device is reconciled now too; a stopped one is never started for it.
+    foreach ($case in @{ Ready = $false; SyncExit = 0 }, @{ Ready = $true; SyncExit = 0 }, @{ Ready = $true; SyncExit = 5 }) {
+        Reset-Action
+        $script:PanelStopSettleMs = 500
+        [IO.File]::WriteAllText($receipt, 'fixture receipt')
+        if ($case.Ready) { [IO.File]::WriteAllText((Join-Path $here 'status.txt'), 'ready') }
+        $script:Fixture.Hang = $true; $script:Fixture.SyncExit = $case.SyncExit; Save-ActionFixture
+        [void](Start-PanelAction 'Install' @{ Files = @((Join-Path $here 'stopped.apk')) })
+        Wait-ActionCall 2
+        $hang = (Read-ActionCalls)[1]
+        [void](Request-PanelActionStop); Drain-Action
+        $calls = Read-ActionCalls
+        Assert-Action ((Test-ProcessGone $hang.Process) -and (Test-ProcessGone $hang.Child)) 'A stopped install left its processes running'
+        Assert-Action ($calls.Count -ge 3 -and $calls[2].Parts.Count -eq 1 -and $calls[2].Parts[0] -eq 'status') 'A stopped install did not read the device state first'
+        if ($case.Ready) {
+            # Synchronized now and once more after Android had time to finish; a failed
+            # synchronization is not retried within the same stop.
+            $expected = if ($case.SyncExit) { 4 } else { 6 }
+            Assert-Action ($calls.Count -eq $expected -and $calls[3].Parts[0] -eq 'sync-shortcuts' -and $calls[3].Process -ne $hang.Process) 'A stopped install did not reconcile a running device in a new host'
+            if (-not $case.SyncExit) {
+                Assert-Action ($calls[4].Parts[0] -eq 'status' -and $calls[5].Parts[0] -eq 'sync-shortcuts') 'A stopped install did not synchronize again after Android settled'
+            }
+        } else {
+            Assert-Action ($calls.Count -eq 3) 'Reconciling a stopped install started the stopped device'
+        }
+        Assert-Action ($script:Messages.Count -eq 0 -and $statusMessage.Text -eq (Get-GesherText 'cp_action_stopped')) 'A stopped install reported a failure'
+        Assert-Action (-not (Test-Path -LiteralPath $receipt)) 'A stopped install kept the desktop receipt'
+    }
+
+    # A stopped uninstall removes the desktop entry once the device no longer
+    # lists the package (Android may finish removing it shortly after the stop),
+    # keeps it while the package stays installed, and never starts a stopped device.
+    # Settle bounds the fixture's waiting within Drain-Action's deadline.
+    foreach ($case in @{ Ready = $false; ListedCalls = 0; Lists = 0; Removed = $false; Settle = 1000 },
+            @{ Ready = $true; ListedCalls = 0; Lists = 1; Removed = $true; Settle = 1000 },
+            @{ Ready = $true; ListedCalls = 1; Lists = 2; Removed = $true; Settle = 8000 },
+            @{ Ready = $true; ListedCalls = 1000; Lists = -1; Removed = $false; Settle = 2000 }) {
+        Reset-Action
+        $script:PanelStopSettleMs = $case.Settle
+        [IO.File]::WriteAllText($receipt, 'fixture receipt')
+        if ($case.Ready) { [IO.File]::WriteAllText((Join-Path $here 'status.txt'), 'ready') }
+        $script:Fixture.Hang = $true; $script:Fixture.Listed = 'fixture.package'; $script:Fixture.ListedCalls = $case.ListedCalls; Save-ActionFixture
+        [void](Start-PanelAction 'Uninstall' @{ Package = 'fixture.package'; Label = 'Fixture' })
+        Wait-ActionCall 2
+        [void](Request-PanelActionStop); Drain-Action
+        $calls = Read-ActionCalls
+        $lists = @($calls | Where-Object { $_.Parts[0] -eq 'list' }).Count
+        $removes = @($calls | Where-Object { $_.Parts[0] -eq 'public-shell-helper' })
+        Assert-Action ($calls.Count -ge 3 -and $calls[2].Parts.Count -eq 1 -and $calls[2].Parts[0] -eq 'status') 'A stopped uninstall did not read the device state first'
+        if ($case.Lists -ge 0) {
+            Assert-Action ($lists -eq $case.Lists) "A stopped uninstall read the device list $lists times, not $($case.Lists)"
+        } else {
+            Assert-Action ($lists -ge 1) 'A stopped uninstall did not check the device list'
+        }
+        Assert-Action (@($calls | Select-Object -Skip 2 | Where-Object { $_.Parts[0] -notin 'status', 'list', 'public-shell-helper' }).Count -eq 0 -and
+            ($lists -eq 0 -or $calls[3].Parts[0] -eq 'list')) 'A stopped uninstall listed without reading the device state first'
+        if ($case.Removed) {
+            $remove = @($removes[0].Parts)
+            Assert-Action ($removes.Count -eq 1 -and $calls[-1] -eq $removes[0] -and $remove.Count -eq 4 -and $remove[0] -ceq 'public-shell-helper' -and
+                $remove[1] -ceq 'remove' -and $remove[2] -ceq 'fixture.package' -and $remove[3] -ceq $script:PublicShellRoot) 'A stopped uninstall kept the desktop entry of a removed application'
+        } else {
+            Assert-Action ($removes.Count -eq 0) 'A stopped uninstall removed the desktop entry of an installed application'
+        }
+        Assert-Action (Test-Path -LiteralPath $receipt) 'A stopped uninstall retired the desktop receipt'
+        Assert-Action ($script:Messages.Count -eq 0) 'A stopped uninstall reported a failure'
+    }
+
+    # Closing while an action runs asks first; declining keeps the action and the window.
+    $realWindow = $window
+    $window = [PSCustomObject]@{ AllowDrop = $true; Closes = 0 }
+    $window | Add-Member -MemberType ScriptMethod -Name Close -Value { $this.Closes++ }
+    try {
+        Reset-Action
+        $script:Fixture.Hang = $true; Save-ActionFixture
+        [void](Start-PanelAction 'Device' @{ Command = 'start' } 'Starting fixture')
+        Wait-ActionCall 2
+        $script:ConfirmAnswer = $false
+        Confirm-PanelActionStop
+        Complete-PanelActionClose
+        Assert-Action ($script:Confirmations -eq 1 -and $script:ConfirmDetail -ceq 'Starting fixture' -and $script:ConfirmCancelDefault -and $script:ActionState.Worker -and -not $script:ActionState.Worker.Handle.IsCompleted -and
+            $window.Closes -eq 0 -and $statusMessage.Text -eq 'Starting fixture') 'Declining the close question stopped the action or closed the window'
+        $script:ConfirmAnswer = $true
+        Confirm-PanelActionStop
+        Complete-PanelActionClose
+        Assert-Action ($window.Closes -eq 0) 'The window closed before its action stopped'
+        Confirm-PanelActionStop
+        Assert-Action ($script:Confirmations -eq 2) 'A pending stop asked again'
+        Drain-Action
+        Complete-PanelActionClose
+        Assert-Action ($window.Closes -eq 1 -and -not $script:ActionState.CloseRequested) 'The window did not close once its action stopped'
+        Complete-PanelActionClose
+        Assert-Action ($window.Closes -eq 1) 'The window was closed twice'
+    } finally { $window = $realWindow }
+    Remove-Variable -Name PublicShellRoot, PanelStopSettleMs -Scope Script
+
     Reset-Action
     $script:FailRefresh = $true
     [void](Start-PanelAction 'Device' @{ Command = 'start' })
@@ -430,9 +619,10 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     "PASS: control panel asynchronous action contracts ($script:Checks checks)"
 } finally {
     if ($script:ActionState.Worker) {
-        # A failed fixture may still own a short, controlled helper. Drain it
-        # before disposing: test cleanup never aborts an installation mid-call.
+        # A failed fixture may still own a helper, possibly a hanging one: stop
+        # it through the production stop, then drain it before disposing.
         $script:FailRefresh = $false
+        [void](Request-PanelActionStop)
         Drain-Action
     }
     $window.Close()
@@ -440,4 +630,5 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     $full = [IO.Path]::GetFullPath($here)
     if (-not $full.StartsWith($scratchRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected fixture cleanup path' }
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
+    if ($appExe -and (Test-Path -LiteralPath $appExe)) { Remove-Item -LiteralPath $appExe -Force }
 }

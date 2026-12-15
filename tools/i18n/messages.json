@@ -818,6 +818,30 @@
       "en": "Wait for the current operation to finish before closing.",
       "he": "יש להמתין לסיום הפעולה הנוכחית לפני הסגירה."
     },
+    "cp_action_stop_title": {
+      "en": "Stop the current operation?",
+      "he": "לעצור את הפעולה הנוכחית?"
+    },
+    "cp_action_stop_message": {
+      "en": "Gesher is still working on this operation. You can stop it and close the Control Center. Part of it may already be done, or may still complete.",
+      "he": "גשר עדיין מבצע את הפעולה. אפשר לעצור אותה ולסגור את לוח הבקרה. ייתכן שחלק ממנה כבר בוצע, או שיושלם בכל זאת."
+    },
+    "cp_action_stop": {
+      "en": "Stop and close",
+      "he": "עצור וסגור"
+    },
+    "cp_action_keep": {
+      "en": "Keep waiting",
+      "he": "המשך להמתין"
+    },
+    "cp_action_stopping": {
+      "en": "Stopping the operation…",
+      "he": "עוצר את הפעולה…"
+    },
+    "cp_action_stopped": {
+      "en": "The operation was stopped. What was already done is shown here.",
+      "he": "הפעולה נעצרה. מה שכבר בוצע מוצג כאן."
+    },
     "cp_dialog_ok": {
       "en": "OK",
       "he": "אישור"

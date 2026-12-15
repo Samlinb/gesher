@@ -96,6 +96,31 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
     & $addon -StoreOnly -ProfileRoot $targetProfile -RuntimeDir $runtime
     Assert-Addon ($probe.Downloads -eq 2) 'Complete cached APK was downloaded again'
 
+    # microG's automatic downloads: an interrupted one (or a stopped Control Center
+    # operation) must not leave an APK a later run would take as downloaded.
+    $microgCache = Join-Path $downloads 'gesher-microg-downloads'
+    $gmsCache = Join-Path $microgCache 'com.google.android.gms.apk'
+    $probe.FailDownload = $true
+    $failed = $false
+    try { & $addon -AutoDownload -ProfileRoot $targetProfile -RuntimeDir $runtime } catch { $failed = $true }
+    Assert-Addon $failed 'Interrupted microG download unexpectedly succeeded'
+    Assert-Addon (-not (Test-Path -LiteralPath $gmsCache) -and -not (Test-Path -LiteralPath ($gmsCache + '.partial'))) 'Interrupted microG download left a file a retry would reuse'
+    # A killed helper (a stopped Control Center operation) runs no cleanup: its
+    # partial file must be replaced, never promoted or reused.
+    [IO.File]::WriteAllText($gmsCache + '.partial', 'stale partial download')
+    $probe.FailDownload = $false
+    $before = $probe.Downloads
+    # No Android runtime in this fixture: staging stops after the downloads.
+    $retryError = $null
+    try { & $addon -AutoDownload -ProfileRoot $targetProfile -RuntimeDir $runtime } catch { $retryError = $_.Exception.Message }
+    Assert-Addon ($retryError -and -not $retryError.Contains('Interrupted fixture download')) "microG retry did not reach runtime staging: $retryError"
+    Assert-Addon ($probe.Downloads -eq $before + 3) 'microG retry did not download each addon once'
+    Assert-Addon ([IO.File]::ReadAllText($gmsCache) -ceq 'APK boundary fixture') 'microG retry promoted a stale partial download'
+    foreach ($name in 'com.google.android.gms.apk', 'com.android.vending.apk', 'com.google.android.gsf.apk') {
+        $file = Join-Path $microgCache $name
+        Assert-Addon ((Test-Path -LiteralPath $file) -and -not (Test-Path -LiteralPath ($file + '.partial'))) "Complete microG download was not promoted: $name"
+    }
+
     $env:GESHER_PROFILE = $null
     & $addon -StoreOnly -StoreApk $apk -RuntimeDir $runtime
     $record = Get-Content -LiteralPath $env:GESHER_ADDON_CHECK_RECORD -Raw | ConvertFrom-Json

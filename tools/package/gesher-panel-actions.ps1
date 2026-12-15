@@ -33,10 +33,20 @@ function Install-PanelApk([string] $file, [string] $displayName) {
 }
 
 # One background owner runs profile mutations. Arguments are data and no WPF
-# objects enter its runspace. Existing helper scripts retain their own process
-# lifetimes; the panel never aborts a possibly committing install on close.
+# objects enter its runspace. The helper host and every process it starts run in
+# one job, so the user can stop the operation (setting the worker's Cancel event):
+# the job's processes end, and the private device service, which watches its
+# caller, ends the start or operator it was running for them (as when the user
+# closes gesher-launch's progress window). Work the service, Android's system
+# server or an elevated helper had already begun may still complete. Desktop
+# entries a stopped install or uninstall may have left behind are reconciled
+# afterwards, within a bounded time, and only on a device that is already
+# running: reconciling never starts the device the user just stopped.
 function New-PanelActionWorker([string] $operation, $request) {
     $powerShell = [PowerShell]::Create()
+    $cancel = [Threading.ManualResetEvent]::new($false)
+    # How long a stopped uninstall waits for Android to finish removing the package.
+    if (-not $script:PanelStopSettleMs) { $script:PanelStopSettleMs = 10000 }
     try {
         $work = {
             param($here, $operation, $request, $installDefinition, $language)
@@ -46,8 +56,8 @@ function New-PanelActionWorker([string] $operation, $request) {
             # Reuse it without compiling a native language reader, and without
             # changing GESHER_LOCALES (which also configures Android apps).
             $env:GESHER_PANEL_UI_LANGUAGE = $language
-            # Includes nested microG staging helpers. Bound transport waits;
-            # committing an installation is deliberately never force-stopped.
+            # Includes nested microG staging helpers. Bound transport waits; only
+            # the user's stop (the owner's job) ends a helper before it finishes.
             $PSDefaultParameterValues = @{ 'Invoke-WebRequest:TimeoutSec' = 120 }
             . (Join-Path $here 'gesher-ui.ps1')
             $script:GesherUiLanguage = $language
@@ -66,6 +76,15 @@ function New-PanelActionWorker([string] $operation, $request) {
                     }
                     throw $message
                 }
+            }
+            # The dashboard's own state read (Get-PrivateDeviceStatus): it never
+            # starts the device, unlike list or sync-shortcuts.
+            function Test-PanelDeviceReady {
+                try {
+                    $global:LASTEXITCODE = 0
+                    $reply = (& (Join-Path $here 'gesher-app.exe') status 6>$null | Out-String).Trim()
+                    return ($LASTEXITCODE -eq 0 -and $reply -ceq 'ready')
+                } catch { return $false }
             }
             $failures = [Collections.Generic.List[string]]::new()
             try {
@@ -93,7 +112,8 @@ function New-PanelActionWorker([string] $operation, $request) {
                         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                         $storeApk = Join-Path ([IO.Path]::GetTempPath()) 'AuroraStore-4.8.5.apk'
                         if (-not (Test-Path -LiteralPath $storeApk)) {
-                            $temporary = [IO.Path]::GetTempFileName()
+                            # A fixed name: a stopped download's bytes are replaced by the next one.
+                            $temporary = $storeApk + '.partial'
                             try {
                                 Invoke-WebRequest -Uri 'https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.5.apk' -OutFile $temporary -UseBasicParsing -TimeoutSec 120
                                 Move-Item -LiteralPath $temporary -Destination $storeApk -Force
@@ -115,13 +135,48 @@ function New-PanelActionWorker([string] $operation, $request) {
                             throw (Get-GesherText 'cp_action_failed' @($LASTEXITCODE))
                         }
                     }
+                    # After a stopped install: the service may have committed a package whose
+                    # Start menu entry and panel record were not yet written. A stopped device
+                    # has none to write; its next start synchronizes every package.
+                    # Android may still be committing it: synchronize again after SettleMs.
+                    'ReconcileInstall' {
+                        if (Test-PanelDeviceReady) {
+                            Invoke-PanelApp @('sync-shortcuts')
+                            Start-Sleep -Milliseconds ([int]$request.SettleMs)
+                            if (Test-PanelDeviceReady) { Invoke-PanelApp @('sync-shortcuts') }
+                        }
+                    }
+                    # After a stopped uninstall: Android may still be removing the package
+                    # (the system server finishes what it began). Remove that one desktop entry
+                    # once the device's own list no longer has the package; keep it while the
+                    # package stays installed. Without a running device nothing was removed.
+                    'ReconcileUninstall' {
+                        $package = [string]$request.Package
+                        $deadline = [DateTime]::UtcNow.AddMilliseconds([int]$request.SettleMs)
+                        # Read before every list: a device that stopped meanwhile stays stopped.
+                        while (Test-PanelDeviceReady) {
+                            $global:LASTEXITCODE = 0
+                            $listed = @(& (Join-Path $here 'gesher-app.ps1') list 6>$null)
+                            if ($LASTEXITCODE -ne 0) { throw (Get-GesherText 'cp_action_failed' @($LASTEXITCODE)) }
+                            $installed = @($listed | Where-Object { $fields = ([string]$_).Split("`t"); $fields.Count -ge 2 -and
+                                $fields[0] -ceq 'package' -and $fields[1] -ceq $package }).Count -gt 0
+                            if (-not $installed) {
+                                $global:LASTEXITCODE = 0
+                                & (Join-Path $here 'gesher-app.exe') public-shell-helper remove $package ([string]$request.PublicShell) 6>$null | Out-Null
+                                if ($LASTEXITCODE -ne 0) { throw (Get-GesherText 'cp_action_failed' @($LASTEXITCODE)) }
+                                break
+                            }
+                            if ([DateTime]::UtcNow -ge $deadline) { break }
+                            Start-Sleep -Milliseconds 1000
+                        }
+                    }
                     default { throw 'Unknown dashboard operation.' }
                 }
             } catch { $failures.Add($_.Exception.Message) }
             [PSCustomObject]@{ Errors = $failures.ToArray() }
         }
         $owner = {
-            param($body, $here, $operation, $request, $installDefinition, $language)
+            param($body, $here, $operation, $request, $installDefinition, $language, $cancel, $publicShell, $settleMs)
             $ErrorActionPreference = 'Stop'
             # ConsoleHost preserves the packaged helpers' native stderr semantics.
             # A bare PowerShell API runspace turns even successful ART diagnostics
@@ -165,7 +220,13 @@ function New-PanelActionWorker([string] $operation, $request) {
                     @{Name='DeleteProcThreadAttributeList';Return=[void];Parameters=[Type[]]@([IntPtr])},
                     @{Name='CreateProcessW';Return=[bool];Parameters=[Type[]]@([string],[Text.StringBuilder],[IntPtr],[IntPtr],[bool],[uint32],[IntPtr],[string],$extended.MakeByRefType(),$process.MakeByRefType())},
                     @{Name='WaitForSingleObject';Return=[uint32];Parameters=[Type[]]@([IntPtr],[uint32])},
+                    @{Name='WaitForMultipleObjects';Return=[uint32];Parameters=[Type[]]@([uint32],[IntPtr[]],[bool],[uint32])},
                     @{Name='GetExitCodeProcess';Return=[bool];Parameters=[Type[]]@([IntPtr],[uint32].MakeByRefType())},
+                    @{Name='CreateJobObjectW';Return=[IntPtr];Parameters=[Type[]]@([IntPtr],[IntPtr])},
+                    @{Name='AssignProcessToJobObject';Return=[bool];Parameters=[Type[]]@([IntPtr],[IntPtr])},
+                    @{Name='TerminateJobObject';Return=[bool];Parameters=[Type[]]@([IntPtr],[uint32])},
+                    @{Name='TerminateProcess';Return=[bool];Parameters=[Type[]]@([IntPtr],[uint32])},
+                    @{Name='ResumeThread';Return=[uint32];Parameters=[Type[]]@([IntPtr])},
                     @{Name='CloseHandle';Return=[bool];Parameters=[Type[]]@([IntPtr])}
                 )) {
                     $values=[object[]]@([Runtime.InteropServices.CharSet]::Unicode,$true,$signature.Name)
@@ -195,16 +256,25 @@ function New-PanelActionWorker([string] $operation, $request) {
                 $null=$builder.CreateType()
             }
 
-            function Invoke-PanelActionNative([string] $executable,[string] $entry,[string] $here) {
+            # Runs the helper host in a job of its own. A $cancel event set (or $timeout
+            # elapsed) ends every process of the job; Stopped then says which.
+            function Invoke-PanelActionNative([string] $executable,[string] $entry,[string] $here,[IntPtr] $cancel=[IntPtr]::Zero,[uint32] $timeout=[uint32]::MaxValue) {
                 Initialize-PanelActionNative
                 $security=[Gesher.PanelActionSecurity]::new()
                 $security.Length=[Runtime.InteropServices.Marshal]::SizeOf([type][Gesher.PanelActionSecurity])
                 $security.Inherit=1
                 $inputHandle=[IntPtr]::Zero; $outputHandle=[IntPtr]::Zero; $attributes=[IntPtr]::Zero; $handles=[IntPtr]::Zero
-                $initialized=$false
+                $initialized=$false; $job=[IntPtr]::Zero
                 $process=[Gesher.PanelActionProcessInfo]::new()
                 function Throw-NativeFailure {
                     $errorCode=[Gesher.PanelActionNative]::LastError
+                    throw [ComponentModel.Win32Exception]::new($errorCode)
+                }
+                # The suspended host has run nothing yet: end it before reporting the failure.
+                function Stop-SuspendedHost {
+                    $errorCode=[Gesher.PanelActionNative]::LastError
+                    $null=[Gesher.PanelActionNative]::TerminateProcess($process.Process,1)
+                    $null=[Gesher.PanelActionNative]::WaitForSingleObject($process.Process,[uint32]::MaxValue)
                     throw [ComponentModel.Win32Exception]::new($errorCode)
                 }
                 function Valid([IntPtr] $handle) { $handle -ne [IntPtr]::Zero -and $handle -ne [IntPtr]::new(-1) }
@@ -229,15 +299,36 @@ function New-PanelActionWorker([string] $operation, $request) {
                     $extended=[Gesher.PanelActionExtendedStartup]::new()
                     $extended.Startup=$startup; $extended.Attributes=$attributes
                     $command=[Text.StringBuilder]::new('"'+$executable+'" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$entry+'"')
-                    if(-not [Gesher.PanelActionNative]::CreateProcessW($executable,$command,[IntPtr]::Zero,[IntPtr]::Zero,$true,0x08080000,[IntPtr]::Zero,$here,[ref]$extended,[ref]$process)) { Throw-NativeFailure }
+                    # CREATE_SUSPENDED until the host is in its job, so nothing it starts is outside it.
+                    if(-not [Gesher.PanelActionNative]::CreateProcessW($executable,$command,[IntPtr]::Zero,[IntPtr]::Zero,$true,0x08080004,[IntPtr]::Zero,$here,[ref]$extended,[ref]$process)) { Throw-NativeFailure }
+                    # The job makes the operation stoppable as a whole. Where Windows refuses
+                    # one, the operation still runs, and a stop can end only its host.
+                    $job=[Gesher.PanelActionNative]::CreateJobObjectW([IntPtr]::Zero,[IntPtr]::Zero)
+                    if((Valid $job) -and -not [Gesher.PanelActionNative]::AssignProcessToJobObject($job,$process.Process)) {
+                        $null=[Gesher.PanelActionNative]::CloseHandle($job); $job=[IntPtr]::Zero
+                    }
+                    if([Gesher.PanelActionNative]::ResumeThread($process.Thread) -eq [uint32]::MaxValue) { Stop-SuspendedHost }
                     $null=[Gesher.PanelActionNative]::CloseHandle($process.Thread); $process.Thread=[IntPtr]::Zero
-                    if([Gesher.PanelActionNative]::WaitForSingleObject($process.Process,[uint32]::MaxValue) -ne 0) { Throw-NativeFailure }
+                    $waits=[IntPtr[]]@($process.Process)
+                    if($cancel -ne [IntPtr]::Zero) { $waits=[IntPtr[]]@($process.Process,$cancel) }
+                    $wait=[Gesher.PanelActionNative]::WaitForMultipleObjects([uint32]$waits.Count,$waits,$false,$timeout)
+                    $stopped=$null
+                    if($wait -eq 1 -or $wait -eq 0x102) {
+                        $stopped=if($wait -eq 1) { 'cancelled' } else { 'timeout' }
+                        # ERROR_CANCELLED, as the service reports a caller that went away.
+                        $ended=if(Valid $job) { [Gesher.PanelActionNative]::TerminateJobObject($job,1223) } else { [Gesher.PanelActionNative]::TerminateProcess($process.Process,1223) }
+                        if(-not $ended) { Throw-NativeFailure }
+                        $wait=[Gesher.PanelActionNative]::WaitForSingleObject($process.Process,[uint32]::MaxValue)
+                    }
+                    if($wait -ne 0) { Throw-NativeFailure }
                     $code=[uint32]0
                     if(-not [Gesher.PanelActionNative]::GetExitCodeProcess($process.Process,[ref]$code)) { Throw-NativeFailure }
-                    return [int][BitConverter]::ToInt32([BitConverter]::GetBytes($code),0)
+                    return [PSCustomObject]@{ Code=[int][BitConverter]::ToInt32([BitConverter]::GetBytes($code),0); Stopped=$stopped }
                 } finally {
                     if(Valid $process.Thread) { $null=[Gesher.PanelActionNative]::CloseHandle($process.Thread) }
                     if(Valid $process.Process) { $null=[Gesher.PanelActionNative]::CloseHandle($process.Process) }
+                    # No kill-on-close: closing the job never ends a host that ran to its end.
+                    if(Valid $job) { $null=[Gesher.PanelActionNative]::CloseHandle($job) }
                     if($initialized) { [Gesher.PanelActionNative]::DeleteProcThreadAttributeList($attributes) }
                     if($attributes -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($attributes) }
                     if($handles -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($handles) }
@@ -245,16 +336,18 @@ function New-PanelActionWorker([string] $operation, $request) {
                     if(Valid $outputHandle) { $null=[Gesher.PanelActionNative]::CloseHandle($outputHandle) }
                 }
             }
-            $directory = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-action-' + [guid]::NewGuid().ToString('N'))
-            $null = [IO.Directory]::CreateDirectory($directory)
-            $configuration = Join-Path $directory 'request.json'
-            $resultPath = Join-Path $directory 'result.json'
-            $entry = Join-Path $directory 'action.ps1'
-            try {
-                $data = @{ Body = $body; Here = $here; Operation = $operation; Request = $request
-                    InstallDefinition = $installDefinition; Language = $language }
-                [IO.File]::WriteAllText($configuration, ($data | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($true))
-                $hostScript = @'
+            # One helper host run: its result, or Stopped when the job was ended first.
+            function Invoke-PanelActionHost([string] $operation, $request, [IntPtr] $stop, [uint32] $timeout) {
+                $directory = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-action-' + [guid]::NewGuid().ToString('N'))
+                $null = [IO.Directory]::CreateDirectory($directory)
+                $configuration = Join-Path $directory 'request.json'
+                $resultPath = Join-Path $directory 'result.json'
+                $entry = Join-Path $directory 'action.ps1'
+                try {
+                    $data = @{ Body = $body; Here = $here; Operation = $operation; Request = $request
+                        InstallDefinition = $installDefinition; Language = $language }
+                    [IO.File]::WriteAllText($configuration, ($data | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($true))
+                    $hostScript = @'
 $ErrorActionPreference = 'Stop'
 $resultPath = Join-Path $PSScriptRoot 'result.json'
 try {
@@ -266,24 +359,49 @@ try {
     exit 1
 }
 '@
-                [IO.File]::WriteAllText($entry, $hostScript, [Text.UTF8Encoding]::new($true))
-                $executable = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell/v1.0/powershell.exe'
-                $exitCode = (Invoke-PanelActionNative $executable $entry $here)
-                if (-not [IO.File]::Exists($resultPath)) { throw "Dashboard operation exited without a result (exit code $exitCode)." }
-                [IO.File]::ReadAllText($resultPath) | ConvertFrom-Json
-            } finally {
-                # Only this owner's three known files and empty directory are
-                # removed, after its native process has exited. No recursive delete.
-                foreach ($path in $entry, $configuration, $resultPath) { [IO.File]::Delete($path) }
-                [IO.Directory]::Delete($directory, $false)
+                    [IO.File]::WriteAllText($entry, $hostScript, [Text.UTF8Encoding]::new($true))
+                    $executable = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell/v1.0/powershell.exe'
+                    $run = Invoke-PanelActionNative $executable $entry $here $stop $timeout
+                    # A stopped host's result file, if any, may be incomplete: never read it.
+                    if ($run.Stopped) { return [PSCustomObject]@{ Stopped = $run.Stopped } }
+                    $exitCode = $run.Code
+                    if (-not [IO.File]::Exists($resultPath)) { throw "Dashboard operation exited without a result (exit code $exitCode)." }
+                    [IO.File]::ReadAllText($resultPath) | ConvertFrom-Json
+                } finally {
+                    # Only this owner's three known files and empty directory are
+                    # removed, after its native process has exited. No recursive delete.
+                    foreach ($path in $entry, $configuration, $resultPath) { [IO.File]::Delete($path) }
+                    [IO.Directory]::Delete($directory, $false)
+                }
             }
+            $result = Invoke-PanelActionHost $operation $request $cancel.SafeWaitHandle.DangerousGetHandle() ([uint32]::MaxValue)
+            if (-not $result.Stopped) { return $result }
+            # Stopped by the user. Reconcile the desktop entries a stopped install or
+            # uninstall may have left behind; bounded, and not itself stoppable.
+            $reconcile = $null
+            if ($operation -in 'Install', 'Store') {
+                # Android may still commit the package after this reconciliation has
+                # looked: the next device start synchronizes every package again.
+                if ($publicShell) { try { [IO.File]::Delete((Join-Path $publicShell '.packages-synced-v1')) } catch { } }
+                $reconcile = @{ Operation = 'ReconcileInstall'; Request = @{ SettleMs = [int]$settleMs }; Timeout = [int]$settleMs + 60000 }
+            } elseif ($operation -eq 'Uninstall' -and $publicShell) {
+                $reconcile = @{ Operation = 'ReconcileUninstall'; Timeout = [int]$settleMs + 30000
+                    Request = @{ Package = [string]$request.Package; PublicShell = [string]$publicShell; SettleMs = [int]$settleMs } }
+            }
+            if ($reconcile) {
+                try { $null = Invoke-PanelActionHost $reconcile.Operation $reconcile.Request ([IntPtr]::Zero) ([uint32]$reconcile.Timeout) } catch { }
+            }
+            [PSCustomObject]@{ Errors = @(); Cancelled = $true }
         }
         $null = $powerShell.AddScript($owner.ToString()).AddArgument($work.ToString()).AddArgument($here).AddArgument($operation).
-            AddArgument($request).AddArgument((Get-Command Install-PanelApk).Definition).AddArgument($script:GesherUiLanguage)
+            AddArgument($request).AddArgument((Get-Command Install-PanelApk).Definition).AddArgument($script:GesherUiLanguage).
+            AddArgument($cancel).AddArgument($script:PublicShellRoot).AddArgument($script:PanelStopSettleMs)
         $handle = $powerShell.BeginInvoke()
-        return [PSCustomObject]@{ PowerShell = $powerShell; Handle = $handle; Disposed = $false }
+        # The owner waits on Cancel's handle: it is disposed with the worker, never before.
+        return [PSCustomObject]@{ PowerShell = $powerShell; Handle = $handle; Disposed = $false; Cancel = $cancel }
     } catch {
         $powerShell.Dispose()
+        $cancel.Dispose()
         throw
     }
 }

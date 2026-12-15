@@ -186,6 +186,8 @@ function Invoke-LiveRefreshTick {
 function Invoke-PanelHeartbeat {
     if ($script:ActionState.Closed) { return }
     try { Complete-PanelAction } catch { }
+    try { Complete-PanelActionClose } catch { }
+    if ($script:ActionState.Closed) { return }
     try { Clear-PanelSpecialAccessWorkers } catch { }
     try { Invoke-PanelRequest } catch { }
     try { Invoke-PanelUpdateTick } catch {

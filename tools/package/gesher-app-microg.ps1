@@ -149,6 +149,17 @@ if ($Remove) {
     Write-Host (Get-GesherText 'microg_removed')
     return
 }
+# Publishes a download only once it is complete: a stopped or failed download
+# leaves no file that a later run would take as already downloaded.
+function Save-MicrogDownload([string] $Uri, [string] $Target) {
+    $partial = "$Target.partial"
+    try {
+        Invoke-WebRequest -Uri $Uri -OutFile $partial -UseBasicParsing
+        Move-Item -LiteralPath $partial -Destination $Target -Force
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+    }
+}
 if ($AutoDownload) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $downloadDir = Join-Path $downloadRoot "gesher-microg-downloads"
@@ -157,7 +168,7 @@ if ($AutoDownload) {
         $gmsTarget = Join-Path $downloadDir 'com.google.android.gms.apk'
         if (-not (Test-Path $gmsTarget)) {
             Write-Host "Downloading official microG Services (GmsCore)..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.google.android.gms-252432034.apk" -OutFile $gmsTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.google.android.gms-252432034.apk" $gmsTarget
         }
         $GmsCoreApk = $gmsTarget
     }
@@ -165,7 +176,7 @@ if ($AutoDownload) {
         $vendingTarget = Join-Path $downloadDir 'com.android.vending.apk'
         if (-not (Test-Path $vendingTarget)) {
             Write-Host "Downloading official microG Companion..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.android.vending-84022634.apk" -OutFile $vendingTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.android.vending-84022634.apk" $vendingTarget
         }
         $CompanionApk = $vendingTarget
     }
@@ -173,7 +184,7 @@ if ($AutoDownload) {
         $gsfTarget = Join-Path $downloadDir 'com.google.android.gsf.apk'
         if (-not (Test-Path $gsfTarget)) {
             Write-Host "Downloading official GsfProxy..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk" -OutFile $gsfTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk" $gsfTarget
         }
         $GsfProxyApk = $gsfTarget
     }
