@@ -262,9 +262,19 @@ function UserPath([string] $p) {
   return ConvertTo-GesherAndroidPath -Path $p -KeepLongPath
 }
 
+# Explorer inspects the snapshot on the desktop before the native launcher
+# queries installed versions from the private device. Its ART and property
+# bootstrap cannot write to the profile's sealed data directory after migration.
+$dataDirectory = 'data'
+if ($command -eq 'apk-info') {
+  $dataDirectory = 'public-shell/desktop/apk-info-data'
+  $env:GESHER_PROPERTY_ROOT = $null
+  $env:GESHER_PROPERTY_ROOT_SESSION = $null
+}
+
 # ICU's data, the framework's resources and the system properties, where Android
 # keeps them; refreshed when a new version of Gesher brings different ones.
-foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
+foreach ($d in 'system/framework', 'art', $dataDirectory, 'i18n/etc/icu', 'tzdata') {
   $dirPath = Join-Path $root $d
   if (-not [IO.Directory]::Exists($dirPath)) { [void][IO.Directory]::CreateDirectory($dirPath) }
 }
@@ -333,7 +343,7 @@ Complete-GesherRuntimeSync -State $runtimeSync
 
 $env:ANDROID_ROOT = NoDrive "$root/system"
 $env:ANDROID_ART_ROOT = NoDrive "$root/art"
-$env:ANDROID_DATA = NoDrive "$root/data"
+$env:ANDROID_DATA = NoDrive "$root/$dataDirectory"
 $env:ANDROID_I18N_ROOT = NoDrive "$root/i18n"
 $env:ANDROID_TZDATA_ROOT = NoDrive "$here/tzdata"  # in place (docs/posix.md)
 

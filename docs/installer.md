@@ -242,11 +242,14 @@ Nothing is installed without the user's consent (issue 519,
 
 1. A small progress window (the splash's painting: the file's name, "Reading…")
    while `gesher-app.ps1 apk-info "<file>" "<report>" "<snapshot directory>"`
-   copies the installation inputs to a private directory and reads the copy
-   without installing it or starting the device: its package, versionCode,
-   versionName, label and icon,
-   the installed versionCode and versionName when the package is installed, and
-   whether its recorded desktop shortcut is there. A file that cannot be read
+   copies the installation inputs to a private directory and reads the copy's
+   package, versionCode, versionName, label and icon without installing it.
+   This desktop process uses `public-shell/desktop/apk-info-data` under the
+   profile for ART and system properties, so the migrated device data can
+   stay sealed. The native launcher queries the private device for the installed
+   version before deciding whether to show the prompt. If the report identifies
+   an existing desktop shortcut, the prompt omits the option to create one.
+   A file that cannot be read
    (not an app, an encrypted `.apkm`) ends here with the error dialog.
 2. The same versionCode is installed: no dialog; gesher-launch runs
    `launch <package>`, as the app's Start menu shortcut does, with its splash.

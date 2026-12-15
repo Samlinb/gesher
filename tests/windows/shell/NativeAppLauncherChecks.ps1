@@ -5,8 +5,8 @@
 # propagation. Device commands use authenticated private IPC instead of this VM;
 # private_device_launcher_test covers that boundary with an explicit IPC stand-in,
 # and the signed/portable/E2E jobs exercise the real installed private service.
-# The final helper case uses the original installed ART runtime, isolated public
-# metadata and a denied legacy data directory to exercise real Java bootstrap.
+# The final APK inspection and helper cases use the installed ART runtime,
+# dist/components.apk, public metadata and a denied legacy data directory.
 param(
     [Parameter(Mandatory = $true)][string] $AppPath,
     [string] $LauncherPath = '',
@@ -407,7 +407,26 @@ try {
     # apk-info: APK, output file and snapshot directory.
     $snapshot = Join-Path $work 'snapshot'
     New-Item -ItemType Directory -Force $snapshot | Out-Null
-    $r = Invoke-NativeApp $exe @('apk-info', $apk, (Join-Path $work 'info.txt'), $snapshot)
+    $inspectionData = Join-Path $profileDir 'public-shell\desktop\apk-info-data'
+    $env:GESHER_PROPERTY_ROOT = Join-Path $work 'inherited property root'
+    $env:GESHER_PROPERTY_ROOT_SESSION = 'single-native-inspection-contract'
+    try {
+        $r = Invoke-NativeApp $exe @('apk-info', $apk, (Join-Path $work 'info.txt'), $snapshot)
+        Assert-NativeApp ($r.Env['ANDROID_DATA'] -eq (& $noDrive $inspectionData) -and
+            (Test-Path -LiteralPath $inspectionData -PathType Container)) 'apk-info creates its desktop runtime directory'
+        Assert-NativeApp ($r.Env['GESHER_PROPERTY_ROOT'] -eq '<unset>' -and
+            $r.Env['GESHER_PROPERTY_ROOT_SESSION'] -eq '<unset>' -and
+            $r.Env['GESHER_SANDBOX'] -eq 'appcontainer-trusted') 'apk-info clears inherited property roots and preserves sandbox policy'
+        Remove-Item -LiteralPath $inspectionData
+        [IO.File]::WriteAllText($inspectionData, 'not a directory')
+        $blocked = Invoke-NativeApp $exe @('apk-info', $apk, (Join-Path $work 'info.txt'))
+        Assert-NativeApp ($blocked.Code -ne 0 -and $blocked.Args.Count -eq 0) 'apk-info fails before VM startup if desktop data is unavailable'
+    } finally {
+        Remove-Item -LiteralPath $inspectionData -Force -ErrorAction SilentlyContinue
+        foreach ($name in 'GESHER_PROPERTY_ROOT', 'GESHER_PROPERTY_ROOT_SESSION') {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
+    }
     $main = Get-MainClassArguments $r
     Assert-NativeApp (($main -join '|') -eq "com.gesher.app.Launcher|apk-info|$(& $noDrive $apk)|$(& $noDrive (Join-Path $work 'info.txt'))|$(& $noDrive $snapshot)") "apk-info: $($main -join ' | ')"
     Assert-NativeApp ($r.Code -ne 0) 'a VM stand-in which produces no inspected report cannot claim successful private package metadata'
@@ -515,6 +534,26 @@ try {
         $env:GESHER_PROPERTY_ROOT_SESSION = 'single-' + $env:GESHER_PROPERTY_SESSION
         $env:GESHER_PROPERTY_ROOT = $staleRoot
         $env:GESHER_SANDBOX = 'appcontainer-trusted'
+
+        # Run the installed pre-consent stage directly. Calling the native
+        # wrapper with a successful report would contact the live private device.
+        $inputApk = Join-Path $helperWork 'components.apk'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../../dist/components.apk') -Destination $inputApk
+        $inspection = Join-Path $helperWork 'inspection.txt'
+        $payload = Join-Path $helperWork 'snapshot'
+        [void][IO.Directory]::CreateDirectory($payload)
+        $supervisor = Join-Path (Split-Path -Parent $AppPath) 'gesher-app.ps1'
+        $r = Invoke-NativeApp "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $supervisor, 'apk-info', $inputApk, $inspection, $payload)
+        Assert-NativeApp ($r.Code -eq 0) "installed apk-info bootstraps with sealed legacy data: $($r.Code) $($r.Output)"
+        $facts = [IO.File]::ReadAllLines($inspection)
+        Assert-NativeApp ($facts -ccontains 'package=com.gesher.components' -and $facts -ccontains 'version_code=1' -and
+            ($facts -cmatch '^inputs_sha256=[a-f0-9]{64}$').Count -eq 1) 'apk-info reports the real package, version and snapshot digest'
+        Assert-NativeApp ((Get-FileHash -LiteralPath (Join-Path $payload 'components.apk')).Hash -eq
+            (Get-FileHash -LiteralPath $inputApk).Hash) 'apk-info captured the inspected APK unchanged'
+        $inspectionProperties = Join-Path $helperWork 'public-shell\desktop\apk-info-data\system\gesher-properties'
+        Assert-NativeApp (@(Get-ChildItem -LiteralPath $inspectionProperties -Filter '*.area' -File).Count -gt 0) 'apk-info publishes its own desktop property area'
+
         $r = Invoke-NativeApp $AppPath @('public-shell-helper', 'report-installed', $report,
             (Join-Path $helperWork 'public-shell'), $receipt)
         Assert-NativeApp ($r.Code -eq 0) "installed PublicAppShell bootstraps with sealed legacy data and an invalid inherited property root: $($r.Code) $($r.Output)"
@@ -528,7 +567,7 @@ try {
         Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl
         Assert-NativeApp ([IO.File]::ReadAllText($legacyMarker) -ceq 'sealed legacy data' -and
             @(Get-ChildItem -LiteralPath $legacyData -Force).Count -eq 1) 'the helper leaves legacy data unchanged'
-        Write-Host 'PASS  installed PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
+        Write-Host 'PASS  installed apk-info and PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
     } finally {
         try {
             if ($null -ne $legacyAcl) { Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl }
