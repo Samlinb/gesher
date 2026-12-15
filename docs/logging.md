@@ -126,7 +126,15 @@ The installed protected runtime writes active logs under
 The profile hash is SHA256 of the native launcher's normalized profile encoded as
 UTF-16LE (the default profile hashes the empty string). Broker lifecycle records
 `protected-startup.log` and `protected-installation.log` are in the installed
-`Gesher Raw USB Broker` directory. The old profile logs still contain Control
+`Gesher Raw USB Broker` directory. When the system server ends before the
+device is ready, the startup record carries its own exit code when available
+(`system_server_exit=0x...`). The existing `broker_exit=0x...` field records a
+broker exit detected during the Binder-authority handshake. These codes may be
+an NTSTATUS such as `0xc0000135` when Windows could not start the process, or the
+status the guest exited with. They are the first clue when the process ended
+before writing its log. Failure to query an exit code does not change the
+startup failure's original status or stage.
+The old profile logs still contain Control
 Center diagnostics and pre-migration history, but are not the active device logs.
 
 The Control Center's **Open logs location** resolves the current native location

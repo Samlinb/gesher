@@ -319,6 +319,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure text test compilation failed' }
           & .\launch-failure-text-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure paragraph direction checks failed' }
+      - name: Protected startup record keeps the exit code of the process that ended it
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests/native/protected_startup_exits_test.cc /Fe:protected-startup-exits-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected startup exits test compilation failed' }
+          & .\protected-startup-exits-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected startup exit checks failed' }
       - name: APK information file parsing for the install confirmation
         if: ${{ !cancelled() }}
         shell: pwsh

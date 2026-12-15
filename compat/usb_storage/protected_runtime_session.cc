@@ -30,6 +30,7 @@
 #include "binder_listener_factory.h"
 #include "block_session.h"
 #include "protected_signal.h"
+#include "protected_startup_exits.h"
 #include "protected_profile_name.h"
 #include "protected_owner_journal.h"
 #include "protected_owner_marker.h"
@@ -302,7 +303,7 @@ DWORD AdoptRuntimeDirectory(const std::wstring& path, PSID runtime_user) {
 enum class LifecycleLog { kStartup, kInstallation };
 void RecordStartup(const std::wstring& directory, const char* stage, DWORD status,
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
-                   std::optional<DWORD> broker_exit = std::nullopt,
+                   const StartupExits& exits = {},
                    std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr,
                    LifecycleLog log = LifecycleLog::kStartup) noexcept {
   struct PreserveError {
@@ -341,16 +342,12 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
       if (!IsWellKnownSid(principal, WinLocalSystemSid) &&
           !IsWellKnownSid(principal, WinBuiltinAdministratorsSid)) return;
     }
-    char broker[32]{};
-    if (broker_exit) {
-      std::snprintf(broker, sizeof(broker), " broker_exit=0x%08lx",
-                    static_cast<unsigned long>(*broker_exit));
-    }
+    const std::string exit_fields = StartupExitFields(exits);
     char record[1024]{};
     const int length = std::snprintf(record, sizeof(record),
         "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s\r\n",
         stage, static_cast<unsigned long>(status), static_cast<unsigned long>(cleanup.profile_error.load()),
-        static_cast<unsigned long>(cleanup.privilege_restore_error), static_cast<unsigned long>(cleanup.portable_commit_error.load()), launch_stage, broker,
+        static_cast<unsigned long>(cleanup.privilege_restore_error), static_cast<unsigned long>(cleanup.portable_commit_error.load()), launch_stage, exit_fields.c_str(),
         runtime_acl_phase ? " runtime_acl_phase=" : "", runtime_acl_phase ? runtime_acl_phase : "",
         static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data());
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(record)) return;
@@ -634,7 +631,7 @@ class Session {
   const char* runtime_acl_phase() const { return runtime_acl_phase_; }
   void TakeRuntimeAclDetail(std::string* detail) { detail->swap(runtime_acl_detail_); }
   const char* launch_stage() const { return launch_stage_; }
-  std::optional<DWORD> broker_exit() const { return broker_exit_; }
+  StartupExits startup_exits() const { return {broker_exit_, system_server_exit_}; }
  private:
   DWORD PrepareData(HANDLE desktop, const std::wstring& executable);
   DWORD MigrateDesktopData(HANDLE desktop);
@@ -737,6 +734,7 @@ class Session {
   uint64_t next_id_ = 3;
   bool application_started_ = false;
   std::optional<DWORD> broker_exit_;
+  std::optional<DWORD> system_server_exit_;
   const char* startup_stage_ = "runtime.begin";
   std::string runtime_acl_detail_;
   const char* runtime_acl_phase_ = nullptr;
@@ -1548,7 +1546,7 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
 DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload) {
   const auto failure = [this](DWORD status, const char* phase) {
-    RecordStartup(directory_, phase, status, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
+    RecordStartup(directory_, phase, status, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
     return status;
   };
   if (!entry.system_server || !entry.initialized || request.pid || request.start_time || request.uid ||
@@ -1559,7 +1557,7 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   const std::wstring package = Wide(raw_package), owner = Wide(raw_owner);
   if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
   if (request.operation == wire::Operation::kRetireInstallation) return RetireOwner(package, owner);
-  RecordStartup(directory_, "installation.begin", ERROR_SUCCESS, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
+  RecordStartup(directory_, "installation.begin", ERROR_SUCCESS, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
   Entry marker; marker.package = package; marker.installation = owner;
   Handle owner_pin; DWORD status = PinOwner(marker, &owner_pin);
   if (status != ERROR_SUCCESS) return failure(status, "installation.pin-owner");
@@ -1601,7 +1599,7 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
         // fenced (it stays revoked, nothing can run it) and let the same request
         // that left it pending, or the next launch, finish or retry it.
         RecordStartup(directory_, "installation.restore-deferred-pending-transition", ERROR_SUCCESS, {}, "none",
-            std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
+            {}, {}, nullptr, LifecycleLog::kInstallation);
         return ERROR_SUCCESS;
       }
       PrivatePackageMode mode{};
@@ -1623,7 +1621,7 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     revoked_installations_.erase(key);
     status = ProtectedRevocationMarker(revocation_path, false);
     if (status != ERROR_SUCCESS) return failure(status, "installation.clear-revoke-marker");
-    RecordStartup(directory_, "installation.restored", ERROR_SUCCESS, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
+    RecordStartup(directory_, "installation.restored", ERROR_SUCCESS, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
   }
   return ERROR_SUCCESS;
 }
@@ -3012,6 +3010,9 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
     }
     if (!found) {
       if (WaitForSingleObject(server->launch->process(), 0) == WAIT_OBJECT_0) {
+        // Exit-code diagnostics must not change early-exit classification if
+        // querying the optional detail fails.
+        system_server_exit_ = ExitCodeIfEnded(server->launch->process());
         startup_stage_ = "runtime.system-server-exited-before-ready";
         return ERROR_PROCESS_ABORTED;
       }
@@ -3804,7 +3805,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   ProtectedIdentityCleanup cleanup;
   const char* stage = "runtime.import-selection";
   const char* launch_stage = "none";
-  std::optional<DWORD> broker_exit;
+  StartupExits exits;
   std::string runtime_acl_detail;
   const char* runtime_acl_phase = nullptr;
   DWORD status = ERROR_SUCCESS;
@@ -3816,7 +3817,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
       status = session.Run(executable, std::move(selected));
       stage = session.startup_stage();
       launch_stage = session.launch_stage();
-      broker_exit = session.broker_exit();
+      exits = session.startup_exits();
       session.TakeRuntimeAclDetail(&runtime_acl_detail);
       runtime_acl_phase = session.runtime_acl_phase();
     }  // Guest teardown and profile unload finish before reporting the status.
@@ -3829,7 +3830,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   }
   if (status != ERROR_SUCCESS || cleanup.profile_error.load() != ERROR_SUCCESS ||
       cleanup.privilege_restore_error != ERROR_SUCCESS) {
-    RecordStartup(directory, stage, status, cleanup, launch_stage, broker_exit, runtime_acl_detail, runtime_acl_phase);
+    RecordStartup(directory, stage, status, cleanup, launch_stage, exits, runtime_acl_detail, runtime_acl_phase);
   }
   if (status != ERROR_SUCCESS) return status;
   const DWORD profile_error = cleanup.profile_error.load();
@@ -3866,7 +3867,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
         // Static phase and Windows status only, as for one-APK startup. Never
         // log caller arguments, profile names, paths or private account values.
         RecordStartup(directory_, session_->startup_stage(), result, cleanup_,
-            session_->launch_stage(), session_->broker_exit());
+            session_->launch_stage(), session_->startup_exits());
       }
       SetEvent(stop_.get());
       status_.store(result);
@@ -3908,10 +3909,10 @@ class DesktopRealm final : public PrivateDesktopRealm {
     if (worker_.joinable()) worker_.join();
     const char* failed_stage = session_->startup_stage();
     const char* failed_launch = session_->launch_stage();
-    const auto broker_exit = session_->broker_exit();
+    const auto exits = session_->startup_exits();
     session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
     const DWORD status = status_.load();
-    if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, broker_exit);
+    if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, exits);
     else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
       RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
     return status != ERROR_SUCCESS ? status : cleanup_.portable_commit_error.load() != ERROR_SUCCESS ? cleanup_.portable_commit_error.load() : cleanup_.profile_error.load() != ERROR_SUCCESS ?
