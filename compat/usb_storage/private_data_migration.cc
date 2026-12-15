@@ -377,7 +377,8 @@ std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_v
   }
   return result;
 }
-std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identities = true) {
+std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identities = true,
+                                     const char** source_stage = nullptr) {
   Digest hash;
   for (const auto& node : nodes) {
     hash.Add(node.relative.c_str(), (node.relative.size() + 1) * sizeof(wchar_t)); if (identities) hash.Add(&node.id, sizeof(node.id));
@@ -387,7 +388,10 @@ std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identi
     if (node.fifo) hash.Add(&kReparseTagLxFifo, sizeof(kReparseTagLxFifo));
     const auto ea = Eas(node.file.value); hash.Add(ea.data(), ea.size());
     if (!node.directory) { const auto bytes = HashFile(node.file.value); hash.Add(bytes.data(), bytes.size()); }
-    Need(Streams(node.file.value).size() == node.streams.size(), ERROR_RETRY);
+    if (Streams(node.file.value).size() != node.streams.size()) {
+      if (source_stage) *source_stage = "data.private-migration.source-streams-changed";
+      throw Failure{ERROR_RETRY};
+    }
     for (const auto& stream : node.streams) { hash.Add(stream.name.c_str(), (stream.name.size() + 1) * 2); const auto bytes = HashFile(stream.file.value); hash.Add(bytes.data(), bytes.size()); }
   }
   return hash.Finish();
@@ -616,6 +620,37 @@ void Retire(std::vector<Node>* remaining, const std::vector<Original>& originals
     }
   }
 }
+// Phase one can be resumed after a partial seal. Reject a replaced root
+// before readonly_intent can record or clear attributes on unrelated files.
+std::vector<Node> InventoryMigrationSource(const PrivateDataMigration& migration, HANDLE source,
+    HANDLE journal, Journal& state, bool fresh,
+    const std::function<bool(HANDLE, std::wstring_view, std::wstring_view)>& readonly_intent) {
+  const auto mark = [&migration](const char* phase) { if (migration.diagnostic_stage) *migration.diagnostic_stage = phase; };
+  const auto check_root = [&] {
+    mark("data.private-migration.source-identity");
+    const auto id = Id(source);
+    if (fresh) state.source = id;
+    else if (!Same(state.source, id)) {
+      mark("data.private-migration.source-root-mismatch");
+      throw Failure{ERROR_RETRY};
+    }
+  };
+  check_root();
+  mark("data.private-migration.source-inventory");
+  auto nodes = Inventory(source, {}, true, readonly_intent, fresh ? SourceAuthorization(migration) : nullptr);
+  mark("data.private-migration.source-digest");
+  const auto inventory = InventoryDigest(nodes, true, migration.diagnostic_stage);
+  check_root();
+  if (fresh) {
+    mark("data.private-migration.source-journal-write");
+    state.inventory = inventory;
+    Save(journal, state);
+  } else if (state.inventory != inventory) {
+    mark("data.private-migration.source-inventory-mismatch");
+    throw Failure{ERROR_RETRY};
+  }
+  return nodes;
+}
 } // namespace
 
 DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
@@ -741,12 +776,8 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     if (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) ClearReadOnly(metadata.value);
     return record != readonly_records.end();
   };
-  if (fresh) state.source = Id(source->get());
   if (fresh || state.phase == 1) {
-    mark("data.private-migration.source-inventory");
-    auto nodes = Inventory(source->get(), {}, true, readonly_intent, fresh ? SourceAuthorization(migration) : nullptr); const auto inventory = InventoryDigest(nodes);
-    if (fresh) { state.source = Id(source->get()); state.inventory = inventory; Save(journal.value, state); }
-    else Need(Same(state.source, Id(source->get())) && state.inventory == inventory, ERROR_RETRY);
+    auto nodes = InventoryMigrationSource(migration, source->get(), journal.value, state, fresh, readonly_intent);
     mark("data.private-migration.source-seal");
     for (const auto& node : nodes) { security.Seal(node.file.value); security.Verify(node.file.value); }
     CopyTree(nodes, recovery.value, security, migration, false);

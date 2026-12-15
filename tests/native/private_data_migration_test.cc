@@ -18,6 +18,62 @@ void PutEa(const std::wstring& path) {
   using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG); auto set = reinterpret_cast<Set>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetEaFile")); IO_STATUS_BLOCK io{};
   Check(set && set(file.value, &io, bytes.data(), static_cast<ULONG>(bytes.size())) >= 0, "real EA setup"); Check(!Eas(file.value).empty(), "real EA exists");
 }
+void CheckSourceResume(const std::wstring& base, HANDLE token) {
+  const auto source = base + L"-original", replacement = base + L"-replacement", path = base + L".journal";
+  Check(CreateDirectoryW(source.c_str(), nullptr) && CreateDirectoryW(replacement.c_str(), nullptr), "resume roots");
+  const auto leaf = source + L"\\record", other = replacement + L"\\record";
+  Put(leaf, {1}); Put(other, {1});
+  Check(SetFileAttributesW(other.c_str(), FILE_ATTRIBUTE_READONLY), "replacement marker");
+  {
+    auto root = File(source, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto replaced = File(replacement, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto journal = File(path, GENERIC_READ | GENERIC_WRITE, 0, CREATE_NEW);
+    const char* stage = "";
+    PrivateDataMigration migration;
+    migration.desktop_token = token;
+    migration.diagnostic_stage = &stage;
+    Journal state;
+    bool inspected = false;
+    const auto intent = [&](HANDLE parent, std::wstring_view name, std::wstring_view) {
+      inspected = true;
+      Handle metadata(Open(parent, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, FILE_OPEN, false, 0));
+      ClearReadOnly(metadata.value);
+      return false;
+    };
+    const auto scan = [&](HANDLE directory, bool fresh) {
+      inspected = false;
+      try {
+        const auto nodes = InventoryMigrationSource(migration, directory, journal.value, state, fresh, intent);
+        Check(nodes.size() == 2, "resume source contains one file");
+        return DWORD(ERROR_SUCCESS);
+      } catch (const Failure& failure) { return failure.code; }
+    };
+    Check(scan(root.value, true) == ERROR_SUCCESS && inspected, "fresh source inventory");
+    const auto original = ReadSmall(journal.value);
+    Check(original.size() == sizeof(state), "durable source journal");
+    std::memcpy(&state, original.data(), sizeof(state));
+    Check(state.version == 2 && state.phase == 1 && Same(state.source, Id(root.value)), "source journal binding");
+    Check(scan(root.value, false) == ERROR_SUCCESS && inspected, "unchanged source resumes");
+    Check(scan(replaced.value, false) == ERROR_RETRY && !inspected &&
+        !std::strcmp(stage, "data.private-migration.source-root-mismatch"), "reject replacement before metadata callback");
+    const DWORD attributes = GetFileAttributesW(other.c_str());
+    Check(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY), "replacement kept read-only");
+    const auto rewrite = [&](BYTE value) {
+      auto file = File(leaf, GENERIC_READ | GENERIC_WRITE, 0);
+      Write(file.value, {&value, 1});
+    };
+    rewrite(2);
+    Check(scan(root.value, false) == ERROR_RETRY && inspected &&
+        !std::strcmp(stage, "data.private-migration.source-inventory-mismatch"), "reject changed contents");
+    Check(ReadSmall(journal.value) == original && !std::memcmp(&state, original.data(), sizeof(state)),
+        "failed resume never advances or replaces journal");
+    rewrite(1);
+    Check(scan(root.value, false) == ERROR_SUCCESS, "original source can still resume");
+  }
+  Check(SetFileAttributesW(other.c_str(), FILE_ATTRIBUTE_NORMAL), "clear replacement marker");
+  Check(DeleteFileW(other.c_str()) && DeleteFileW(leaf.c_str()) && DeleteFileW(path.c_str()), "delete resume files");
+  Check(RemoveDirectoryW(source.c_str()) && RemoveDirectoryW(replacement.c_str()), "delete resume roots");
+}
 }
 int wmain() try {
   HANDLE raw_token = nullptr; Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &raw_token), "token"); Handle token(raw_token);
@@ -61,6 +117,8 @@ int wmain() try {
   Check(RemoveDirectoryW((publish_parent + L"\\other").c_str()), "remove other generation");
   Check(RemoveDirectoryW(publish_parent.c_str()), "remove publication parent");
   std::puts("retained-parent publication, stable FileID and nonreplacement passed");
+  primitive_phase = "source inventory journal resume";
+  CheckSourceResume(base, token.value);
   const auto source = base + L"-source", recovery = base + L"-recovery";
   primitive_phase = "data inventory and retirement";
   Check(CreateDirectoryW(source.c_str(), nullptr), "source dir"); Check(CreateDirectoryW(recovery.c_str(), nullptr), "recovery dir");
@@ -84,6 +142,18 @@ int wmain() try {
   auto metadata = File(leaf, WRITE_DAC | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
   auto nodes = Inventory(root.value, {}, true); std::puts("source inventory passed"); auto saved_nodes = Inventory(backup.value); std::puts("backup inventory passed");
   Check(InventoryDigest(nodes, false) == InventoryDigest(saved_nodes, false), "ADS and content preserved");
+  {
+    // Model a stale stream listing against the real retained NTFS file.
+    Check(nodes.size() == 2 && nodes[1].streams.size() == 1, "named stream present");
+    auto streams = std::move(nodes[1].streams);
+    nodes[1].streams.clear();
+    const char* stage = "";
+    bool retry = false;
+    try { InventoryDigest(nodes, true, &stage); }
+    catch (const Failure& failure) { retry = failure.code == ERROR_RETRY; }
+    Check(retry && !std::strcmp(stage, "data.private-migration.source-streams-changed"), "stream count mismatch reason");
+    nodes[1].streams = std::move(streams);
+  }
   std::puts("exclusive ADS snapshot passed");
   const auto identities = ReadManifest(Manifest(nodes)); Retire(&nodes, identities, saved_nodes);
   // A metadata handle can retain a visible delete-pending tombstone. It must
