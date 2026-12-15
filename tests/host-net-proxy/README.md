@@ -1,6 +1,6 @@
 # Proxy configuration and SOCKS5 contracts
 
-Run with Python 3, Git and a JDK 11 or newer:
+Run with Python 3, Git, a C++20 compiler and a JDK 11 or newer:
 
 ```sh
 python3 tests/host-net-proxy/run.py --java-home "$JAVA_HOME"
@@ -45,3 +45,10 @@ explicit SOCKS proxy; the fixture does not claim that Android transparently
 tunnels ordinary sockets. The host PAC dependency is a selector marker that
 throws if asked to evaluate a URL: actual WinHTTP PAC evaluation and Internet
 Options change notifications require Windows integration checks.
+
+The host suite also sends the Java-produced SOCKS, HTTP and direct-mode
+environment entries through the private authority’s unchanged C++ admission
+predicate. It checks refusal of unrelated variables, embedded NULs and oversized
+entries. This exercises the configuration boundary, without creating a Windows
+process or establishing that a reporter selected a proxy. Use
+`--authority-source-ref REV` to run the same check against an older revision.

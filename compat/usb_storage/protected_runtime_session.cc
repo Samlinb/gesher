@@ -802,7 +802,7 @@ bool Session::AllowedEnvironment(const std::wstring& value, bool command) const 
   // It changes guest Build properties, never the authority's native executable.
   if (key == L"GESHER_APP_ABI") return !command && value == L"GESHER_APP_ABI=arm64-v8a";
   for (const wchar_t* allowed : {L"GESHER_DISPLAY", L"GESHER_APP_WINDOW", L"GESHER_SEPARATE_WINDOWS",
-      L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED", L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
+      L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED", L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"ALL_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
     if (key == allowed) return true;
   }
   if (command) {

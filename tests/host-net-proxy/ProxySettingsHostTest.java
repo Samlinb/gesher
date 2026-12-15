@@ -152,6 +152,14 @@ public final class ProxySettingsHostTest {
     }
 
     private static Map<String, String> environment(String packageName) {
+        String output = System.getProperty("gesher.test.environment");
+        if (output != null) {
+            try {
+                java.nio.file.Files.write(Path.of(output), ProxySetting.environment(packageName),
+                        StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.APPEND);
+            } catch (java.io.IOException failure) { throw new AssertionError(failure); }
+        }
         Map<String, String> result = new HashMap<>();
         for (String item : ProxySetting.environment(packageName)) {
             int equals = item.indexOf('=');

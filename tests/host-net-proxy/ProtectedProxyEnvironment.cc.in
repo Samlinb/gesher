@@ -1,0 +1,35 @@
+// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+class Session {
+ public:
+  bool AllowedEnvironment(const std::wstring&, bool command = false) const;
+};
+@PREDICATE@
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  std::ifstream input(argv[1]);
+  if (!input) return 2;
+  Session authority;
+  unsigned count = 0;
+  for (std::string line; std::getline(input, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const std::wstring entry(line.begin(), line.end());
+    if (!authority.AllowedEnvironment(entry)) {
+      std::cerr << "Authority rejected production proxy entry " << line.substr(0, line.find('=')) << '\n';
+      return 1;
+    }
+    ++count;
+  }
+  if (!input.eof() || count < 15) { std::cerr << "Incomplete proxy fixture: " << count << " entries\n"; return 2; }
+  for (const auto* forbidden : {L"ANDROID_DATA=other", L"GESHER_MICROG_INPUT=other", L"PATH=other",
+       L"LD_PRELOAD=other", L"ALL_PROXY", L"UNKNOWN=value"}) {
+    if (authority.AllowedEnvironment(forbidden)) return 1;
+  }
+  if (authority.AllowedEnvironment(std::wstring(L"ALL_PROXY=") + std::wstring(8192, L'x')) ||
+      authority.AllowedEnvironment(std::wstring(L"ALL_PROXY=ok\0bad", 16))) return 1;
+  std::cout << "PASS private authority accepts " << count
+            << " production proxy entries and refuses unrelated or malformed variables\n";
+}

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -156,6 +157,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"))
     parser.add_argument("--proxy-source", type=Path, help="pinned AOSP Proxy.java, original or repository-patched")
+    parser.add_argument("--authority-source-ref", help="Run the same admission check against an older revision")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     proxy_source = args.proxy_source or root / "third_party/aosp/frameworks/base/core/java/android/net/Proxy.java"
@@ -191,9 +193,25 @@ def main():
                         *map(str, sources)], check=True, timeout=90)
         environment = os.environ.copy()
         environment.pop("GESHER_PROXY", None)
-        subprocess.run([java, "-Dgesher.test.data=" + str(work / "data"), "-cp", str(classes),
+        subprocess.run([java, "-Dgesher.test.data=" + str(work / "data"), "-Dgesher.test.environment=" + str(work / "environment.txt"), "-cp", str(classes),
                         "com.gesher.net.ProxySettingsHostTest"],
                        env=environment, check=True, timeout=90)
+        # Execute the authority's actual predicate on entries serialized by
+        # production Java above. Windows token/process creation is not used.
+        sys.path.insert(0, str(root / "tools"))
+        from test_install_metadata_comparison import method
+        path = "compat/usb_storage/protected_runtime_session.cc"
+        native = (subprocess.check_output(["git", "show", args.authority_source_ref + ":" + path],
+                                         cwd=root, text=True) if args.authority_source_ref
+                  else (root / path).read_text(encoding="utf-8"))
+        predicate = method(native, "bool Session::AllowedEnvironment(")
+        fixture = work / "admission.cc"
+        fixture.write_text(Path(__file__).with_name("ProtectedProxyEnvironment.cc.in").read_text(
+                encoding="utf-8").replace("@PREDICATE@", predicate), encoding="utf-8")
+        binary = work / ("admission" + suffix)
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                        str(fixture), "-o", str(binary)], check=True, timeout=60)
+        subprocess.run([str(binary), str(work / "environment.txt")], check=True, timeout=15)
 
 
 if __name__ == "__main__":
