@@ -36,6 +36,10 @@ std::wstring DescriptorPath(HANDLE file);
 std::optional<rooted_storage_wire::Op> LookupBootstrap(const std::wstring& mapped);
 int OpenBootstrap(rooted_storage_wire::Op operation, HANDLE* file);
 
+// Directory cursors are reopened from the held list capability, not its
+// host name. Unlike HasBroker(), this excludes SystemServer.
+bool UsesDirectoryBroker();
+
 // Installed guests query the device broker. Standalone guests use their
 // rooted-storage host when one is present.
 bool HasBroker();

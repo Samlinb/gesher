@@ -2297,7 +2297,7 @@ jobs:
           # The device's processes log how they execute (checked below, ADR 0081).
           $env:GESHER_LOG_EXECUTION = '1'
           # CardWake (#407) looks up UsbManager during Activity.onCreate.
-          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --headless --ez com.gesher.lifecycle.CHECK_USB_SERVICE true --ez com.gesher.lifecycle.CHECK_ANDROID_DATA true --ez com.gesher.lifecycle.CHECK_SYSTEM_LINKER true 2>&1 | Out-String
+          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --headless --ez com.gesher.lifecycle.CHECK_USB_SERVICE true --ez com.gesher.lifecycle.CHECK_ANDROID_DATA true --ez com.gesher.lifecycle.CHECK_SHARED_DIRECTORY true --ez com.gesher.lifecycle.CHECK_SYSTEM_LINKER true 2>&1 | Out-String
           $code = $LASTEXITCODE
           Remove-Item Env:GESHER_LOG_EXECUTION
           Write-Host "gesher-app lifecycle.apk (exit $code):"
@@ -2306,6 +2306,7 @@ jobs:
               $out -notmatch '(?m)^installed\tcom\.gesher\.lifecycle\t' -or $out -notmatch 'LifecycleActivity onResume' -or
               $out -notmatch 'LifecycleActivity onCreate: USB service available' -or
               $out -notmatch 'LifecycleActivity Android data capacity and device-state isolation verified' -or
+              $out -notmatch 'LifecycleActivity shared directory enumeration verified' -or
               $out -notmatch 'LifecycleActivity verified the read-only x86-64 system linker file and mapping') {
             Get-Content "$env:LOCALAPPDATA\Gesher\logs\*.log" -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host
             throw "The installed gesher-app did not run lifecycle.apk on the Gesher device (exit $code)"

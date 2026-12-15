@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sqlite3.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <gesher/storage_policy.h>
 #include <gesher/binder_endpoint.h>
@@ -17,7 +18,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <sys/stat.h>
 #include "services_zygote.h"
 
 namespace {
@@ -66,6 +66,13 @@ bool List(const std::string& path, const char* expected) {
   }
   closedir(dir);
   return found;
+}
+
+bool ListingDenied(const std::string& path) {
+  DIR* dir = opendir(path.c_str());
+  if (!dir) return errno == EACCES;
+  closedir(dir);
+  return false;
 }
 
 bool CheckSqliteAccess(const std::string& path, bool expected_write) {
@@ -170,15 +177,21 @@ int Guest(const fs::path& dir, const std::wstring& mode) {
     ok &= CheckLivePolicy(photo);
   } else if (mode == L"scoped") {
     ok &= Check(Denied(photo) && Denied(movie), "scoped grants are mediated through providers");
+    ok &= Check(ListingDenied(root), "scoped caller cannot list the shared root");
   } else {
     const auto made = root + "/new";
     const auto first = made + "/first.txt";
     const auto second = made + "/second.txt";
     ok &= Check(CheckSqliteAccess(photo, true) && CheckSqliteAccess(root + "/DCIM", true),
         "SQLite reports the authenticated manager write grant for a file and directory");
-    ok &= Check(Read(movie, 'V') && mkdir(made.c_str(), 0755) == 0 && Write(first) &&
-        rename(first.c_str(), second.c_str()) == 0 && Read(second, 'x') && unlink(second.c_str()) == 0 &&
-        rmdir(made.c_str()) == 0, "manager reads and writes through actual rooted file operations");
+    ok &= Check(Read(movie, 'V') && mkdir(made.c_str(), 0755) == 0 && Write(first),
+        "manager creates a shared directory and child");
+    ok &= Check(List(root, "new") && List(made, "first.txt") && List(root, "new"),
+        "manager lists the new directory on fresh root cursors and can list the child");
+    ok &= Check(ListingDenied(root + "/Android/data"), "manager cannot list private siblings");
+    ok &= Check(rename(first.c_str(), second.c_str()) == 0 && Read(second, 'x') &&
+        unlink(second.c_str()) == 0 && rmdir(made.c_str()) == 0,
+        "manager reads and writes through actual rooted file operations");
   }
   return !ok;
 }

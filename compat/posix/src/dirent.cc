@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <windows.h>
 
@@ -190,7 +191,7 @@ bool DirectoryOfHandle(HANDLE h, std::string* path, bool* on_disk) {
     // A contained descriptor needs no path to enumerate. Keep an immutable
     // identity key solely for the process-local stream cache; reopen through
     // its authenticated broker using the actual descriptor, never this key.
-    if (gesher::binder_endpoint::Current().IsGuest()) {
+    if (gesher::storage_root::UsesDirectoryBroker()) {
       *path = "gesher-directory:" + std::to_string(info.dwVolumeSerialNumber) + ":" +
           std::to_string(info.nFileIndexHigh) + ":" + std::to_string(info.nFileIndexLow);
       return true;
@@ -391,7 +392,7 @@ bool OpenDirectory(HANDLE fd_handle, std::atomic<HANDLE>* slot, bool* gone) {
     *gone = true;
     return false;
   }
-  if (gesher::binder_endpoint::Current().IsGuest()) {
+  if (gesher::storage_root::UsesDirectoryBroker()) {
     HANDLE reopened = INVALID_HANDLE_VALUE;
     const int error = gesher::binder_endpoint::ReopenDirectory(fd_handle, &reopened);
     if (error != 0) return errno = error, false;
@@ -607,9 +608,8 @@ DIR* fdopendir(int fd) {
     std::string path;
     bool on_disk;
     if (!DirectoryOfHandle(snapshot->handle, &path, &on_disk)) return nullptr;
-    // Guest enumeration reopens only the already-held capability through its
-    // authenticated authority. Ordinary app callers retain the permission
-    // check previously performed by Open(path), against this actual object.
+    // Reopening an installed app's cursor through the broker must not
+    // remove its existing fdopendir check on the original handle.
     if (on_disk && !gesher::binder_endpoint::Current().IsGuest() &&
         !gesher::CheckExternalStorageHandle(snapshot->handle, gesher::AccessKind::kRead)) return nullptr;
   }

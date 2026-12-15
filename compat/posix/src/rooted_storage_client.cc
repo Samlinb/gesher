@@ -21,6 +21,15 @@ namespace {
 namespace wire = rooted_storage_wire;
 static_assert(sizeof(wchar_t) == 2);
 
+bool IsIsolatedInstalledApp() {
+  if (!binder_endpoint::IsInstalledApplication()) return false;
+  static const bool isolated = [] {
+    process_identity::Process self;
+    return process_identity::ReadLiveProcess(GetCurrentProcess(), &self) && self.principal.container.size != 0;
+  }();
+  return isolated;
+}
+
 std::wstring AbsoluteDosPath(std::wstring path) {
   if (path.starts_with(L"\\\\?\\UNC\\")) path.replace(0, 8, L"\\\\");
   if (path.size() >= 7 && path.starts_with(L"\\\\?\\") && path[5] == L':') path.erase(0, 4);
@@ -131,6 +140,12 @@ int Call(wire::Op operation, const Selection& path, const Selection& target, uin
 }
 }  // namespace
 
+bool UsesDirectoryBroker() {
+  // The installed private runtime does not inherit the developer guest
+  // Startup record. Use the same container check as shared-storage opens.
+  return binder_endpoint::Current().IsGuest() || IsIsolatedInstalledApp();
+}
+
 bool HasBroker() {
   if (usb_storage::ProtectedRuntimeEnabled()) return true;
   const auto& binding = binder_endpoint::Current();
@@ -170,12 +185,7 @@ Selection Lookup(const std::wstring& mapped) {
   }
   const auto& state = cohost_bootstrap::Current();
   if (!state || state.storage_pipe.empty()) {
-    if (!binder_endpoint::IsInstalledApplication()) return {};
-    static const bool isolated = [] {
-      process_identity::Process self;
-      return process_identity::ReadLiveProcess(GetCurrentProcess(), &self) && self.principal.container.size != 0;
-    }();
-    if (!isolated) return {};
+    if (!IsIsolatedInstalledApp()) return {};
     if (HasPcStorageMapping(mapped)) return {true,0,wire::kInstalledPc,AbsoluteDosPath(mapped)};
     static const std::wstring media = [] {
       const auto data = ExternalStorageDataRoot();

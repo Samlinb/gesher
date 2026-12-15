@@ -93,6 +93,9 @@ public class LifecycleActivity extends Activity {
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.REQUEST_PERMISSIONS", false)) {
             requestPermissions(new String[] {android.Manifest.permission.CAMERA}, 7);
         }
+        if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_SHARED_DIRECTORY", false)) {
+            checkSharedDirectory();
+        }
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.RUN_NATIVE_CHILD", false)) {
             checkNativeChildren();
         }
@@ -174,6 +177,26 @@ public class LifecycleActivity extends Activity {
             }
         }
         report("LifecycleActivity Android data capacity and device-state isolation verified");
+    }
+
+    private void checkSharedDirectory() {
+        // Exercise the installed app bootstrap and shared-storage broker
+        // without requesting access to anyone else's files.
+        File parent = getExternalFilesDir(null);
+        if (parent == null) throw new AssertionError("External files directory unavailable");
+        File child = new File(parent, "listing-" + java.util.UUID.randomUUID());
+        if (!child.mkdir()) throw new AssertionError("Shared directory creation failed");
+        try {
+            for (int pass = 0; pass < 2; ++pass) {
+                File[] entries = parent.listFiles();
+                if (entries == null || !java.util.Arrays.asList(entries).contains(child)) {
+                    throw new AssertionError("Missing shared directory on listing " + pass);
+                }
+            }
+        } finally {
+            if (!child.delete()) throw new AssertionError("Shared directory cleanup failed");
+        }
+        report("LifecycleActivity shared directory enumeration verified");
     }
 
     private String command(String... command) throws IOException, InterruptedException {
