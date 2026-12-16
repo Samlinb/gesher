@@ -182,6 +182,20 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
 
 ## Cameras
 
+For a manual check on a Windows PC with a real camera, build the optional
+`physical_camera_probe` target and run `physical_camera_probe.exe --check-live-camera`.
+It opens the first usable physical camera, requests five NV12 frames and exits
+without saving or displaying them. It rejects the test-camera setting. This
+exercises the broker's Media Foundation discovery and revocable capture code
+in the test process. An installed app still needs separate permission, broker
+and preview checks.
+
+During protected discovery a device missing from the usable list now has a
+diagnostic by index (missing identifier, reader error, first native type
+error or no supported sizes). When every probe failed transiently within
+1.5 seconds, the broker waits 150 ms and enumerates once more before the
+app caches its camera list. A permission denial rules out this retry.
+
 - NDK Camera2 (`compat/devices/camera_ndk.cc`) provides `ACameraManager_*`
   enumeration and `ACameraDevice` open/close over the same Camera2 service.
   Camera characteristics, capture requests and sessions are not implemented,

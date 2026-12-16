@@ -6,6 +6,7 @@
 #include "camera_mf.h"
 
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <stdio.h>
@@ -307,11 +308,15 @@ bool Preferred(const Mode& m, const Mode& o) {
 }
 
 // Every usable native type (UsableType, an even size), in the device's order.
-std::vector<Mode> NativeTypes(IMFSourceReader* reader) {
+std::vector<Mode> NativeTypes(IMFSourceReader* reader, HRESULT* first_error = nullptr) {
   std::vector<Mode> types;
   for (DWORD i = 0;; ++i) {
     IMFMediaType* type = nullptr;
-    if (FAILED(reader->GetNativeMediaType(kFirstVideoStream, i, &type))) break;
+    HRESULT hr = reader->GetNativeMediaType(kFirstVideoStream, i, &type);
+    if (FAILED(hr)) {
+      if (!i && first_error) *first_error = hr;
+      break;
+    }
     UINT64 packed = 0;
     if (SUCCEEDED(type->GetUINT64(kMtFrameSize, &packed))) {
       Mode m;
@@ -335,9 +340,9 @@ std::vector<Mode> NativeTypes(IMFSourceReader* reader) {
 }
 
 // The device's native modes (each size at its fastest usable type), largest first.
-std::vector<Mode> NativeModes(IMFSourceReader* reader) {
+std::vector<Mode> NativeModes(const std::vector<Mode>& types) {
   std::vector<Mode> modes;
-  for (const Mode& m : NativeTypes(reader)) {
+  for (const Mode& m : types) {
     auto same = std::find_if(modes.begin(), modes.end(), [&](const Mode& o) {
       return o.width == m.width && o.height == m.height;
     });
@@ -368,12 +373,12 @@ int WholeFps(const Mode& m) {
   return static_cast<int>(static_cast<double>(m.rate_num) / m.rate_den + 0.05);
 }
 
-void SetModes(Device* d, IMFSourceReader* reader) {
-  const std::vector<Mode> types = NativeTypes(reader);
+void SetModes(Device* d, IMFSourceReader* reader, HRESULT* first_error = nullptr) {
+  const std::vector<Mode> types = NativeTypes(reader, first_error);
   d->sizes.clear();
   d->min_frame_durations_ns.clear();
   d->frame_durations_ns.clear();
-  for (const Mode& m : NativeModes(reader)) {
+  for (const Mode& m : NativeModes(types)) {
     d->sizes.emplace_back(m.width, m.height);
     d->min_frame_durations_ns.push_back(FrameDurationNs(m));
     // Every rate the size is offered at, fastest first.
@@ -832,11 +837,19 @@ HRESULT NewTestReader(IMFMediaSource** source, IMFSourceReader** reader) {
   return NewReaderFor(source, reader);
 }
 
-std::vector<Device> FindDevices(std::string* status, bool include_test) {
+bool TransientProbeFailure(HRESULT error) {
+  return error == HRESULT_FROM_WIN32(ERROR_BUSY) || error == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+         error == HRESULT_FROM_WIN32(ERROR_NOT_READY) || error == E_PENDING ||
+         error == HRESULT_FROM_WIN32(ERROR_RETRY) || error == MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED ||
+         error == MF_E_HW_MFT_FAILED_START_STREAMING || error == MF_E_NOT_AVAILABLE;
+}
+
+std::vector<Device> FindDevices(std::string* status, bool include_test, bool* retry = nullptr) {
   std::vector<Device> list;
   IMFActivate** devices = nullptr;
   UINT32 count = 0;
   HRESULT hr = EnumDevices(&devices, &count);
+  if (retry) *retry = SUCCEEDED(hr) && count != 0;
   if (hr == E_NOTIMPL && !GetApi().missing.empty()) {
     *status = "no Media Foundation (missing " + GetApi().missing + ")";
   } else if (FAILED(hr)) {
@@ -859,15 +872,30 @@ std::vector<Device> FindDevices(std::string* status, bool include_test) {
       }
       IMFMediaSource* source = nullptr;
       IMFSourceReader* reader = nullptr;
-      if (SUCCEEDED(NewReader(devices[i], &source, &reader))) {
-        SetModes(&d, reader);
+      HRESULT probe = NewReader(devices[i], &source, &reader);
+      const char* stage = "reader";
+      if (SUCCEEDED(probe)) {
+        stage = "native type";
+        SetModes(&d, reader, &probe);
         d.autofocus = HasAutofocus(source);
         SafeRelease(reader);
         source->Shutdown();
         SafeRelease(source);
       }
       devices[i]->ShutdownObject();
-      if (d.id.empty() || d.sizes.empty()) continue;
+      if (d.id.empty() || d.sizes.empty()) {
+        // Do not put device paths in diagnostics or exhaust the wire text budget.
+        if (status->size() < 1024) {
+          *status += "; device " + std::to_string(i) + " ";
+          if (d.id.empty()) *status += "missing id";
+          else if (FAILED(probe)) *status += std::string(stage) + " " + Hr(probe);
+          else *status += "no supported sizes";
+        }
+        // Re-enumeration probes every device. Only do so if all of the
+        // failures are transient. Never repeat a permission denial.
+        if (retry && (d.id.empty() || !TransientProbeFailure(probe))) *retry = false;
+        continue;
+      }
       *status += ", " + d.name + (d.autofocus ? " (autofocus)" : "");
       list.push_back(d);
     }
@@ -1072,7 +1100,7 @@ class MfCapture : public Capture {
   HRESULT Configure(int w, int h) {
     // The native size nearest to what was asked, at the fastest rate the device offers
     // at that size (what Camera2's minimum frame durations report); NV12 out.
-    std::vector<Mode> modes = NativeModes(reader_);
+    std::vector<Mode> modes = NativeModes(NativeTypes(reader_));
     if (modes.empty()) return static_cast<HRESULT>(0xC00D36B4);  // MF_E_INVALIDMEDIATYPE
     Mode best = modes[0];
     int64_t bestDiff = -1;
@@ -1434,7 +1462,17 @@ bool BrokerTestCameraEnabled() {
 }
 
 std::vector<Device> EnumerateBrokerDevices(std::string* status) {
-  return FindDevices(status, BrokerTestCameraEnabled());
+  // A transient reader failure would otherwise poison the guest's immutable
+  // camera list for the entire process. Release the activation objects first.
+  const auto start = GetTickCount64();
+  bool retry = false;
+  auto devices = FindDevices(status, BrokerTestCameraEnabled(), &retry);
+  if (!devices.empty() || !retry || GetTickCount64() - start >= 1500) return devices;
+  const auto first = *status;
+  Sleep(150);
+  devices = FindDevices(status, BrokerTestCameraEnabled());
+  if (first.size() + status->size() < 8000) *status = first + "; retry: " + *status;
+  return devices;
 }
 
 std::unique_ptr<Capture> OpenRevocable(const std::string& id, int width, int height, HRESULT* hr,

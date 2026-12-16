@@ -311,6 +311,15 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: python tools/test_legacy_keystore_archive.py --cxx cl --system
+      - name: Camera discovery transient and permission-denial contracts
+        timeout-minutes: 2
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /D_WIN32_WINNT=0x0A00 tests/devices/camera_discovery/camera_discovery_test.cc /Fe:camera-discovery-test.exe ole32.lib mfuuid.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery fixture compilation failed' }
+          & .\camera-discovery-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery production regression failed' }
       - name: Launch failure text with native Windows direction classification
         if: ${{ !cancelled() }}
         shell: pwsh

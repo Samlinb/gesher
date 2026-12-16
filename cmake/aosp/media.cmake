@@ -80,6 +80,14 @@ target_link_options(desktop_media_host_test PRIVATE -municode)
 target_link_libraries(desktop_media_host_test PRIVATE bcrypt advapi32)
 add_dependencies(desktop_media_host_test gesher-media-host)
 
+# Manual only. Running this probe explicitly requests live camera capture.
+add_executable(physical_camera_probe EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/physical_camera_probe.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc)
+target_compile_definitions(physical_camera_probe PRIVATE GESHER_CAMERA_BROKER_HOST=1)
+target_compile_options(physical_camera_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(physical_camera_probe PRIVATE mfuuid ole32 uuid)
+
 add_executable(desktop_filesystem_host_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc)
 target_compile_options(desktop_filesystem_host_test PRIVATE -Wall -Wextra -Werror)
