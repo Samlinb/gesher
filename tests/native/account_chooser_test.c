@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -31,6 +32,25 @@ static BOOL Message(HWND window, UINT message, WPARAM wparam, LPARAM lparam, DWO
       SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, result) != 0;
 }
 
+static LONG LeftEdge(HWND window) {
+  RECT bounds = {0};
+  GetWindowRect(window, &bounds);
+  return bounds.left;
+}
+
+/* Asks DWM, which draws the caption, where its buttons are. The dialog's own
+ * WM_NCHITTEST answers for the unmirrored caption even when DWM mirrors it, while
+ * real clicks follow the drawn buttons, so only DWM's bounds show what the user sees. */
+static BOOL CaptionButtonsOnLeft(HWND dialog, BOOL* on_left) {
+  RECT buttons = {0}, window = {0};
+  if (FAILED(DwmGetWindowAttribute(dialog, DWMWA_CAPTION_BUTTON_BOUNDS, &buttons, sizeof(buttons)))
+      || !GetWindowRect(dialog, &window) || buttons.right <= buttons.left) {
+    return FALSE;
+  }
+  *on_left = buttons.left + buttons.right < window.right - window.left;
+  return TRUE;
+}
+
 int wmain(int argc, WCHAR** argv) {
   int checks = 0;
   BOOL ok = FALSE;
@@ -45,7 +65,7 @@ int wmain(int argc, WCHAR** argv) {
   BOOL finished = FALSE;
   DWORD exit_code = 0;
   WCHAR name[80];
-  LARGE_INTEGER length;
+  LARGE_INTEGER length = {0};
   DWORD read = 0;
   DWORD_PTR value = 0;
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "account chooser fixture failed at line %d\n", __LINE__); goto cleanup; } ++checks; } while (0)
@@ -130,6 +150,19 @@ int wmain(int argc, WCHAR** argv) {
     if (add) {
       CHECK(GetWindowTextW(GetDlgItem(dialog, CHOOSER_ADD), text, 128) > 0);
       CHECK(wcscmp(text, hebrew ? L"\u05d4\u05d5\u05e1\u05e4\u05ea \u05d7\u05e9\u05d1\u05d5\u05df" : L"Add account") == 0);
+    }
+    /* Hebrew mirrors the layout: buttons swap sides, list rows align to the right and
+     * the caption controls move left, while client coordinates stay unmirrored. */
+    BOOL buttons_on_left = FALSE;
+    CHECK(CaptionButtonsOnLeft(dialog, &buttons_on_left) && buttons_on_left == hebrew);
+    CHECK((GetWindowLongW(dialog, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) == 0);
+    CHECK(((GetWindowLongW(list, GWL_EXSTYLE) & WS_EX_RIGHT) != 0) == hebrew);
+    CHECK(hebrew ? LeftEdge(cancel_button) < LeftEdge(select_button)
+                 : LeftEdge(select_button) < LeftEdge(cancel_button));
+    if (add) {
+      HWND add_button = GetDlgItem(dialog, CHOOSER_ADD);
+      CHECK(hebrew ? LeftEdge(select_button) < LeftEdge(add_button)
+                   : LeftEdge(add_button) < LeftEdge(select_button));
     }
     CHECK(!IsWindowEnabled(select_button));
     CHECK(Message(list, LB_GETCURSEL, 0, 0, &value) && (LRESULT)value == LB_ERR);

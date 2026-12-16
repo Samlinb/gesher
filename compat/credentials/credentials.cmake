@@ -20,7 +20,7 @@ add_dependencies(dalvikvm gesher_account_crypto)
 
 add_executable(account_chooser_test EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/tests/native/account_chooser_test.c")
-target_link_libraries(account_chooser_test PRIVATE kernel32 user32)
+target_link_libraries(account_chooser_test PRIVATE kernel32 user32 dwmapi)
 target_compile_options(account_chooser_test PRIVATE -UNOGDI -Wall -Wextra -Werror)
 target_link_options(account_chooser_test PRIVATE -municode)
 

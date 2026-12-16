@@ -9,7 +9,8 @@ enum {
   ACCOUNT_CHOOSER_ADD = 1002,
   ACCOUNT_CHOOSER_BRAND = 1003,
   ACCOUNT_CHOOSER_PROMPT = 1004,
-  ACCOUNT_CHOOSER_TIMER = 1
+  ACCOUNT_CHOOSER_TIMER = 1,
+  ACCOUNT_CHOOSER_WIDTH = 320 /* dialog units */
 };
 
 typedef struct {
@@ -117,9 +118,16 @@ static HWND AccountChooserControl(HWND dialog, DWORD extra, const WCHAR* klass,
   return control;
 }
 
+/* A right-to-left layout keeps each control's size and moves it to the other side. */
+static int AccountChooserX(BOOL rtl_layout, int x, int width) {
+  return rtl_layout ? ACCOUNT_CHOOSER_WIDTH - x - width : x;
+}
+
 static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state) {
   GesherHostThemeInit(&state->theme, dialog);
   BOOL rtl = GesherUiRtl(state->language);
+  BOOL rtl_layout = rtl || GesherDesktopRtl();
+  if (rtl_layout) GesherSetNonclientRtl(dialog, TRUE);
   DWORD reading = rtl ? WS_EX_RTLREADING : 0;
   DWORD alignment = rtl ? SS_RIGHT : SS_LEFT;
   HWND brand = AccountChooserControl(dialog, reading, L"STATIC",
@@ -133,18 +141,19 @@ static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state
   // A package identifier remains LTR even when the host UI uses Hebrew.
   HWND package = AccountChooserControl(dialog, WS_EX_LTRREADING, L"STATIC",
       state->package_name, SS_LEFT | SS_ENDELLIPSIS, -1, 16, 58, 288, 18);
-  HWND list = AccountChooserControl(dialog, reading, L"LISTBOX", L"",
+  HWND list = AccountChooserControl(dialog, reading | (rtl ? WS_EX_RIGHT : 0), L"LISTBOX", L"",
       WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
       ACCOUNT_CHOOSER_LIST, 16, 82, 288, 126);
   HWND select = AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_select"),
-      WS_TABSTOP | BS_OWNERDRAW, IDOK, 140, 218, 80, 22);
+      WS_TABSTOP | BS_OWNERDRAW, IDOK, AccountChooserX(rtl_layout, 140, 80), 218, 80, 22);
   HWND cancel = AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_cancel"),
-      WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 228, 218, 76, 22);
+      WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, AccountChooserX(rtl_layout, 228, 76), 218, 76, 22);
   HWND add = state->can_add ? AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_add"),
-      WS_TABSTOP | BS_OWNERDRAW, ACCOUNT_CHOOSER_ADD, 16, 218, 114, 22) : NULL;
+      WS_TABSTOP | BS_OWNERDRAW, ACCOUNT_CHOOSER_ADD, AccountChooserX(rtl_layout, 16, 114),
+      218, 114, 22) : NULL;
   if (!brand || !prompt || !package || !list || !select || !cancel
       || (state->can_add && !add)) {
     return FALSE;
@@ -313,7 +322,7 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   DLGTEMPLATE* dialog = (DLGTEMPLATE*)buffer.words;
   dialog->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
   dialog->dwExtendedStyle = GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0;
-  dialog->cx = 320;
+  dialog->cx = ACCOUNT_CHOOSER_WIDTH;
   dialog->cy = 248;
   WORD* at = (WORD*)(dialog + 1);
   *at++ = 0; /* No menu. */
