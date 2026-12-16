@@ -6,6 +6,7 @@ package com.gesher.lifecycle;
 
 import android.app.Activity;
 import android.content.res.TypedArray;
+import android.database.sqlite.SQLiteDatabase;
 import android.hardware.usb.UsbManager;
 import android.os.Bundle;
 import android.os.Environment;
@@ -14,11 +15,14 @@ import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Log;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -105,6 +109,130 @@ public class LifecycleActivity extends Activity {
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_SYSTEM_LINKER", false)) {
             checkSystemLinker();
         }
+        // Test fixture only: an ordinary launch never reads this extra.
+        if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_DATA_ANCESTORS", false)) {
+            checkDataAncestors();
+        }
+    }
+
+    private static boolean permitted(String path, int mode) {
+        try {
+            return Os.access(path, mode);
+        } catch (ErrnoException denied) {
+            if (denied.errno == OsConstants.EACCES || denied.errno == OsConstants.EPERM) return false;
+            throw new AssertionError("Unexpected access(" + path + ") failure", denied);
+        }
+    }
+
+    /**
+     * Walks every parent of an absolute private database path, as a Unix SQLite
+     * VFS does before it opens the file: lstat, stat and access(F_OK) on each
+     * component from the first one below "/" through the app's own databases
+     * directory. The calls are android.system.Os, i.e. Gesher's production
+     * POSIX layer in this installed app's AppContainer. The report lists the
+     * identity every call returned so the host can compare it with NTFS.
+     *
+     * The SQLite smoke at the end uses Android's ordinary SQLiteDatabase,
+     * which in Gesher is SQLite's Win32 VFS. It checks that a private database
+     * can be created, committed and read back; it does not run SQLCipher or a
+     * Unix-VFS parent walk, and is not evidence for either.
+     */
+    private void checkDataAncestors() {
+        File database = getDatabasePath("ancestor-fixture.db");
+        if (!database.isAbsolute()) throw new AssertionError("Database path is not absolute: " + database);
+        ArrayList<String> ancestors = new ArrayList<>();
+        for (File parent = database.getParentFile(); parent != null && parent.getParent() != null;
+                parent = parent.getParentFile()) {
+            ancestors.add(0, parent.getPath());
+        }
+        for (String path : ancestors) {
+            for (String part : path.split("/")) {
+                if (part.equals("..") || part.equals(".")) {
+                    throw new AssertionError("Database path is not canonical: " + path);
+                }
+            }
+        }
+        if (ancestors.size() < 4) throw new AssertionError("Too few database ancestors: " + ancestors);
+        if (!new File(ancestors.get(ancestors.size() - 1)).isDirectory()) {
+            throw new AssertionError("The databases directory is not an ordinary directory");
+        }
+        ArrayList<String> failures = new ArrayList<>();
+        HashSet<String> identities = new HashSet<>();
+        long now = System.currentTimeMillis() / 1000;
+        for (String path : ancestors) {
+            try {
+                StructStat link = Os.lstat(path);
+                StructStat target = Os.stat(path);
+                if (!Os.access(path, OsConstants.F_OK)) throw new AssertionError("F_OK is false");
+                if (!OsConstants.S_ISDIR(link.st_mode) || !OsConstants.S_ISDIR(target.st_mode)) {
+                    throw new AssertionError("not reported as a directory");
+                }
+                if (link.st_ino != target.st_ino || link.st_dev != target.st_dev) {
+                    throw new AssertionError("lstat and stat identify different directories");
+                }
+                // A made-up answer would repeat or be empty. NTFS gives each
+                // directory its own file index, a volume serial and real times.
+                if (link.st_ino == 0 || link.st_dev == 0 || link.st_nlink < 1
+                        || link.st_mtime < 946684800L || link.st_mtime > now + 86400L
+                        || link.st_ctime < 946684800L || link.st_ctime > now + 86400L) {
+                    throw new AssertionError("implausible identity or times");
+                }
+                if (!identities.add(link.st_dev + ":" + link.st_ino)) {
+                    throw new AssertionError("same device and inode as another ancestor");
+                }
+                report("LifecycleActivity ancestor path=" + path + " dev=" + Long.toUnsignedString(link.st_dev)
+                        + " ino=" + Long.toUnsignedString(link.st_ino) + " nlink=" + link.st_nlink);
+            } catch (ErrnoException | AssertionError failure) {
+                failures.add(path + ": " + failure);
+            }
+        }
+        if (!failures.isEmpty()) {
+            throw new AssertionError("Data ancestor metadata failed: " + failures);
+        }
+        // The metadata query is not a grant: the CE parent holding every
+        // package's directory stays unlistable and unreadable.
+        String credentialParent = new File(getDataDir().getPath()).getParent();
+        if (credentialParent == null || !ancestors.contains(credentialParent)) {
+            throw new AssertionError("The CE data parent is not an ancestor of the database");
+        }
+        if (new File(credentialParent).list() != null || permitted(credentialParent, OsConstants.R_OK)
+                || permitted(credentialParent, OsConstants.W_OK)) {
+            throw new AssertionError("Ancestor metadata exposed the CE data parent: " + credentialParent);
+        }
+        try {
+            Os.close(Os.open(credentialParent, OsConstants.O_RDONLY, 0));
+            throw new AssertionError("Opened the CE data parent");
+        } catch (ErrnoException denied) {
+            if (denied.errno != OsConstants.EACCES && denied.errno != OsConstants.EPERM) throw new AssertionError(denied);
+        }
+        // Ordinary Win32-VFS smoke for the private database directory.
+        deleteDatabase("ancestor-fixture.db");
+        SQLiteDatabase db = openOrCreateDatabase("ancestor-fixture.db", MODE_PRIVATE, null);
+        try {
+            db.execSQL("CREATE TABLE sample(id INTEGER PRIMARY KEY, value TEXT)");
+            db.execSQL("INSERT INTO sample(value) VALUES ('committed')");
+            android.database.Cursor cursor = db.rawQuery("SELECT value FROM sample", null);
+            try {
+                if (!cursor.moveToFirst() || !"committed".equals(cursor.getString(0)) || cursor.getCount() != 1) {
+                    throw new AssertionError("SQLite did not read back the committed row");
+                }
+            } finally {
+                cursor.close();
+            }
+        } finally {
+            db.close();
+        }
+        try {
+            StructStat file = Os.lstat(database.getPath());
+            if (!OsConstants.S_ISREG(file.st_mode) || file.st_size <= 0) {
+                throw new AssertionError("The committed database is not a regular file");
+            }
+        } catch (ErrnoException failure) {
+            throw new AssertionError("The committed database is missing", failure);
+        }
+        if (!deleteDatabase("ancestor-fixture.db")) throw new AssertionError("Database cleanup failed");
+        report("LifecycleActivity data ancestors verified: " + ancestors.size()
+                + " directories, win32 sqlite smoke only");
     }
 
     private void checkSystemLinker() {

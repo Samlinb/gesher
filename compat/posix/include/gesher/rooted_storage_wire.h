@@ -80,6 +80,14 @@ struct Filesystem {
   uint64_t free_bytes = 0;
 };
 
+// Binder metadata query. No directory handle or listing crosses the boundary.
+struct DataAncestor {
+  uint64_t inode, allocation;
+  int64_t accessed, modified, changed;
+  uint32_t volume, links;
+};
+static_assert(sizeof(DataAncestor) == 48);
+
 // A successful kOpen is an offer. The guest echoes OpenAck with kOpenAckMagic
 // and owns the handle only after the host replies with kOpenCommitMagic.
 constexpr uint32_t kOpenAckMagic = 0x47535241;     // GSRA

@@ -32,9 +32,12 @@ try {
   Check 'sandbox: actual SQLite WAL and metadata operations use the exact rooted AppContainer scope' {
     & "$Dir/rooted_storage_host_probe.exe" (Join-Path $root 'sandbox-rooted-sqlite')
   } @('production rooted host serves only exact scope and selected area: ok')
+  Check 'sandbox: protected data ancestor authority accepts exact selectors and refuses siblings, children and junctions on NTFS' {
+    & "$Dir/data_ancestor_selector_probe.exe" (Join-Path $root 'sandbox-data-ancestors')
+  } @('data ancestor selectors and reparse points: all', 'checks passed')
   Check 'sandbox: installed AppContainer mediates scoped and shared storage operations' {
     & "$Dir/appcontainer_installed_media_probe.exe" $Dir (Join-Path $root 'sandbox-installed-media')
-  } @('installed media probe all passed')
+  } @('ok direct READ_ATTRIBUTES of a host-owned ancestor is denied', 'ok real POSIX lstat, stat and F_OK walk parent', 'ok ordinary Win32-VFS SQLite creates, commits and reads a private database (smoke only)', 'installed media probe all passed')
 } finally {
   if ($null -eq $sandboxSaved) { Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue }
   else { $env:GESHER_SANDBOX = $sandboxSaved }

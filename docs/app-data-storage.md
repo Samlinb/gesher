@@ -14,6 +14,14 @@ pre-unlock state, or a new Windows process sandbox.
 | Device-protected (DE) | `$ANDROID_DATA/user_de/0/<package>` |
 | Private layout/recovery metadata | `$ANDROID_DATA/system/app-data-layout/<package>` |
 
+When a protected app cannot open a parent for attributes, `stat`, `lstat`
+and `access(F_OK)` can query directory metadata through the launch broker.
+This lets database libraries check each component of an absolute path.
+The broker accepts only exact non-drive prefixes through the CE and DE
+parents above, starting from its own installed data location. It opens real
+directories without following reparse points. It returns no handle, listing
+or package metadata. Read, write and execute checks retain their usual rules.
+
 `ApplicationInfo.credentialProtectedDataDir` and `deviceProtectedDataDir` identify
 different directories. `dataDir` selects CE normally. A verified system package
 can select DE by declaring `android:defaultToDeviceProtectedStorage="true"`.

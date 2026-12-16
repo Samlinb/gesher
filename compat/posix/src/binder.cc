@@ -1279,6 +1279,38 @@ bool binder_endpoint::LoopbackUsesNativeNamespace() {
   return response[1] == 1;
 }
 
+int binder_endpoint::QueryDataAncestor(const std::wstring& path, rooted_storage_wire::DataAncestor* result) {
+  if (!result || path.size() <= 3 || path.size() > 4096) return EINVAL;
+  if (!IsInstalledApplication()) return EACCES;
+  const std::wstring name = RecordPipeName();
+  if (name.empty()) return EACCES;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr))
+    return EACCES;
+  Message request;
+  request.Put<uint32_t>(wire::kDataAncestor);
+  request.Put<uint32_t>(wire::kMagic);
+  request.Put<uint32_t>(wire::kVersion);
+  request.Put<uint32_t>(static_cast<uint32_t>(path.size()));
+  request.Write(path.data(), path.size() * sizeof(wchar_t));
+  const uint32_t length = static_cast<uint32_t>(request.bytes.size() - sizeof(uint32_t));
+  std::memcpy(request.bytes.data(), &length, sizeof(length));
+  struct { uint32_t length; int32_t status; } header{};
+  const ULONGLONG deadline = GetTickCount64() + 5000;
+  if (!binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), request.bytes.size(), true, deadline) ||
+      !binder_bootstrap::Transfer(pipe.handle, &header, sizeof(header), false, deadline)) return EIO;
+  if (header.status != 0)
+    return header.length == sizeof(header.status) && header.status < 0 && header.status >= -4095
+        ? -header.status : EPROTO;
+  rooted_storage_wire::DataAncestor info{};
+  if (header.length != sizeof(header.status) + sizeof(info)) return EPROTO;
+  if (!binder_bootstrap::Transfer(pipe.handle, &info, sizeof(info), false, deadline)) return EIO;
+  if (!Current().VerifyPipe(pipe.handle)) return EACCES;
+  *result = info;
+  return 0;
+}
+
 int binder_endpoint::QueryAndroidDataCapacity(rooted_storage_wire::Filesystem* capacity) {
   if (capacity == nullptr) return EFAULT;
   auto& binding = binder_endpoint::Current();

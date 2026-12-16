@@ -93,6 +93,112 @@ if (($desktopLinksBefore -join "`n") -cne ($desktopLinksAfter -join "`n")) {
     throw 'Automatic public-shell recovery added or removed desktop shortcuts without a request'
 }
 'PASS  installed public-shell recovery: real service and Java helper restore the panel entry without desktop shortcuts'
+# Protected data ancestors. The installed lifecycle app, started by the real
+# protected service, walks every parent of its absolute private database path
+# (including /ProgramData) with android.system.Os lstat, stat and access(F_OK),
+# i.e. Gesher's production POSIX layer and the trusted launch broker. This is
+# what a Unix-VFS SQLite does before it opens a file; the fixture's own Win32
+# SQLite round trip is only a smoke test and says nothing about SQLCipher.
+# Here, as administrator, the printed identities are compared with NTFS.
+if ((Get-Content -LiteralPath $device) -cnotcontains 'protected_binder=true') {
+    throw 'The data ancestor check needs the protected installed device'
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class GesherDirectoryIdentity {
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileTime { public uint Low; public uint High; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct HandleInformation {
+        public uint Attributes; public FileTime Creation; public FileTime Access; public FileTime Write;
+        public uint Volume; public uint SizeHigh; public uint SizeLow; public uint Links;
+        public uint IndexHigh; public uint IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(IntPtr file, out HandleInformation information);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr file);
+    // "volume:index" of an ordinary directory (not a reparse point).
+    public static string Query(string path) {
+        // FILE_READ_ATTRIBUTES; all sharing; OPEN_EXISTING;
+        // BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        IntPtr handle = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new Win32Exception();
+        try {
+            HandleInformation info;
+            if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception();
+            if ((info.Attributes & 0x10) == 0 || (info.Attributes & 0x400) != 0) {
+                throw new InvalidOperationException("Not an ordinary directory: " + path);
+            }
+            return info.Volume + ":" + (((ulong)info.IndexHigh << 32) | info.IndexLow);
+        } finally { CloseHandle(handle); }
+    }
+}
+'@
+$runtimeDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($app)).TrimEnd('\')
+function ConvertTo-GuestPath([string] $HostPath) {
+    # Zygote.fromWindowsPath: the runtime's drive is /..., another drive /mnt/<d>/...
+    $full = [IO.Path]::GetFullPath($HostPath).TrimEnd('\')
+    $drive = $full.Substring(0, 2)
+    $rest = $full.Substring(2) -replace '\\', '/'
+    if ($drive -ieq $runtimeDrive) { return $rest }
+    return '/mnt/' + $drive.Substring(0, 1).ToLowerInvariant() + $rest
+}
+function ConvertFrom-GuestPath([string] $GuestPath) {
+    if ($GuestPath -ceq '/mnt') { return $null }  # not a Windows directory
+    if ($GuestPath -cmatch '^/mnt/([A-Za-z])(/.*)?$') {
+        $tail = if ($Matches[2]) { $Matches[2] -replace '/', '\' } else { '\' }
+        return $Matches[1].ToUpperInvariant() + ':' + $tail
+    }
+    return $runtimeDrive + ($GuestPath -replace '/', '\')
+}
+function Get-AncestorMarkerCount([string] $Text) {
+    [regex]::Matches($Text, 'LifecycleActivity data ancestors verified: \d+ directories, win32 sqlite smoke only').Count
+}
+$ancestorLogBefore = Get-PrivateAppLog $package
+# FINISH makes the fixture remove its own task. Keep the headless operator
+# from racing that removal; --wait must still observe the real process exit.
+$ancestorOutput = Invoke-InstalledGesher launch $package --headless --keep-task --wait `
+    --ez com.gesher.lifecycle.CHECK_DATA_ANCESTORS true --ez com.gesher.lifecycle.FINISH true | Out-String
+$ancestorCode = $LASTEXITCODE
+$ancestorOutput | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'data-ancestors.txt')
+if ($ancestorCode -ne 0) { throw "The protected data ancestor launch failed (exit $ancestorCode)" }
+# The launch receipt appends the whole private app log, which may hold older
+# runs: a new pass marker must have been written by this launch.
+if ((Get-AncestorMarkerCount $ancestorOutput) -le (Get-AncestorMarkerCount $ancestorLogBefore)) {
+    throw 'The installed app did not print the data ancestor pass marker (did the fixture run or skip?)'
+}
+if ($ancestorOutput -match 'Data ancestor metadata failed|Ancestor metadata exposed|Opened the CE data parent') {
+    throw 'The installed app reported a data ancestor failure'
+}
+$reported = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+foreach ($line in $ancestorOutput -split "`r?`n") {
+    $row = [regex]::Match($line, 'LifecycleActivity ancestor path=(/.+?) dev=(\d+) ino=(\d+) nlink=\d+')
+    if ($row.Success) { $reported[$row.Groups[1].Value] = "$($row.Groups[2].Value):$($row.Groups[3].Value)" }
+}
+# The walk must cover the real private location, case exactly, from /ProgramData
+# down through the application's own database directory.
+$expectedChain = @(ConvertTo-GuestPath $env:ProgramData; ConvertTo-GuestPath $privateData;
+    (ConvertTo-GuestPath $privateData) + "/data/$package"; (ConvertTo-GuestPath $privateData) + "/data/$package/databases")
+foreach ($required in $expectedChain) {
+    if (-not $reported.ContainsKey($required)) { throw "The app did not report ancestor $required exactly" }
+}
+$compared = 0
+foreach ($guestPath in $reported.Keys) {
+    $hostPath = ConvertFrom-GuestPath $guestPath
+    if (-not $hostPath) { continue }
+    $actual = [GesherDirectoryIdentity]::Query($hostPath)
+    if ($actual -cne $reported[$guestPath]) {
+        throw "Ancestor ${guestPath}: the app saw $($reported[$guestPath]) but NTFS says $actual for $hostPath"
+    }
+    ++$compared
+}
+if ($compared -lt $expectedChain.Count) { throw 'Too few ancestors were compared with NTFS' }
+"PASS  installed protected data ancestors: $compared real directories from /ProgramData through the app databases directory match NTFS through the production POSIX path"
 $marker = 'Gesher installed private-data fixture ' + [guid]::NewGuid()
 $file = Join-Path $privateData "data/$package/files/gesher-ci-private.txt"
 $null = New-Item -ItemType Directory -Force (Split-Path $file)

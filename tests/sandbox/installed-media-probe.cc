@@ -13,11 +13,16 @@
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "services_zygote.h"
 
 namespace {
@@ -116,6 +121,123 @@ bool CheckLivePolicy(const std::string& photo) {
   return ok;
 }
 
+// What the app's own token gets from the kernel for a directory's attributes,
+// with no access to its contents: the direct answer the POSIX layer sees before
+// it asks the broker.
+DWORD DirectAttributeError(const fs::path& path) {
+  const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+  CloseHandle(handle);
+  return ERROR_SUCCESS;
+}
+
+// A Unix SQLite VFS (and SQLCipher's) lstat()s every parent of an absolute
+// database path. This checks that walk with the real POSIX calls through the
+// app's own package and databases directories. It does not run that VFS:
+// the SQLite linked here is the Win32 one, so the database round trip at the
+// end is only an ordinary private-database smoke test.
+//
+// The Server makes `dir` and `dir/data` unreadable to the AppContainer (no
+// package ACE) and grants it only its own package directory, so the direct
+// kernel check fails for those ancestors and the broker fallback is what must
+// answer. Above `dir` the host's own ACLs decide; they are reported, not forced.
+bool CheckDataAncestors(const fs::path& dir) {
+  const fs::path data = dir / L"data";
+  const fs::path package = data / kPackagePath;
+  const fs::path databases = package / L"databases";
+  const auto sibling = data / L"other.app";
+  std::vector<fs::path> parents;  // every non-root parent, outermost first
+  for (fs::path at = databases; at.has_relative_path(); at = at.parent_path()) {
+    parents.insert(parents.begin(), at);
+  }
+  bool ok = Check(parents.size() >= 4 && parents.back() == databases,
+      "database path has a real chain of parents below the drive root");
+
+  // 1. The direct kernel answer comes first, before any POSIX call below.
+  for (const auto& ancestor : parents) {
+    const DWORD direct = DirectAttributeError(ancestor);
+    std::cout << "info direct READ_ATTRIBUTES " << ancestor.generic_string() << " win32=" << direct << std::endl;
+    if (ancestor == dir || ancestor == data) {
+      ok &= Check(direct == ERROR_ACCESS_DENIED,
+          "direct READ_ATTRIBUTES of a host-owned ancestor is denied to the AppContainer");
+    } else if (ancestor == package || ancestor == databases) {
+      ok &= Check(direct == ERROR_SUCCESS, "the app's own package directories are granted directly");
+    }
+  }
+  ok &= Check(DirectAttributeError(sibling) == ERROR_ACCESS_DENIED,
+      "direct READ_ATTRIBUTES of a sibling package directory is denied");
+
+  // 2. Real POSIX lstat, stat and access(F_OK) on every parent, outermost
+  // first. Where the broker is the authority, its answer must be the same
+  // directory, with the same identity and times.
+  wire::DataAncestor info{};
+  std::set<std::pair<uint64_t, uint64_t>> identities;
+  const time_t now = time(nullptr);
+  for (const auto& ancestor : parents) {
+    const std::string path = ancestor.generic_string();
+    struct stat record{}, target{};
+    bool passed = lstat(path.c_str(), &record) == 0 && stat(path.c_str(), &target) == 0 &&
+        access(path.c_str(), F_OK) == 0 && S_ISDIR(record.st_mode) && S_ISDIR(target.st_mode) &&
+        record.st_ino == target.st_ino && record.st_dev == target.st_dev &&
+        record.st_ino != 0 && record.st_dev != 0 && record.st_nlink >= 1 &&
+        record.st_mtim.tv_sec >= 946684800 && record.st_mtim.tv_sec <= now + 86400 &&
+        identities.insert({record.st_dev, record.st_ino}).second;
+    const bool selector = ancestor != package && ancestor != databases;
+    if (passed && selector) {
+      passed = gesher::binder_endpoint::QueryDataAncestor(ancestor.native(), &info) == 0 &&
+          record.st_ino == info.inode && record.st_dev == info.volume && record.st_nlink == info.links;
+      // Shared runner parents may legitimately change between the two calls.
+      // Compare modification time only on directories this fixture controls.
+      if (passed && (ancestor == dir || ancestor == data)) {
+        passed = llabs(static_cast<long long>(record.st_mtim.tv_sec) -
+            (info.modified / 10000000 - 11644473600LL)) <= 2;
+      }
+    } else if (passed) {
+      // The package and databases directories are not selectors: the broker
+      // must refuse them even though the app can see them itself.
+      passed = gesher::binder_endpoint::QueryDataAncestor(ancestor.native(), &info) != 0;
+    }
+    ok &= Check(passed, ("real POSIX lstat, stat and F_OK walk parent " + path).c_str());
+  }
+  ok &= Check(ListingDenied(data.generic_string()) &&
+      access(data.generic_string().c_str(), R_OK) != 0 && access(data.generic_string().c_str(), W_OK) != 0,
+      "ancestor metadata does not confer list, read or write access");
+  struct stat denied{};
+  ok &= Check(lstat(sibling.generic_string().c_str(), &denied) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor(sibling.native(), &info) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor((data / L"..").native(), &info) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor((dir / L"dat").native(), &info) != 0,
+      "sibling, traversal and partial component are denied by the authority");
+
+  // 3. Ordinary Win32-VFS SQLite in the app's own private directory: smoke
+  // only (create, commit, read back). Not the Unix VFS and not SQLCipher.
+  const fs::path file = databases / L"canonical.db";
+  const std::string database = file.generic_string();
+  sqlite3* db = nullptr;
+  bool committed = sqlite3_open_v2(database.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK &&
+      sqlite3_exec(db, "CREATE TABLE sample(id INTEGER PRIMARY KEY, value TEXT)", nullptr, nullptr, nullptr) == SQLITE_OK &&
+      sqlite3_exec(db, "INSERT INTO sample(value) VALUES ('committed')", nullptr, nullptr, nullptr) == SQLITE_OK;
+  if (db) sqlite3_close(db);
+  db = nullptr;
+  std::string value;
+  if (committed && sqlite3_open_v2(database.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+    const auto read = [](void* out, int, char** values, char**) {
+      if (values[0]) static_cast<std::string*>(out)->assign(values[0]);
+      return 0;
+    };
+    committed = sqlite3_exec(db, "SELECT value FROM sample", read, &value, nullptr) == SQLITE_OK && value == "committed";
+  } else {
+    committed = false;
+  }
+  if (db) sqlite3_close(db);
+  struct stat created{};
+  ok &= Check(committed && lstat(database.c_str(), &created) == 0 && S_ISREG(created.st_mode),
+      "ordinary Win32-VFS SQLite creates, commits and reads a private database (smoke only)");
+  return ok;
+}
+
 int Guest(const fs::path& dir, const std::wstring& mode) {
   gesher::InitializeExternalStoragePolicy();
   gesher::process_identity::Process process;
@@ -149,6 +271,7 @@ int Guest(const fs::path& dir, const std::wstring& mode) {
   ok &= Check(gesher::binder_endpoint::InstalledMedia(request, escaping, L"", &reply) != 0 &&
       reply.handle == 0, "wire relative traversal refused");
   if (mode == L"media") {
+    ok &= CheckDataAncestors(dir);
     ok &= Check(Read(photo, 'P') && Denied(movie), "exact installed grant allows images only");
     ok &= Check(List(root + "/DCIM", "photo.jpg") && !List(root + "/Android/data", "other.app"), "shared directory traversal only");
     struct stat info{};
@@ -252,6 +375,10 @@ int Server(const fs::path& dir) {
   const auto exe = fs::path(launch::ExePath());
   const std::u16string profile = U16(dir.filename().native());
   if (launch::EnsureAppContainer(profile, profile) ||
+      // The app's own package directory (and so its databases): what the real
+      // installer grants it. Nothing above it and no sibling is granted.
+      launch::GrantToAppContainer(U16((dir / L"data" / kPackagePath).native()),
+          profile, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD, true) ||
       launch::GrantToAppContainer(U16(exe.native()), profile, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false) ||
       launch::GrantToAppContainer(U16((dir / L"runtime-data").native()), profile, FILE_GENERIC_READ, false)) return 1;
   bool ok = true;
@@ -312,6 +439,16 @@ int wmain(int argc, wchar_t** argv) {
   const auto device = L"media-qa-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   const fs::path dir = fs::absolute(argv[2]) / device;
   const auto private_dir = dir / L"media" / L"0" / L"Android" / L"data";
+  // The fixture's host-owned root has no package ACE, so the AppContainer is
+  // denied its attributes directly (ancestor metadata must come from the broker).
+  // Everything below inherits that; only the package directory is granted later.
+  fs::create_directories(dir);
+  if (const auto error = launch::ProtectPrivateStorage(U16(dir.native()))) {
+    std::cout << "FAIL protect the fixture root from package ACEs win32=" << error << std::endl;
+    return 1;
+  }
+  fs::create_directories(dir / L"data" / kPackagePath / L"databases");
+  fs::create_directories(dir / L"data" / L"other.app");
   fs::create_directories(private_dir / L"other.app");
   fs::create_directories(private_dir / kPackagePath);
   fs::create_directories(dir / L"media" / L"0" / L"DCIM");
@@ -338,6 +475,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     return 1;
   }
+  // The media guest's report, so the run shows which ancestors the kernel
+  // denied directly and what the POSIX walk then observed.
+  std::ifstream media(dir / L"media.log");
+  if (media.peek() != std::ifstream::traits_type::eof()) std::cout << media.rdbuf() << std::flush;
   std::puts("installed media probe all passed");
   return 0;
 }

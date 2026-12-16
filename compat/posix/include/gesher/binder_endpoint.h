@@ -13,7 +13,7 @@
 #include "windows_process_identity.h"
 
 namespace gesher::record_locks { struct LinuxFlock; }
-namespace gesher::rooted_storage_wire { struct Filesystem; struct Request; struct Reply; }
+namespace gesher::rooted_storage_wire { struct Filesystem; struct Request; struct Reply; struct DataAncestor; }
 namespace gesher::loopback_relay { struct Request; }
 namespace gesher::name_resolution { struct Request; struct Reply; }
 namespace gesher::raw_dns { struct Request; struct Reply; }
@@ -189,6 +189,7 @@ bool ResolveRawDns(const raw_dns::Request& request, const uint8_t* packet,
 DWORD DesktopFilesystem(uint32_t operation, const std::vector<std::wstring>& arguments, uint32_t flags,
     HANDLE* file, std::vector<std::wstring>* strings, const std::function<bool()>& active = {});
 int QueryAndroidDataCapacity(rooted_storage_wire::Filesystem* capacity);
+int QueryDataAncestor(const std::wstring& path, rooted_storage_wire::DataAncestor* result);
 int InstalledMedia(const rooted_storage_wire::Request& operation, const std::wstring& path,
                    const std::wstring& target, rooted_storage_wire::Reply* result);
 int FileRecordLock(HANDLE file, int command, record_locks::LinuxFlock* input_and_output);

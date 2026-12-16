@@ -44,6 +44,9 @@ bool UsesDirectoryBroker();
 // rooted-storage host when one is present.
 bool HasBroker();
 int StatAndroidData(rooted_storage_wire::Filesystem* filesystem);
+// Only after a direct attributes open fails with access denied. The caller
+// must already have applied the ordinary path policy.
+bool StatDataAncestor(const std::wstring& mapped, rooted_storage_wire::DataAncestor* result);
 
 // Return 0 or positive Linux errno. A successful Open returns a real, owned,
 // non-inheritable kernel handle, never a reusable numeric protocol identifier.

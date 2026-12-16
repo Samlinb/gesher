@@ -398,7 +398,11 @@ int Access(const char* path, int mode, bool follow) {
     h = gesher::CreateFileFollowingFifo(windows.c_str(), FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT));
-
+    if (h == INVALID_HANDLE_VALUE && mode == F_OK && GetLastError() == ERROR_ACCESS_DENIED) {
+      gesher::rooted_storage_wire::DataAncestor info{};
+      if (gesher::storage_root::StatDataAncestor(windows, &info)) return 0;
+      return errno = EACCES, -1;
+    }
   }
   if (h == INVALID_HANDLE_VALUE) return gesher::FailWithLastError();
   if (!rooted.IsBrokeredShared() && !gesher::CheckExternalStorageHandle(h, access_kind)) {

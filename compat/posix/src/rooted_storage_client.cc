@@ -164,6 +164,28 @@ int StatAndroidData(wire::Filesystem* filesystem) {
   return Call(wire::Op::kStatAndroidData, {true, 0, wire::kCredential, {}}, {}, 0, &reply, filesystem);
 }
 
+bool StatDataAncestor(const std::wstring& mapped, wire::DataAncestor* result) {
+  if (!IsIsolatedInstalledApp()) return false;
+  // Do not let GetFullPathName collapse a failed traversal into a valid prefix.
+  for (std::wstring_view rest(mapped); !rest.empty();) {
+    const auto end = rest.find_first_of(L"\\/");
+    const auto part = rest.substr(0, end);
+    if (part == L".." || part == L".") return false;
+    if (end == rest.npos) break;
+    rest.remove_prefix(end + 1);
+  }
+  const auto path = AbsoluteDosPath(mapped);
+  if (path.size() <= 3) return false;
+  // Only a prefilter to avoid sending unrelated failures. The broker
+  // independently authorizes the exact name against its own launch root.
+  const auto root = ExternalStorageDataRoot();
+  if (root.empty()) return false;
+  const auto data = AbsoluteDosPath(root);
+  if (data.empty() || (!Within(data + L"\\data", path) && !Within(data + L"\\user_de\\0", path)))
+    return false;
+  return binder_endpoint::QueryDataAncestor(path, result) == 0;
+}
+
 Selection Lookup(const std::wstring& mapped) {
   auto drop = drop_mount::Lookup(mapped);
   if (drop.matched) return {true, drop.error, wire::kCredential, std::move(drop.relative), drop.alias};

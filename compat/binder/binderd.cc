@@ -66,6 +66,7 @@
 #include "../posix/src/binder_sg.h"
 #include "launch_channel.h"
 #include "shared_storage_broker.h"
+#include "data_ancestor.h"
 #include "package_resources_broker.h"
 #include "pc_storage_broker.h"
 #include "brokered_network.h"
@@ -2489,6 +2490,25 @@ void FinishRecordReply(HANDLE pipe, int error, const locks::LinuxFlock* result =
   // The client closes after reading its reply. A bounded wait avoids both
   // discarding unread bytes on DisconnectNamedPipe and blocking in FlushFileBuffers.
   if (ReplyRecordLock(pipe, error, result)) WaitRecordClient(pipe, false);
+}
+
+void ServeDataAncestor(HANDLE pipe, In in) {
+  uint32_t version = 0, units = 0;
+  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&units) || units <= 3 || units > 4096)
+    return FinishRecordReply(pipe, EINVAL);
+  const auto guest = AuthenticateBroker(pipe);
+  if (!guest || guest->role != peer::Role::kApplication ||
+      guest->generation.principal.container.size == 0 || !LiveBroker(guest))
+    return FinishRecordReply(pipe, EACCES);
+  std::wstring path(units, L'\0');
+  if (!in.Read(path.data(), units * sizeof(wchar_t)) || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
+  gesher::rooted_storage_wire::DataAncestor info{};
+  const int error = gesher::data_ancestor::Query(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), path, &info);
+  if (!LiveBroker(guest)) return;
+  WireReply reply;
+  reply.Put<int32_t>(-error);
+  if (!error) reply.Put(info);
+  if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
 }
 
 void ServeAndroidDataCapacity(HANDLE pipe, In in) {
@@ -5792,6 +5812,8 @@ void Serve(HANDLE pipe) {
         ServeReopenDirectory(pipe, in);
       } else if (op == wire::kFileRecordLock || op == wire::kFileRecordClose) {
         ServeFileRecordLock(pipe, in, op == wire::kFileRecordClose);
+      } else if (!g_record_only && op == wire::kDataAncestor) {
+        ServeDataAncestor(pipe, in);
       } else if (!g_record_only && op == wire::kAndroidDataCapacity) {
         ServeAndroidDataCapacity(pipe, in);
       } else if (!g_record_only && op == wire::kInstalledMedia) {
@@ -5859,6 +5881,8 @@ void Serve(HANDLE pipe) {
         ServeReopenDirectory(pipe, in);
       } else if (op == wire::kFileRecordLock || op == wire::kFileRecordClose) {
         ServeFileRecordLock(pipe, in, op == wire::kFileRecordClose);
+      } else if (op == wire::kDataAncestor) {
+        ServeDataAncestor(pipe, in);
       } else if (op == wire::kAndroidDataCapacity) {
         ServeAndroidDataCapacity(pipe, in);
       } else if (op == wire::kInstalledMedia) {

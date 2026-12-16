@@ -182,6 +182,8 @@ enum Op : uint32_t {
   kResolveName = 36,
   kDesktopFilesystem = 37,
   kRawDns = 38,
+  // Exact directory prefix of the installed data root, metadata reply only.
+  kDataAncestor = 39,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,
