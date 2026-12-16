@@ -269,3 +269,17 @@ administrative permission changes while running this explicit repair.
 Do not apply a recursive ACL reset or delete application data to address this
 error. Keep the backup for administrator investigation; restoring an insecure
 DACL is not part of this helper.
+
+### Private-directory startup reason codes
+
+A protected startup failure while checking a private directory now records
+`private_directory_reason=<code>` beside its fixed `stage` and Windows error.
+The code is a closed literal such as `open`, `owner_untrusted`,
+`ace_desktop_user`, `ace_capability` or `owner_normalize_set`; it contains no
+path, SID, account name or security descriptor. The desktop-owner and profile
+root stages distinguish validation from the later grant operation.
+
+These diagnostics describe the operation that failed. They do not establish
+who changed a directory, repair an ACL, change a validation decision or resolve
+the underlying startup failure. The reason remains available in the filtered
+export. A full export is not needed to share this fixed code.

@@ -35,6 +35,7 @@
 #include "protected_owner_journal.h"
 #include "protected_owner_marker.h"
 #include "protected_owner_jobs.h"
+#include "protected_private_directory.h"
 #include "protected_storage_policy.h"
 #include "protected_tool_paths.h"
 #include "protected_usb_observation.h"
@@ -188,73 +189,6 @@ DWORD Hash(HANDLE file, std::wstring* digest) {
   return SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) ? ERROR_SUCCESS : GetLastError();
 }
 
-DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bool allow_packages = true) {
-  PSECURITY_DESCRIPTOR raw = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-      L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;LW)",
-      SDDL_REVISION_1, &raw, nullptr)) return GetLastError();
-  const LocalMemory security(raw);
-  SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
-  if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
-  const Handle directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-  if (directory.get() == INVALID_HANDLE_VALUE) return GetLastError();
-  BY_HANDLE_FILE_INFORMATION info{};
-  if (!GetFileInformationByHandle(directory.get(), &info)) return GetLastError();
-  if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-    return ERROR_ACCESS_DENIED;
-  }
-  PSID owner = nullptr;
-  PACL acl = nullptr;
-  PSECURITY_DESCRIPTOR actual = nullptr;
-  DWORD status = GetSecurityInfo(directory.get(), SE_FILE_OBJECT,
-      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &actual);
-  const LocalMemory release(actual);
-  if (status != ERROR_SUCCESS) return status;
-  if (!owner || !acl || (!IsWellKnownSid(owner, WinLocalSystemSid) &&
-      !IsWellKnownSid(owner, WinBuiltinAdministratorsSid))) return ERROR_ACCESS_DENIED;
-  for (DWORD i = 0; i < acl->AceCount; ++i) {
-    void* entry = nullptr;
-    if (!GetAce(acl, i, &entry)) return GetLastError();
-    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(entry);
-    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return ERROR_ACCESS_DENIED;
-    PSID principal = const_cast<DWORD*>(&ace->SidStart);
-    if (IsWellKnownSid(principal, WinLocalSystemSid) || IsWellKnownSid(principal, WinBuiltinAdministratorsSid) ||
-        (runtime_user && EqualSid(principal, runtime_user))) continue;
-    // Migrated generations deliberately suppress the owner's implicit WRITE_DAC
-    // with an OWNER RIGHTS ACE. Accept that read-control-only restriction;
-    // broader OWNER RIGHTS grants still fail the trusted-root validation.
-    if (IsWellKnownSid(principal, WinCreatorOwnerRightsSid) && ace->Mask == READ_CONTROL) continue;
-    if (!allow_packages) return ERROR_ACCESS_DENIED;
-    // Previously enrolled exact lowbox packages may own their access. No
-    // ordinary desktop user/group ACE is accepted on the protected root.
-    constexpr SID_IDENTIFIER_AUTHORITY package = SECURITY_APP_PACKAGE_AUTHORITY;
-    if (!IsValidSid(principal) || std::memcmp(GetSidIdentifierAuthority(principal), &package, sizeof(package)) != 0 ||
-        *GetSidSubAuthorityCount(principal) < 2 || *GetSidSubAuthority(principal, 0) != SECURITY_APP_PACKAGE_BASE_RID) {
-      return ERROR_ACCESS_DENIED;
-    }
-  }
-  if (IsWellKnownSid(owner, WinBuiltinAdministratorsSid)) {
-    // A trusted elevated importer may have created this private root. Only
-    // after validating its entire ACL, normalize its owner on the pinned
-    // object to the broker's SYSTEM identity. Do not replace its DACL.
-    PSID system_owner = nullptr; BOOL defaulted = FALSE;
-    if (!GetSecurityDescriptorOwner(raw, &system_owner, &defaulted) ||
-        !system_owner || !IsWellKnownSid(system_owner, WinLocalSystemSid)) return ERROR_INVALID_OWNER;
-    status = SetSecurityInfo(directory.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-        system_owner, nullptr, nullptr, nullptr);
-    if (status != ERROR_SUCCESS) return status;
-    PSID checked_owner = nullptr; PSECURITY_DESCRIPTOR checked = nullptr;
-    status = GetSecurityInfo(directory.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-        &checked_owner, nullptr, nullptr, nullptr, &checked);
-    const LocalMemory checked_security(checked);
-    if (status != ERROR_SUCCESS) return status;
-    if (!checked_owner || !IsWellKnownSid(checked_owner, WinLocalSystemSid)) return ERROR_ACCESS_DENIED;
-  }
-  return ERROR_SUCCESS;
-}
-
 // Android's per-package parents (data/data, data/user_de/0) are trusted roots:
 // private-data isolation transitions require SYSTEM ownership and a protected
 // DACL on them. Earlier sessions let the guest create them, owned by the
@@ -305,7 +239,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
                    const StartupExits& exits = {},
                    std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr,
-                   LifecycleLog log = LifecycleLog::kStartup) noexcept {
+                   LifecycleLog log = LifecycleLog::kStartup,
+                   const char* private_directory_reason = nullptr) noexcept {
   struct PreserveError {
     DWORD value = GetLastError();
     ~PreserveError() { SetLastError(value); }
@@ -345,11 +280,14 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     const std::string exit_fields = StartupExitFields(exits);
     char record[1024]{};
     const int length = std::snprintf(record, sizeof(record),
-        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s\r\n",
+        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s%s%s\r\n",
         stage, static_cast<unsigned long>(status), static_cast<unsigned long>(cleanup.profile_error.load()),
         static_cast<unsigned long>(cleanup.privilege_restore_error), static_cast<unsigned long>(cleanup.portable_commit_error.load()), launch_stage, exit_fields.c_str(),
         runtime_acl_phase ? " runtime_acl_phase=" : "", runtime_acl_phase ? runtime_acl_phase : "",
-        static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data());
+        static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data(),
+        // A fixed PrivateDirectoryReasonCode literal: no path, SID or name.
+        private_directory_reason ? " private_directory_reason=" : "",
+        private_directory_reason ? private_directory_reason : "");
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(record)) return;
     LARGE_INTEGER zero{};
     if (!SetFilePointerEx(file.get(), zero, nullptr, FILE_BEGIN) || !SetEndOfFile(file.get())) return;
@@ -627,12 +565,25 @@ class Session {
     return status;
   }
   const char* startup_stage() const { return startup_stage_; }
+  // Static PrivateDirectoryReasonCode literal, only while the stage that
+  // failed private-directory validation is still the reported stage.
+  const char* private_directory_reason() const {
+    return private_directory_stage_ && private_directory_stage_ == startup_stage_ ? private_directory_reason_ : nullptr;
+  }
   PortableUnlockPrompt portable_prompt() const { return portable_prompt_.load(); }
   const char* runtime_acl_phase() const { return runtime_acl_phase_; }
   void TakeRuntimeAclDetail(std::string* detail) { detail->swap(runtime_acl_detail_); }
   const char* launch_stage() const { return launch_stage_; }
   StartupExits startup_exits() const { return {broker_exit_, system_server_exit_}; }
  private:
+  DWORD ValidatePrivateDirectory(const std::wstring& path, PSID runtime_user, bool allow_packages, PSID desktop_user) {
+    PrivateDirectoryDiagnostic diagnostic;
+    diagnostic.desktop_user = desktop_user;
+    const DWORD status = PrivateDirectory(path, runtime_user, allow_packages, &diagnostic);
+    private_directory_stage_ = status == ERROR_SUCCESS ? nullptr : startup_stage_;
+    private_directory_reason_ = status == ERROR_SUCCESS ? nullptr : PrivateDirectoryReasonCode(diagnostic.reason);
+    return status;
+  }
   DWORD PrepareData(HANDLE desktop, const std::wstring& executable);
   DWORD MigrateDesktopData(HANDLE desktop);
   DWORD CreateProfile(const std::wstring& name, std::shared_ptr<Profile>* profile);
@@ -736,6 +687,8 @@ class Session {
   std::optional<DWORD> broker_exit_;
   std::optional<DWORD> system_server_exit_;
   const char* startup_stage_ = "runtime.begin";
+  const char* private_directory_stage_ = nullptr;
+  const char* private_directory_reason_ = nullptr;
   std::string runtime_acl_detail_;
   const char* runtime_acl_phase_ = nullptr;
   const char* launch_stage_ = "none";
@@ -902,6 +855,12 @@ DWORD Session::MigrateDesktopData(HANDLE desktop) {
 }
 
 DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
+  // Only classifies an ACE PrivateDirectory already rejected; it grants or
+  // accepts nothing. data.desktop-token-user still performs the required query.
+  alignas(TOKEN_USER) BYTE diagnostic_user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  DWORD diagnostic_bytes = 0;
+  const PSID desktop_user = GetTokenInformation(desktop, TokenUser, diagnostic_user, sizeof(diagnostic_user),
+      &diagnostic_bytes) ? reinterpret_cast<TOKEN_USER*>(diagnostic_user)->User.Sid : nullptr;
   startup_stage_ = "data.program-data-location";
   PWSTR raw = nullptr;
   if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &raw))) return ERROR_PATH_NOT_FOUND;
@@ -910,7 +869,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (!LocalPath(parent) || GetDriveTypeW(parent.substr(0, 3).c_str()) != DRIVE_FIXED) return ERROR_ACCESS_DENIED;
   parent += L"\\Gesher Protected Android";
   startup_stage_ = "data.protected-parent.validate";
-  DWORD status = PrivateDirectory(parent, identity_->sid());
+  DWORD status = ValidatePrivateDirectory(parent, identity_->sid(), true, desktop_user);
   if (status != ERROR_SUCCESS) return status;
   startup_stage_ = "data.protected-parent.grant";
   status = container::Grant(parent, identity_->sid(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
@@ -923,20 +882,21 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (desktop_sid_.empty()) return ERROR_INVALID_SID;
   startup_stage_ = "data.installation-state-root";
   owner_state_ = directory_ + L"\\installation-state";
-  status = PrivateDirectory(owner_state_, nullptr, false);
+  status = ValidatePrivateDirectory(owner_state_, nullptr, false, desktop_user);
   if (status != ERROR_SUCCESS) return status;
   startup_stage_ = "data.installation-state-owner";
   owner_state_ += L"\\" + desktop_sid_;
-  status = PrivateDirectory(owner_state_, nullptr, false);
+  status = ValidatePrivateDirectory(owner_state_, nullptr, false, desktop_user);
   if (status != ERROR_SUCCESS) return status;
   root_ = parent + L"\\" + desktop_sid_;
   if (options_.persistent_device) {
-    startup_stage_ = "data.desktop-owner-root";
-    status = PrivateDirectory(root_, identity_->sid());
+    startup_stage_ = "data.desktop-owner-root.validate";
+    status = ValidatePrivateDirectory(root_, identity_->sid(), true, desktop_user);
     if (status != ERROR_SUCCESS) return status;
     // The private runtime user opens its data component by component from
     // the drive root (an isolation transition impersonates it). This desktop
     // user's directory only contains the profile roots: traverse, no listing.
+    startup_stage_ = "data.desktop-owner-root.grant";
     status = container::Grant(root_, identity_->sid(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
     if (status != ERROR_SUCCESS) return status;
     startup_stage_ = "data.desktop-profile-hash";
@@ -945,7 +905,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     root_ += L"\\desktop-" + profile_hash;
     owner_state_ += L"\\desktop-" + profile_hash;
     startup_stage_ = "data.installation-state-profile";
-    status = PrivateDirectory(owner_state_, nullptr, false);
+    status = ValidatePrivateDirectory(owner_state_, nullptr, false, desktop_user);
     if (status != ERROR_SUCCESS) return status;
     // Legacy SAF IDs beginning with '/' were relative to the desktop
     // executable's drive. Bind that actual launch drive once, before import;
@@ -1006,9 +966,10 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
       documents_drive_ = value[0];
     }
   }
-  startup_stage_ = "data.desktop-private-root";
-  status = PrivateDirectory(root_, identity_->sid());
+  startup_stage_ = "data.desktop-private-root.validate";
+  status = ValidatePrivateDirectory(root_, identity_->sid(), true, desktop_user);
   if (status != ERROR_SUCCESS) return status;
+  startup_stage_ = "data.desktop-private-root.grant";
   status = container::Grant(root_, identity_->sid(), FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
   data_ = root_ + L"\\data";
@@ -1037,14 +998,16 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     if (status == ERROR_SUCCESS && !portable_) status = MigrateDesktopData(desktop);
     if (status != ERROR_SUCCESS) return status;
   }
-  startup_stage_ = "data.protected-directories";
   for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
                           data_ + L"\\media", data_ + L"\\media\\0",
                           data_ + L"\\data", data_ + L"\\user_de", data_ + L"\\user_de\\0"}) {
+    startup_stage_ = "data.protected-directories.adopt";
     status = AdoptRuntimeDirectory(path, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
-    status = PrivateDirectory(path, identity_->sid());
+    startup_stage_ = "data.protected-directories.validate";
+    status = ValidatePrivateDirectory(path, identity_->sid(), true, desktop_user);
     if (status != ERROR_SUCCESS) return status;
+    startup_stage_ = "data.protected-directories.grant";
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
@@ -3808,6 +3771,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   StartupExits exits;
   std::string runtime_acl_detail;
   const char* runtime_acl_phase = nullptr;
+  const char* private_directory_reason = nullptr;
   DWORD status = ERROR_SUCCESS;
   try {
     std::unique_ptr<HostDisk> selected;
@@ -3820,6 +3784,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
       exits = session.startup_exits();
       session.TakeRuntimeAclDetail(&runtime_acl_detail);
       runtime_acl_phase = session.runtime_acl_phase();
+      private_directory_reason = session.private_directory_reason();
     }  // Guest teardown and profile unload finish before reporting the status.
   } catch (const std::bad_alloc&) {
     stage = "runtime.allocation-failure";
@@ -3830,7 +3795,8 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   }
   if (status != ERROR_SUCCESS || cleanup.profile_error.load() != ERROR_SUCCESS ||
       cleanup.privilege_restore_error != ERROR_SUCCESS) {
-    RecordStartup(directory, stage, status, cleanup, launch_stage, exits, runtime_acl_detail, runtime_acl_phase);
+    RecordStartup(directory, stage, status, cleanup, launch_stage, exits, runtime_acl_detail, runtime_acl_phase,
+                  LifecycleLog::kStartup, private_directory_reason);
   }
   if (status != ERROR_SUCCESS) return status;
   const DWORD profile_error = cleanup.profile_error.load();
@@ -3867,7 +3833,8 @@ class DesktopRealm final : public PrivateDesktopRealm {
         // Static phase and Windows status only, as for one-APK startup. Never
         // log caller arguments, profile names, paths or private account values.
         RecordStartup(directory_, session_->startup_stage(), result, cleanup_,
-            session_->launch_stage(), session_->startup_exits());
+            session_->launch_stage(), session_->startup_exits(), {}, nullptr, LifecycleLog::kStartup,
+            session_->private_directory_reason());
       }
       SetEvent(stop_.get());
       status_.store(result);
@@ -3910,9 +3877,11 @@ class DesktopRealm final : public PrivateDesktopRealm {
     const char* failed_stage = session_->startup_stage();
     const char* failed_launch = session_->launch_stage();
     const auto exits = session_->startup_exits();
+    const char* failed_reason = session_->private_directory_reason();  // Static literal.
     session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
     const DWORD status = status_.load();
-    if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, exits);
+    if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, exits,
+                                               {}, nullptr, LifecycleLog::kStartup, failed_reason);
     else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
       RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
     return status != ERROR_SUCCESS ? status : cleanup_.portable_commit_error.load() != ERROR_SUCCESS ? cleanup_.portable_commit_error.load() : cleanup_.profile_error.load() != ERROR_SUCCESS ?

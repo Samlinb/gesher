@@ -148,6 +148,7 @@ try {
     try {
         $fixture = @'
 2026-12-15 10:20:30.405 win32=87 status=0xc0000005 java.lang.ExceptionInInitializerError
+Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 private_directory_reason=ace_desktop_user
 Caused by: java.nio.file.AccessDeniedException: C:\Users\SAFE_MARKER\secret document.txt
     at com.gesher.server.Installer.install(Installer.java:432)
 user=SAFE_MARKER
@@ -185,7 +186,7 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
         foreach ($private in @('SAFE_MARKER','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
-        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3')) {
+        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user')) {
             if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
         }
         if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
