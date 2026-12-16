@@ -1060,6 +1060,10 @@
       "en": "Current logs location:\n{0}\n\nThis folder is unavailable or protected. Export diagnostics to a ZIP file? Windows may request administrator approval.",
       "he": "מיקום הלוגים הנוכחי:\n{0}\n\nהתיקייה אינה זמינה או מוגנת. לייצא לוגים לקובץ ZIP? ייתכן ש־Windows יבקש אישור מנהל."
     },
+    "cp_logs_unresolved_export_offer": {
+      "en": "The current logs location could not be resolved. Export the available diagnostics to a ZIP file? The archive may be incomplete. Windows may request administrator approval.",
+      "he": "לא ניתן לאתר את מיקום הלוגים הנוכחי. לייצא את האבחון הזמין לקובץ ZIP? הארכיון עשוי להיות חלקי. ייתכן ש־Windows יבקש אישור מנהל."
+    },
     "cp_logs_partial": {
       "en": "The archive was saved, but some logs could not be included. See collection.txt inside the ZIP for details.",
       "he": "הארכיון נשמר, אך לא ניתן היה לכלול חלק מהלוגים. הפרטים נמצאים בקובץ collection.txt בתוך ה־ZIP."

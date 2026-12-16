@@ -5,8 +5,18 @@ param([ValidateSet('Open','Export')][string] $Action, [string] $ProfileRoot)
 function Get-PanelLogsLocation([string] $Runtime, [string] $ProfileRoot) {
     $native = Join-Path $Runtime 'gesher-app.exe'
     if (-not [IO.File]::Exists($native)) { return Join-Path $ProfileRoot 'logs' }
-    $path = @(& $native logs-location 2>$null)
-    if ($LASTEXITCODE -ne 0 -or $path.Count -ne 1 -or -not [IO.Path]::IsPathRooted([string]$path[0])) {
+    # Windows PowerShell 5.1 turns native stderr into ErrorRecords. Inspect
+    # the real exit status even when a failed/cancelled native call writes one.
+    $previousPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
+    $code = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        $path = @(& $native logs-location 2>$null)
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    if ($code -eq 1223) { throw [OperationCanceledException]::new('UAC cancelled') }
+    if ($null -eq $code -or $code -ne 0 -or $path.Count -ne 1 -or -not [IO.Path]::IsPathRooted([string]$path[0])) {
         throw 'Could not resolve the protected logs location. Check that the installed broker matches this runtime.'
     }
     return [string]$path[0]
@@ -31,6 +41,22 @@ function Open-PanelLogsFolder(
     $null = Get-ChildItem -LiteralPath $Logs -Force -ErrorAction Stop
     Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $Logs + '"')
     return $true
+}
+# A failed broker lookup must not prevent the user from collecting the
+# desktop logs that are still available. Resolving a location never guesses
+# a protected path, and a cancelled consent request remains a cancellation.
+function Get-PanelLogsOpenMessage([string] $Runtime, [string] $ProfileRoot) {
+    $logs = $null
+    try {
+        $logs = Get-PanelLogsLocation $Runtime $ProfileRoot
+        if (Open-PanelLogsFolder $Runtime $ProfileRoot $logs) { return $null }
+    } catch [OperationCanceledException] {
+        throw
+    } catch {
+        # Unavailable locations and inaccessible folders both offer export.
+    }
+    if ($logs) { return Get-GesherText 'cp_logs_export_offer' @($logs) }
+    return Get-GesherText 'cp_logs_unresolved_export_offer'
 }
 function Write-PanelDiagnosticsZip([string] $Source, [string] $Destination) {
     # Windows PowerShell targets an older .NET Framework whose ZipFile helper
@@ -122,12 +148,9 @@ if ($Action) {
     . (Join-Path $PSScriptRoot 'gesher-ui.ps1')
     try {
         if ($Action -eq 'Open') {
-            $logs = Get-PanelLogsLocation $PSScriptRoot $ProfileRoot
-            try { if (Open-PanelLogsFolder $PSScriptRoot $ProfileRoot $logs) { exit 0 } }
-            catch {
-                # Missing or inaccessible legacy logs use the same export offer.
-            }
-            $answer = [System.Windows.MessageBox]::Show((Get-GesherText 'cp_logs_export_offer' @($logs)),
+            $message = Get-PanelLogsOpenMessage $PSScriptRoot $ProfileRoot
+            if ($null -eq $message) { exit 0 }
+            $answer = [System.Windows.MessageBox]::Show($message,
                 (Get-GesherText 'cp_title'), 'YesNo', 'Information')
             if ($answer -ne 'Yes') { exit 0 }
         }
