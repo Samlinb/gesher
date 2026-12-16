@@ -123,6 +123,7 @@ $scratchRoot = [IO.Path]::GetFullPath((Join-Path $repo 'out')) + [IO.Path]::Dire
 $here = Join-Path $scratchRoot ('panel-actions- space & '' ' + [char]0x05e9 + [char]0x05dc + [char]0x05d5 + [char]0x05dd + [char]0x4e2d + '-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($here)
 $savedEnvironment = @{}
+$passed = $false
 foreach ($name in 'TMP','TEMP','GESHER_LAUNCH_ERROR_FILE','GESHER_LOCALES','GESHER_PANEL_UI_LANGUAGE') {
     $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
@@ -188,7 +189,10 @@ param([Parameter(ValueFromRemainingArguments=$true)][string[]] $Parts)
 . (Join-Path $PSScriptRoot 'gesher-ui.ps1')
 $cfg = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.json') -Raw | ConvertFrom-Json
 $call = [PSCustomObject]@{ Parts = @($Parts); Process = $PID; Thread = [Threading.Thread]::CurrentThread.ManagedThreadId; Carrier = $env:GESHER_LAUNCH_ERROR_FILE; UiLanguage = $script:GesherUiLanguage; AndroidLocales = $env:GESHER_LOCALES; PanelLanguage = $env:GESHER_PANEL_UI_LANGUAGE }
-Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.log') -Value ($call | ConvertTo-Json -Compress) -Encoding UTF8
+# Wait-ActionCall reads calls.log while this helper runs. Add-Content opens it
+# without sharing it for reading and fails during such a read; AppendAllText shares
+# it, as the compiled gesher-app.exe fixture does.
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.log'), ($call | ConvertTo-Json -Compress) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
 Write-Output 'discarded helper output'
 Write-Host 'discarded helper information'
 if ($cfg.NativeLogs) { & $env:ComSpec /d /c 'echo successful native diagnostic 1>&2' }
@@ -202,7 +206,9 @@ if ($Parts[0] -eq 'list' -and $cfg.Listed) {
 if ($cfg.Hang -and $Parts[0] -in 'start', 'install', 'uninstall') {
     # A stuck operation with a process of its own, as gesher-app.exe is to the host.
     $child = Start-Process -FilePath $env:ComSpec -ArgumentList '/d', '/c', 'ping -n 300 127.0.0.1 >NUL' -WindowStyle Hidden -PassThru
-    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.log') -Value ([PSCustomObject]@{ Parts = @('hang'); Process = $PID; Child = $child.Id } | ConvertTo-Json -Compress) -Encoding UTF8
+    # Recorded while Wait-ActionCall reads: a lost record would leave the child running
+    # (cmd and ping, in $here) after this helper failed, outside any stop.
+    [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.log'), ([PSCustomObject]@{ Parts = @('hang'); Process = $PID; Child = $child.Id } | ConvertTo-Json -Compress) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
     $child.WaitForExit()
     exit 0
 }
@@ -617,6 +623,7 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     Assert-Action (-not (Start-PanelAction 'Device' @{ Command = 'start' })) 'Closed panel started a worker'
     Assert-Action (Test-PanelActionClose) 'Idle panel could not close'
     "PASS: control panel asynchronous action contracts ($script:Checks checks)"
+    $passed = $true
 } finally {
     if ($script:ActionState.Worker) {
         # A failed fixture may still own a helper, possibly a hanging one: stop
@@ -629,6 +636,18 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name], 'Process') }
     $full = [IO.Path]::GetFullPath($here)
     if (-not $full.StartsWith($scratchRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected fixture cleanup path' }
-    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
+    # Processes a stop ended may still be releasing their working directory ($here):
+    # retry for a finite time. After a failed check, a directory still in use is only
+    # reported, so the check's own error is the one that propagates.
+    $cleanupDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (Test-Path -LiteralPath $full) {
+        try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop }
+        catch {
+            if ([DateTime]::UtcNow -lt $cleanupDeadline) { Start-Sleep -Milliseconds 200; continue }
+            if ($passed) { throw }
+            Write-Warning "Could not remove the action fixture after a failed check: $($_.Exception.Message)"
+            break
+        }
+    }
     if ($appExe -and (Test-Path -LiteralPath $appExe)) { Remove-Item -LiteralPath $appExe -Force }
 }
