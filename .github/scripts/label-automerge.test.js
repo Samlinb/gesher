@@ -44,7 +44,7 @@ test('the App dismisses stale receipts from either trusted bot on a new head', a
   assert.equal(w.did('app-removeLabel').length, 1);
   assert.equal(w.did('dismiss').length, 0);
   assert.equal(w.did('removeLabel').length, 0);
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
 });
 
 test('CI failure removes the label and posts the explanation as the App', async () => {
@@ -57,7 +57,7 @@ test('CI failure removes the label and posts the explanation as the App', async 
   assert.equal(w.did('removeLabel').length, 0);
   assert.equal(w.did('comment').length, 0);
   assert.deepEqual(w.comments.at(-1).user, APP_BOT);
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
 });
 
 for (const [name, change] of Object.entries({
@@ -111,7 +111,7 @@ test('deliberate author relabel remains an explicit approval route', async () =>
 test('removing a label revokes status and native waiting', async () => {
   const w = world({nativeAutoMethod: 'SQUASH'}); w.pr.labels = [];
   await w.fire('pull_request_target', {action: 'unlabeled', label: {name: 'automerge'}, pull_request: w.pr});
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.did('nativeCancel').length, 1);
   assert.equal(w.did('nativeWait').length, 0);
 });
@@ -120,7 +120,7 @@ test('push cannot reuse receipt even if label remains', async () => {
   const w = world(); w.pr.head.sha = OTHER;
   await w.pushed();
   assert.equal(w.did('dismiss').length, 1);
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.did('nativeWait').length, 0);
   assert.equal(w.did('removeLabel').length, 1);
   assert.deepEqual(w.pr.labels, []);
@@ -164,7 +164,7 @@ for (const second of [39, 40, 41]) {
     await w.pushed(push);
     assert.equal(w.did('removeLabel').length, 0);
     assert.equal(w.did('nativeWait').length, 0);
-    assert.equal(w.did('status').at(-1)[1].state, 'failure');
+    assert.equal(w.did('status').at(-1)[1].state, 'pending');
   });
 }
 
@@ -303,7 +303,7 @@ test('workflow-capable credential performs protected release and cancels old wai
   w.nativeAutoMethod = 'SQUASH';
   w.pr.labels = [];
   await w.fire('pull_request_target', {action: 'unlabeled', label: {name: 'automerge'}, pull_request: w.pr});
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.nativeAutoMethod, null);
   assert.equal(mutations.length, 2);
 });
@@ -312,7 +312,7 @@ test('a rejected workflow-capable credential cannot release the QA gate', async 
   const w = world();
   w.mergeGithub = {graphql: async () => { throw new Error('workflows permission required'); }};
   await assert.rejects(w.ciDone(), /workflows permission required/);
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.nativeAutoMethod, null);
 });
 
@@ -334,7 +334,7 @@ test('a workflow-capable credential cannot authorize an unapproved head', async 
   const w = world(); w.pr.head.sha = OTHER;
   w.mergeGithub = {graphql: async () => { assert.fail('unapproved head must not enable waiting'); }};
   await w.ciDone(OTHER);
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.did('nativeWait').length, 0);
 });
 
@@ -345,7 +345,7 @@ for (const conclusion of ['failure', 'timed_out', 'startup_failure']) {
     await w.ciDone();
     assert.deepEqual(w.pr.labels, []);
     assert.equal(w.did('removeLabel').length, 1);
-    assert.equal(w.did('status').at(-1)[1].state, 'failure');
+    assert.equal(w.did('status').at(-1)[1].state, 'pending');
     assert.equal(w.nativeAutoMethod, null);
     assert.equal(w.did('nativeCancel').length, 1);
     assert.equal(w.did('comment').length, 1);
@@ -434,7 +434,7 @@ test('a successful rerun after failure needs a fresh label', async () => {
   await w.ciDone();
   Object.assign(w.runs[0], {run_attempt: 2, conclusion: 'success'});
   await w.ciDone();
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.nativeAutoMethod, null);
   assert.equal(w.did('comment').length, 1);
 });
@@ -463,7 +463,7 @@ test('fork review events need no write token; CI completion rechecks QA', async 
   assert.equal(w.calls.length, 0);
   w.reviews[0].state = 'DISMISSED';
   await w.ciDone();
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
 });
 
 test('a preexisting merge-method request is cancelled before protected squash release', async () => {
@@ -510,6 +510,22 @@ function bothStates(w, state) {
   assert.equal(lastStatus(w, appStatus.APP_STATUS)?.state, state);
 }
 
+// A revocation is pending like the label-recorded receipt; its description
+// tells the two apart, so a revocation cannot pass as a recorded label.
+function bothRevoked(w) {
+  bothStates(w, 'pending');
+  const descriptions = [appStatus.STATUS, appStatus.APP_STATUS]
+    .map(context => lastStatus(w, context)).filter(Boolean).map(s => s.description);
+  assert.ok(descriptions.length > 0);
+  for (const d of descriptions) assert.equal(d, WAITING_FOR_LABEL);
+}
+
+// Revocation and the label-recorded receipt are both pending; only the
+// receipt waiting for CI is the in-flight publication these fixtures hide.
+const WAITING_FOR_CI = 'Authorized label recorded; waiting for required PR CI';
+const WAITING_FOR_LABEL = 'Waiting for a fresh authorized automerge label/QA on this head';
+const inFlight = status => status?.state === 'pending' && status.description === WAITING_FOR_CI;
+
 test('real combined-status API shape authenticates the immutable App receipt without creator', async () => {
   const w = appStatusWorld({combinedOmitsCreator: true});
   await w.ciDone();
@@ -552,14 +568,15 @@ test('publication visibility retries are bounded and never release an unseen rec
   const w = appStatusWorld();
   let hiddenReads = 0;
   w.combinedStatusView = rows => {
-    if (rows.find(s => s.context === appStatus.APP_STATUS)?.state !== 'pending') return rows;
+    if (!inFlight(rows.find(s => s.context === appStatus.APP_STATUS))) return rows;
     hiddenReads++;
     return [];
   };
   await assert.rejects(w.ciDone(), /expected \d+\/pending; observed missing\/missing/);
   assert.equal(hiddenReads, appStatus.READBACK.attempts);
-  assert.deepEqual(w.did('app-status').map(([, args]) => args.state), ['pending', 'failure']);
-  bothStates(w, 'failure');
+  assert.deepEqual(w.did('app-status').map(([, args]) => args.description),
+    [WAITING_FOR_CI, WAITING_FOR_LABEL]);
+  bothRevoked(w);
   assert.equal(w.did('nativeMerge').length, 0);
 });
 
@@ -568,13 +585,13 @@ test('a newer receipt during visibility retry fails immediately instead of waiti
   let pendingReads = 0;
   w.combinedStatusView = rows => {
     const latest = rows.find(s => s.context === appStatus.APP_STATUS);
-    if (latest?.state !== 'pending') return rows;
+    if (!inFlight(latest)) return rows;
     if (++pendingReads === 1) return [];
     return [{...latest, id: latest.id + 1, creator: {...APP_BOT, id: 123}}];
   };
   await assert.rejects(w.ciDone(), /missing, replaced or from a different source/);
   assert.equal(pendingReads, 2);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('nativeMerge').length, 0);
 });
 
@@ -591,7 +608,7 @@ test('QA revocation while waiting for App success visibility is rechecked before
   };
   await w.ciDone();
   assert.ok(hidden);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('status').some(([, args]) => args.state === 'success'), false);
   assert.equal(w.did('nativeMerge').length, 0);
 });
@@ -712,7 +729,7 @@ for (const [name, change] of Object.entries({
 })) {
   test('App shadow fails closed for ' + name, async () => {
     const w = appStatusWorld({nativeAutoMethod: 'SQUASH'}); change(w); await w.ciDone();
-    bothStates(w, 'failure');
+    bothRevoked(w);
     assert.equal(w.did('app-status').filter(([, a]) => a.state === 'success').length, 0);
     assert.equal(w.nativeAutoMethod, null);
   });
@@ -721,7 +738,7 @@ for (const [name, change] of Object.entries({
 test('App status mirrors CI failure without changing guarded label removal or the failure receipt', async () => {
   const w = appStatusWorld({nativeAutoMethod: 'SQUASH'}); w.runs[0].conclusion = 'failure';
   await w.ciDone();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('app-removeLabel').length, 1);
   assert.equal(w.did('app-comment').length, 1);
   assert.match(w.comments.at(-1).body, /"label":50,"run":100,"attempt":1/);
@@ -746,7 +763,7 @@ for (const [name, change] of Object.entries({
     await assert.rejects(w.ciDone(), /App QA status/);
     assert.ok(changed);
     assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
-    bothStates(w, 'failure');
+    bothRevoked(w);
     assert.equal(w.nativeAutoMethod, null);
   });
 }
@@ -761,7 +778,7 @@ for (const [name, override] of Object.entries({
     const w = appStatusWorld({nativeAutoMethod: 'SQUASH'});
     w.statusResponseOverride = {'app-status': override};
     await assert.rejects(w.ciDone(), /identity mismatch/);
-    assert.equal(lastStatus(w, appStatus.STATUS).state, 'failure');
+    assert.equal(lastStatus(w, appStatus.STATUS).state, 'pending');
     assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
     assert.equal(w.nativeAutoMethod, null);
   });
@@ -771,8 +788,8 @@ test('missing App statuses permission revokes the legacy gate and cancels native
   const w = appStatusWorld({nativeAutoMethod: 'SQUASH'});
   w.statusErrors = {'app-status': new Error('statuses write permission denied')};
   await assert.rejects(w.ciDone(), /permission denied/);
-  assert.equal(lastStatus(w, appStatus.STATUS).state, 'failure');
-  assert.equal(w.did('app-status').at(-1)[1].state, 'failure');
+  assert.equal(lastStatus(w, appStatus.STATUS).state, 'pending');
+  assert.equal(w.did('app-status').at(-1)[1].state, 'pending');
   assert.equal(w.nativeAutoMethod, null);
 });
 
@@ -780,8 +797,8 @@ test('a failing Actions credential still attempts to revoke the App status', asy
   const w = appStatusWorld({nativeAutoMethod: 'SQUASH'});
   w.statusErrors = {status: new Error('Actions statuses denied')};
   await assert.rejects(w.ciDone(), /Actions statuses denied/);
-  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'failure');
-  assert.equal(w.did('status').at(-1)[1].state, 'failure');
+  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'pending');
+  assert.equal(w.did('status').at(-1)[1].state, 'pending');
   assert.equal(w.nativeAutoMethod, null);
 });
 
@@ -795,7 +812,7 @@ for (const [name, revoke] of Object.entries({
     const w = appStatusWorld({nativeAutoMethod: 'SQUASH'});
     w.hooks['app-status'] = a => {if (a.state === 'success') revoke(w);};
     await w.ciDone();
-    bothStates(w, 'failure');
+    bothRevoked(w);
     assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
     assert.equal(w.nativeAutoMethod, null);
   });
@@ -805,7 +822,7 @@ test('a push during App publication never writes success to the new head', async
   const w = appStatusWorld();
   w.hooks['app-status'] = a => {if (a.state === 'success') w.pr.head.sha = OTHER;};
   await w.ciDone();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.ok(w.calls.filter(([name]) => ['status', 'app-status'].includes(name)).every(([, a]) => a.sha === HEAD));
   assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
 });
@@ -818,7 +835,7 @@ for (const conclusion of [null, 'failure']) {
         status: conclusion ? 'completed' : 'in_progress', conclusion});
     };
     await w.ciDone();
-    bothStates(w, conclusion ? 'failure' : 'pending');
+    conclusion ? bothRevoked(w) : bothStates(w, 'pending');
     assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
   });
 }
@@ -831,7 +848,7 @@ test('a late CI failure cannot retain prepared App success when a rerun defeats 
       Object.assign(w.runs[0], {run_attempt: 2, status: 'in_progress', conclusion: null});
   };
   await w.ciDone();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('app-removeLabel').length, 0);
   assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
 });
@@ -846,7 +863,7 @@ test('a replaced App status during final approval reads is checked again before 
     }
   };
   await assert.rejects(w.ciDone(), /App QA status is missing, replaced/);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('status').filter(([, a]) => a.state === 'success').length, 0);
   assert.equal(w.nativeAutoMethod, null);
 });
@@ -861,7 +878,7 @@ test('App readback paginates unrelated status history rather than trusting a par
 test('combined status from another head cannot authorize App success', async () => {
   const w = appStatusWorld({nativeAutoMethod: 'SQUASH', statusReadbackHead: OTHER});
   await assert.rejects(w.ciDone(), /readback head mismatch/);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('status').some(([, a]) => a.state === 'success'), false);
   assert.equal(w.nativeAutoMethod, null);
 });
@@ -869,7 +886,7 @@ test('combined status from another head cannot authorize App success', async () 
 test('manual App reconciliation requires an existing receipt and cannot manufacture one', async () => {
   const w = appStatusWorld({approved: false});
   await w.fire('workflow_dispatch', {inputs: {pull_request_number: '7'}});
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('app-approve').length, 0);
   assert.equal(w.did('nativeWait').length, 0);
 });
@@ -886,7 +903,7 @@ test('source repository changed during App publication cannot release either gat
   const w = appStatusWorld();
   w.hooks['app-status'] = a => {if (a.state === 'success') w.pr.head.repo.id = 20;};
   await w.ciDone();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('status').some(([, a]) => a.state === 'success'), false);
 });
 
@@ -896,7 +913,7 @@ test('a CI metadata error after App success attempts both revocations and cancel
     if (lastStatus(w, appStatus.APP_STATUS)?.state === 'success') throw new Error('CI metadata unavailable');
   };
   await assert.rejects(w.ciDone(), /CI metadata unavailable/);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.nativeAutoMethod, null);
 });
 
@@ -1017,7 +1034,7 @@ test('workflow registration refresh failure after App publication revokes both g
   };
   await assert.rejects(w.ciDone(), /workflow read permission revoked/);
   assert.ok(changed);
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.did('status').some(([, args]) => args.state === 'success'), false);
   assert.equal(w.nativeAutoMethod, null);
 });
@@ -1048,7 +1065,7 @@ test('the live ruleset is read once to suppress duplicate legacy publication', a
 for (const [name, over, expected] of [
   ['success', {}, 'success'],
   ['waiting for CI', {runs: [], checks: []}, 'pending'],
-  ['missing approval', {approved: false}, 'failure'],
+  ['missing approval', {approved: false}, 'pending'],
 ]) {
   test(`App-only publication writes only the bot QA context for ${name}`, async () => {
     const w = appStatusWorld({rules: [APP_RULE], ...over});
@@ -1073,7 +1090,7 @@ test('App-only rules changing approval during mode detection cannot release the 
   const w = appStatusWorld({rules: [APP_RULE]});
   w.hooks.rules = () => {w.reviews[0].state = 'DISMISSED';};
   await w.ciDone();
-  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'failure');
+  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'pending');
   assert.equal(w.did('status').length, 0);
   assert.equal(w.did('nativeMerge').length, 0);
 });
@@ -1081,7 +1098,7 @@ test('App-only rules changing approval during mode detection cannot release the 
 test('unreadable publication rules fail closed without falling back to legacy success', async () => {
   const w = appStatusWorld({rules: [APP_RULE], rulesError: new Error('rules unavailable')});
   await assert.rejects(w.ciDone(), /rules unavailable/);
-  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'failure');
+  assert.equal(lastStatus(w, appStatus.APP_STATUS).state, 'pending');
   assert.equal(w.did('status').length, 0);
   assert.equal(w.did('nativeMerge').length, 0);
 });
@@ -1243,7 +1260,8 @@ for (const state of ['failure', 'pending']) {
       status: state === 'pending' ? 'in_progress' : 'completed',
       conclusion: state === 'pending' ? null : 'failure'});
     await w.sweep();
-    bothStates(w, state);
+    // Both a failed and an unfinished CI attempt leave the gate waiting.
+    state === 'failure' ? bothRevoked(w) : bothStates(w, 'pending');
     assert.equal(w.nativeAutoMethod, null);
     assert.equal(w.did('app-removeLabel').length, state === 'failure' ? 1 : 0);
   });
@@ -1257,7 +1275,7 @@ for (const [name, revoke] of Object.entries({
     const w = nativeAppWorld([appStatus.APP_STATUS], {nativeAutoMethod: 'SQUASH'});
     seedSuccess(w); revoke(w);
     await w.sweep();
-    bothStates(w, 'failure');
+    bothRevoked(w);
     assert.equal(w.nativeAutoMethod, null);
     assert.equal(w.nativeMerges.length, 0);
   });
@@ -1331,7 +1349,7 @@ for (const failure of ['rejected', 'unconfirmed']) {
     await assert.rejects(w.ciDone(), /cancel denied|remained armed/);
     assert.equal(w.nativeMerges.length, 0);
     assert.equal(w.did('app-status').some(([, a]) => a.state === 'success'), false);
-    bothStates(w, 'failure');
+    bothRevoked(w);
   });
   test(`App mode revokes an old green gate when native disarming is ${failure}`, async () => {
     const w = nativeAppWorld([appStatus.APP_STATUS], {nativeAutoMethod: 'SQUASH'});
@@ -1341,7 +1359,7 @@ for (const failure of ['rejected', 'unconfirmed']) {
     await assert.rejects(w.ciDone(), /cancel denied|remained armed/);
     assert.equal(w.nativeMerges.length, 0);
     assert.equal(w.did('app-status').some(([, a]) => a.state === 'success'), false);
-    bothStates(w, 'failure');
+    bothRevoked(w);
   });
 }
 
@@ -1372,7 +1390,7 @@ test('App label handling cannot create approval after unconfirmed native cancell
   await assert.rejects(w.labeled(), /remained armed/);
   assert.equal(w.did('app-approve').length, 0);
   assert.equal(w.nativeMerges.length, 0);
-  bothStates(w, 'failure');
+  bothRevoked(w);
 });
 
 test('App mode leaves native waiting off while required CI is pending', async () => {
@@ -1390,7 +1408,7 @@ test('App mode revokes both statuses if final native release fails', async () =>
   await assert.rejects(w.ciDone(), /native release denied/);
   assert.equal(w.nativeMerges.length, 0);
   assert.equal(w.nativeAutoMethod, null);
-  bothStates(w, 'failure');
+  bothRevoked(w);
 });
 
 for (const source of ['schedule', 'bulk manual', 'fork CI']) {
@@ -1462,7 +1480,7 @@ test('schedule recovers a dispatch lost to queue overflow without inventing appr
   await w.fire('schedule', {});
   assert.equal(w.dispatches.length, 1);
   await w.drainDispatches();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.nativeMerges.length, 0);
   assert.equal(w.did('app-approve').length, 0);
 });
@@ -1475,7 +1493,7 @@ test('schedule revokes a green armed PR after a missed unlabel event', async () 
   assert.equal(w.did('runs').length, 0, 'unlabeled native waiting needs no CI lookup');
   assert.equal(w.did('app-status').length, 0);
   await w.drainDispatches();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.nativeMerges.length, 0);
   assert.equal(w.nativeAutoMethod, null);
 });
@@ -1487,7 +1505,7 @@ test('schedule revokes an unlabeled leftover App success even without native wai
   assert.equal(w.did('statuses').length, 1);
   assert.equal(w.did('runs').length, 0);
   await w.drainDispatches();
-  bothStates(w, 'failure');
+  bothRevoked(w);
   assert.equal(w.nativeMerges.length, 0);
 });
 
@@ -1566,7 +1584,7 @@ test('schedule keeps an invalid label failed', async () => {
   const w = world({approved: false}); w.permission = 'read';
   w.statuses.unshift({id: w.nextStatusId++, context: appStatus.STATUS, state: 'failure'});
   await w.sweep();
-  assert.equal(lastStatus(w, appStatus.STATUS).state, 'failure');
+  assert.equal(lastStatus(w, appStatus.STATUS).state, 'pending');
   assert.equal(w.did('approve').length, 0);
 });
 
@@ -1602,8 +1620,8 @@ for (const appQaStatus of [false, true]) {
       w.pr.labels = [];
       w.statuses.unshift({id: w.nextStatusId++, context, state: 'success'});
       await w.ciDone();
-      assert.equal(lastStatus(w, appStatus.STATUS)?.state, 'failure');
-      if (appQaStatus) assert.equal(lastStatus(w, appStatus.APP_STATUS)?.state, 'failure');
+      assert.equal(lastStatus(w, appStatus.STATUS)?.state, 'pending');
+      if (appQaStatus) assert.equal(lastStatus(w, appStatus.APP_STATUS)?.state, 'pending');
     });
   }
   test(`armed native waiting on an unlabeled PR is still cancelled after CI (App status ${appQaStatus})`, async () => {
@@ -1611,6 +1629,6 @@ for (const appQaStatus of [false, true]) {
     w.pr.labels = [];
     await w.ciDone();
     assert.equal(w.did('nativeCancel').length, 1);
-    assert.equal(lastStatus(w, appStatus.STATUS)?.state, 'failure');
+    assert.equal(lastStatus(w, appStatus.STATUS)?.state, 'pending');
   });
 }

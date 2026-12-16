@@ -33,10 +33,14 @@ module.exports = ({github, readGithub = github, appGithub, owner, repo, enabled 
       typeof appGithub.rest?.repos?.createCommitStatus !== 'function')) {
     throw new Error('Gesher App QA status requires the verified App and installation');
   }
+  // A head without a current authorized label is waiting for the maintainer,
+  // not failing: publish pending so the PR shows an incomplete gate instead of
+  // a red check. A pending required status blocks the merge exactly like failure.
   const args = (sha, ok, context) => ({owner, repo, sha, context,
-    state: ok === null ? 'pending' : ok ? 'success' : 'failure', description: ok === null ?
+    state: ok ? 'success' : 'pending', description: ok === null ?
       'Authorized label recorded; waiting for required PR CI' : ok ?
-      'Authorized exact-head label, QA and PR CI verified' : 'Fresh authorized automerge label/QA required'});
+      'Authorized exact-head label, QA and PR CI verified' :
+      'Waiting for a fresh authorized automerge label/QA on this head'});
   const legacy = async (sha, ok) => {
     // Stop shadow publication only after the live rules bind QA to our App
     // and no longer require the legacy context (from any integration).

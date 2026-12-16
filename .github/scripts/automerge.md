@@ -59,6 +59,14 @@ review the result and reapply the label; success alone does not restore approval
 label and keeps the QA gate pending. Approve and run both required PR workflows;
 their completion events recheck the existing exact-head approval automatically.
 
+The QA gate is never published as failure. A head without a current authorized
+label, receipt or QA proof is waiting for the maintainer, so the controller
+publishes the gate as pending ("Waiting for a fresh authorized automerge
+label/QA on this head"). The PR then shows an incomplete gate instead of a red
+check. A pending required status blocks the merge exactly as failure did; CI
+failures remain visible on the CI checks themselves. Statuses written as failure
+by earlier controller versions are treated like any other non-success gate.
+
 Both PR workflows run a planner against the PR's change set. Approved
 documentation paths can skip production jobs. Scoped changes select their
 jobs and the dependencies that produce their inputs. Changes outside the
@@ -158,9 +166,10 @@ A controller run that fails after CI completion, for example on an exhausted API
 quota, would otherwise leave a labeled PR pending (or a failed PR labeled) with no
 further event. Every 20 minutes (`7,27,47 * * * *`) the controller lists open PRs
 and reconciles labeled pending, missing or failed gates when the registered
-CI workflows reach a result for the exact head. A failure gate is included because, with the App status on, a
-transient API error during reconciliation revokes to failure although the label
-and CI remain valid; an invalid label is re-derived and stays failed.
+CI workflows reach a result for the exact head. A revoked gate is included because, with the App status on, a
+transient API error during reconciliation revokes it (to pending, or to failure
+before this controller version) although the label and CI remain valid; an
+invalid label is re-derived and stays revoked.
 The gate checked is `qa/gesher-label-approval` while the App status is enabled,
 otherwise `qa/label-approval` (read with the Actions token, since the App read
 token requests Statuses access only while the App status is on). A green gate is
@@ -275,7 +284,7 @@ change, then remove only the legacy `qa/label-approval` requirement from ruleset
 holds the PR until the recovery schedule or a dispatch rewrites it.
 
 Rollback: a swallowed legacy revocation can leave `qa/label-approval` green while
-`qa/gesher-label-approval` is failure. That is safe only while the App context is
+`qa/gesher-label-approval` is revoked (pending). That is safe only while the App context is
 required. Before removing the App requirement from the ruleset, dispatch the
 controller for all open PRs with both contexts writable, so every legacy context
 is rewritten from current evidence.
@@ -369,12 +378,12 @@ uses the configured read-only App client, with the Actions fallback, and
 paginates current combined-status contexts, avoiding full history scans without
 trusting a partial page.
 
-With native waiting confirmed off, pending and failure are published to both
+With native waiting confirmed off, pending statuses are published to both
 contexts, and both credentials are attempted even if one fails. If native
 cancellation is unconfirmed, the controller first verifies that the current
 rules require the App context from its exact integration. Only then can it write
 and authenticate a blocking App status. The legacy write is permitted only after
-that required failure/pending status has been read back. If the App is merely a
+that required pending status has been read back. If the App is merely a
 shadow, the rules are unreadable, or App revocation/readback fails, no unrelated
 status write is issued; the unresolved revocation is reported. An old armed
 request can still complete independently during lost permissions or delayed

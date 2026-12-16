@@ -75,7 +75,7 @@ for (const [name, override] of Object.entries({
     const w = setup(undefined, {nativeStateOverride: override});
     await assert.rejects(w.ciDone(), /Native merge state/);
     noRelease(w);
-    assert.equal(last(w, app.APP_STATUS).state, 'failure');
+    assert.equal(last(w, app.APP_STATUS).state, 'pending');
     assert.equal(w.did('status').length, 0, 'App-only gate must not publish legacy statuses');
   });
 }
@@ -339,6 +339,6 @@ test('an ambiguous successful cancellation is read back before safe cleanup', as
   assert.equal(w.did('nativeCancel').length, 1, 'no repeat after readback confirms cancellation');
   assert.equal(w.nativeMerges.length, 0);
   assert.equal(w.nativeAutoMethod, null);
-  assert.equal(last(w, app.STATUS).state, 'failure');
-  assert.equal(last(w, app.APP_STATUS).state, 'failure');
+  assert.equal(last(w, app.STATUS).state, 'pending');
+  assert.equal(last(w, app.APP_STATUS).state, 'pending');
 });

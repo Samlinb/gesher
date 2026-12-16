@@ -118,7 +118,7 @@ function world(over = {}) {
   const statusWrite = (actor, name) => rec(name, async (args) => {
     if (w.statusErrors?.[name]) throw w.statusErrors[name];
     const value = {id: w.nextStatusId++, context: args.context, state: args.state,
-      creator: clone(actor), url: `https://api.github.com/repos/${args.owner}/${args.repo}/statuses/${args.sha}`,
+      description: args.description, creator: clone(actor), url: `https://api.github.com/repos/${args.owner}/${args.repo}/statuses/${args.sha}`,
       ...w.statusResponseOverride?.[name]};
     w.statuses.unshift(value);
     await nativeBoundary('status', {...args, writer: clone(actor)});
