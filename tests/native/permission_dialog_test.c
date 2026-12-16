@@ -13,7 +13,7 @@
 #include "../../compat/credentials/review_permission_dialog.inc"
 #include "../../compat/credentials/exact_alarm_dialog.inc"
 
-enum { DENY, ALLOW, CLOSE, ENTER, ESCAPE, TAB_ALLOW };
+enum { DENY, ALLOW, CLOSE, ENTER, ESCAPE, TAB_ALLOW, CLOSE_BUTTON };
 static int action;
 static int checks;
 static int failures;
@@ -48,6 +48,21 @@ static void Check(BOOL condition, const char* message) {
   if (!condition) { ++failures; fprintf(stderr, "FAIL: %s\n", message); }
 }
 
+static BOOL SeparatedInReadingOrder(HWND first, HWND second, BOOL rtl) {
+  RECT a, b;
+  if (!GetWindowRect(first, &a) || !GetWindowRect(second, &b)) return FALSE;
+  return rtl ? b.right <= a.left : a.right <= b.left;
+}
+
+static BOOL InsetAndSelectable(HWND dialog, HWND card, HWND edit) {
+  RECT outer, inner;
+  if (!GetWindowRect(card, &outer) || !GetWindowRect(edit, &inner)) return FALSE;
+  POINT center = {(inner.left + inner.right) / 2, (inner.top + inner.bottom) / 2};
+  return outer.left < inner.left && outer.top < inner.top &&
+      inner.right < outer.right && inner.bottom < outer.bottom &&
+      ScreenToClient(dialog, &center) && ChildWindowFromPoint(dialog, center) == edit;
+}
+
 static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD time) {
   (void)message; (void)time;
   KillTimer(dialog, timer);
@@ -61,6 +76,25 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   HWND deny = GetDlgItem(dialog, IDNO);
   HWND allow = GetDlgItem(dialog, IDYES);
   Check(package && details && deny && allow, "all interactive controls exist");
+  /* Rounded host surface must not replace native and accessible permission
+   * controls, or change the safe default. */
+  HWND package_card = GetDlgItem(dialog, PERMISSION_PACKAGE_CARD);
+  HWND details_card = GetDlgItem(dialog, PERMISSION_DETAILS_CARD);
+  HWND close_button = GetDlgItem(dialog, IDCANCEL);
+  Check(package_card != NULL && details_card != NULL,
+      "permission form has both modern tonal containers");
+  Check(close_button != NULL && (GetWindowLongW(close_button, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+      "modern permission form has an explicit accessible close button");
+  Check((GetWindowLongW(package_card, GWL_STYLE) & SS_TYPEMASK) == SS_OWNERDRAW
+      && (GetWindowLongW(details_card, GWL_STYLE) & SS_TYPEMASK) == SS_OWNERDRAW,
+      "permission surfaces are drawn by the shared host instead of legacy edit borders");
+  const BOOL rtl_layout = GesherUiRtl(language) || GesherDesktopRtl();
+  Check(SeparatedInReadingOrder(GetDlgItem(dialog, PERMISSION_BRAND), close_button, rtl_layout),
+      "brand and close action never overlap in either reading direction");
+  const DWORD frame = GetWindowLongW(dialog, GWL_STYLE) & (WS_CAPTION | WS_SYSMENU);
+  Check(frame == (GesherHostHighContrast() ? (WS_CAPTION | WS_SYSMENU) : 0),
+      "only high-contrast consent uses the Windows caption and system menu");
+
   Check(GetWindow(dialog, GW_OWNER) == NULL && (GetWindowLongW(dialog, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0,
       "unowned, non-tool window gets its own taskbar button");
   Check((SendMessageW(dialog, WM_GETICON, ICON_BIG, 0) != 0) == expect_icon,
@@ -71,12 +105,16 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
       "Deny button uses the shared modern host presentation");
   Check((GetWindowLongW(allow, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
       "Allow button uses the shared modern host presentation");
-  /* A single-line EDIT drops WS_BORDER from its style and draws the frame inside
-   * its client area; the frame shows up as an inset of the formatting rectangle. */
-  RECT package_text = {0};
-  SendMessageW(package, EM_GETRECT, 0, (LPARAM)&package_text);
-  Check(package_text.top >= GetSystemMetrics(SM_CYBORDER),
-      "package identifier has a bounded read-only surface");
+  Check(InsetAndSelectable(dialog, package_card, package),
+      "package edit is inset and receives clicks above its card");
+  Check(InsetAndSelectable(dialog, details_card, details),
+      "permission details are inset and receive clicks above their card");
+  if (GesherHostHighContrast()) {
+    /* The single-line EDIT draws its system border inside its client area. */
+    RECT package_text = {0};
+    SendMessageW(package, EM_GETRECT, 0, (LPARAM)&package_text);
+    Check(package_text.top >= GetSystemMetrics(SM_CYBORDER), "high-contrast package border");
+  }
   Check(GetFocus() == deny, "initial focus is Deny");
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDNO, "default action is Deny");
   Check((GetWindowLongW(package, GWL_EXSTYLE) & (WS_EX_RTLREADING | WS_EX_LAYOUTRTL)) == 0,
@@ -87,6 +125,8 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   Check((GetWindowLongW(details, GWL_STYLE) & (ES_READONLY | ES_MULTILINE | WS_VSCROLL)) ==
       (ES_READONLY | ES_MULTILINE | WS_VSCROLL), "permissions are read-only multiline with scrollbar");
   WCHAR value[8193];
+  GetWindowTextW(close_button, value, 8193);
+  Check(wcscmp(value, GesherUiText(language, "android_app_close")) == 0, "localized Close label");
   GetWindowTextW(package, value, 8193);
   Check(wcscmp(value, L"com.ideomobile.mercantile") == 0, "exact package identifier, no bidi isolates");
   GetWindowTextW(details, value, 8193);
@@ -97,12 +137,10 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   Check(wcscmp(value, GesherUiText(language, "permission_allow")) == 0, "localized Allow label");
   SendMessageW(details, EM_LINESCROLL, 0, 60);
   Check(SendMessageW(details, EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "long request scrolls vertically");
-  RECT client, bounds, deny_bounds;
+  RECT client, bounds;
   GetClientRect(dialog, &client);
   GetWindowRect(allow, &bounds);
-  GetWindowRect(deny, &deny_bounds);
-  Check((GesherUiRtl(language) || GesherDesktopRtl())
-      ? bounds.left < deny_bounds.left : deny_bounds.left < bounds.left,
+  Check(SeparatedInReadingOrder(deny, allow, rtl_layout),
       "button positions follow the locale while Deny remains the default");
   Check((GetWindowLongW(dialog, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) == 0,
       "caption direction does not mirror the dialog's client coordinates");
@@ -110,7 +148,9 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   Check(bounds.right <= client.right && bounds.bottom <= client.bottom, "Allow fits inside dialog");
   if (action == DENY || action == ALLOW) {
     SendMessageW(GetDlgItem(dialog, action == ALLOW ? IDYES : IDNO), BM_CLICK, 0, 0);
-  } else if (action == CLOSE) {
+  } else if (action == CLOSE_BUTTON && close_button) {
+    SendMessageW(close_button, BM_CLICK, 0, 0);
+  } else if (action == CLOSE || action == CLOSE_BUTTON) {
     PostMessageW(dialog, WM_CLOSE, 0, 0);
   } else if (action == TAB_ALLOW) {
     phase = 1;
@@ -129,6 +169,8 @@ static void CALLBACK InspectExactAlarm(HWND dialog, UINT message, UINT_PTR timer
   HWND apply = GetDlgItem(dialog, IDOK);
   HWND close = GetDlgItem(dialog, IDCANCEL);
   Check(packages && allowed && apply && close, "exact alarm Settings controls exist");
+  Check(SeparatedInReadingOrder(close, apply, GesherUiRtl(language) || GesherDesktopRtl()),
+      "exact alarm actions follow the desktop reading direction without overlap");
   Check(GetFocus() == close, "exact alarm Settings defaults to preserving current access");
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDCANCEL, "closing Settings is default");
   Check(SendMessageW(allowed, BM_GETCHECK, 0, 0) == BST_UNCHECKED, "checkbox shows actual initial denial");
@@ -227,6 +269,10 @@ static void CALLBACK InspectHostPrompt(HWND dialog, UINT message, UINT_PTR timer
   Check((SendMessageW(dialog, WM_GETICON, ICON_SMALL, 0) != 0) == expect_icon,
       expect_icon ? "gesher.ico is the host prompt's title-bar icon" : "no host prompt icon without gesher.ico (small)");
   Check((deny != NULL) == prompt_confirmation, "only confirmations provide a deny action");
+  if (prompt_confirmation) {
+    Check(SeparatedInReadingOrder(deny, accept, GesherUiRtl(language)),
+        "host prompt actions follow reading order without overlap");
+  }
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) ==
       (prompt_confirmation ? IDCANCEL : IDOK), "prompt default is safe");
   Check(GetFocus() == (prompt_confirmation ? deny : accept),
@@ -537,7 +583,7 @@ int main(void) {
           ? L"\u05e6\u05d9\u05dc\u05d5\u05dd \u05ea\u05de\u05d5\u05e0\u05d5\u05ea \u202a(android.permission.CAMERA)\u202c\r\n"
           : L"Take photos \u202a(android.permission.CAMERA)\u202c\r\n");
     }
-    for (action = DENY; action <= TAB_ALLOW; ++action) {
+    for (action = DENY; action <= CLOSE_BUTTON; ++action) {
       phase = 0;
       int decision = PermissionDialog(language, L"com.ideomobile.mercantile", permissions);
       int expected = action == ALLOW || action == TAB_ALLOW ? PERMISSION_ALLOWED

@@ -1334,13 +1334,13 @@ struct InstallDialog {
   GesherHostIcons icons = {};
 };
 
-// The dialogs' layout, in dialog units: a 300-unit wide dialog, the icon in the
+// The dialogs' layout, in dialog units: a 330-unit wide dialog, the icon in the
 // reading direction's leading corner, the buttons as GesherHostPrompt places them.
-constexpr short kDialogWidth = 300;
+constexpr short kDialogWidth = 330;
 
 short InstallDialogHeight(const InstallDialog& state) {
-  if (!state.confirm) return 118;
-  return state.offer_shortcut ? 144 : 126;
+  if (!state.confirm) return 132;
+  return state.offer_shortcut ? 158 : 140;
 }
 
 void DrawAppIcon(const DRAWITEMSTRUCT* item, InstallDialog* state) {
@@ -1371,35 +1371,36 @@ bool CreateInstallControls(HWND dialog, InstallDialog* state) {
   // an ellipsis rather than being cut off.
   HWND heading = GesherHostControl(dialog, StartsRtl(state->label) ? WS_EX_RTLREADING : 0,
                                    L"STATIC", state->label.c_str(), align | SS_ENDELLIPSIS,
-                                   GESHER_HOST_MESSAGE_HEADING, text_x, 14, 220, 24);
+                                   GESHER_HOST_MESSAGE_HEADING, text_x, 14, 248, 28);
   HWND version = GesherHostControl(dialog, reading, L"STATIC", state->version.c_str(),
                                    align | (state->confirm ? SS_ENDELLIPSIS : 0), kVersionTextId,
-                                   text_x, 40, 220, state->confirm ? 12 : 34);
+                                   text_x, 44, 248, state->confirm ? 14 : 36);
   if (!icon || !heading || !version) return false;
-  int buttons_y = 80;
+  int buttons_y = 86;
   if (state->confirm) {
     if (!GesherHostControl(dialog, reading, L"STATIC", state->question.c_str(), align,
-                           kQuestionTextId, 16, 60, kDialogWidth - 32, 20)) {
+                           kQuestionTextId, 16, 64, kDialogWidth - 32, 24)) {
       return false;
     }
-    buttons_y = 88;
+    buttons_y = 98;
     if (state->offer_shortcut) {
       if (!GesherHostControl(dialog, reading, L"BUTTON",
                              GesherUiText(GesherUiCurrentLanguage(), "install_desktop_shortcut"),
                              WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE |
                                  (state->rtl ? BS_LEFTTEXT | BS_RIGHT : 0),
-                             kDesktopShortcutId, 16, 84, kDialogWidth - 32, 14)) {
+                             kDesktopShortcutId, 16, 90, kDialogWidth - 32, 22)) {
         return false;
       }
-      buttons_y = 106;
+      buttons_y = 116;
     }
   }
   // Cancel (Done) first: Tab order follows the on-screen order.
   HWND cancel = GesherHostControl(dialog, 0, L"BUTTON", state->cancel.c_str(),
-                                  WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 124, buttons_y, 76, 24);
+                                  WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, state->rtl ? 106 : 148,
+                                  buttons_y, 76, 30);
   HWND accept = GesherHostControl(dialog, 0, L"BUTTON", state->accept.c_str(),
-                                  WS_TABSTOP | BS_OWNERDRAW, state->confirm ? IDOK : kOpenId, 208,
-                                  buttons_y, 76, 24);
+                                  WS_TABSTOP | BS_OWNERDRAW, state->confirm ? IDOK : kOpenId,
+                                  state->rtl ? 16 : 232, buttons_y, 82, 30);
   if (!cancel || !accept) return false;
   GesherHostSetFont(heading, &state->heading_font, 145, FW_SEMIBOLD);
   return true;
@@ -1411,6 +1412,7 @@ INT_PTR CALLBACK InstallDialogProc(HWND dialog, UINT message, WPARAM wparam, LPA
     state = reinterpret_cast<InstallDialog*>(lparam);
     SetWindowLongPtrW(dialog, DWLP_USER, lparam);
     GesherHostThemeInit(&state->theme, dialog);
+    if (state->rtl) GesherSetNonclientRtl(dialog, TRUE);
     if (!CreateInstallControls(dialog, state)) {
       EndDialog(dialog, IDCANCEL);
       return FALSE;
