@@ -256,16 +256,41 @@ for (const index of [0, 1]) {
   });
 }
 
+// A fork PR that changes .github/workflows is BLOCKED for a token without
+// workflows write and CLEAN for the workflow-capable merge credential.
+test('release state comes from the merge credential, not the read credential', async () => {
+  const w = world();
+  const botGraphql = w.github.graphql;
+  w.github.graphql = async (query, args) => {
+    if (!query.includes('mergeStateStatus')) return botGraphql(query, args);
+    const result = await botGraphql(query, args);
+    return {node: {...result.node, mergeStateStatus: 'BLOCKED'}};
+  };
+  const stateReads = [];
+  w.mergeGithub = {graphql: async (query, args) => {
+    if (query.includes('mergeStateStatus')) stateReads.push(args.id);
+    return botGraphql(query, args);
+  }};
+  await w.ciDone();
+  assert.ok(stateReads.length >= 1);
+  assert.deepEqual(w.did('nativeMerge')[0][1], {id: 'PR_7', head: HEAD});
+  assert.equal(w.dispatches.length, 0, 'no deferred release retry');
+});
+
 test('workflow-capable credential performs protected release and cancels old waiting', async () => {
   const w = world({approved: false});
   const botGraphql = w.github.graphql;
   const mutations = [];
   w.github.graphql = async (query, args) => {
     assert.doesNotMatch(query, /mutation/);
+    assert.doesNotMatch(query, /mergeStateStatus/, 'release state is read with the merge credential');
     return botGraphql(query, args);
   };
   w.mergeGithub = {graphql: async (query, args) => {
-    assert.match(query, /mutation/);
+    if (!query.includes('mutation')) {
+      assert.match(query, /mergeStateStatus/);
+      return botGraphql(query, args);
+    }
     assert.match(query, /mergePullRequest|disablePullRequestAutoMerge/);
     assert.doesNotMatch(query, /enablePullRequestAutoMerge/);
     mutations.push(query);
@@ -898,7 +923,10 @@ function splitReads(w) {
   const graphql = w.github.graphql;
   w.readGithub = {rest, graphql: async (...args) => { reads.push('graphql'); return graphql(...args); }};
   w.github.graphql = async (query, args) => {
-    if (!query.includes('mutation')) assert.fail('GITHUB_TOKEN used for a GraphQL read');
+    // Without an App the Actions token is the merge credential, and the release
+    // state is read with the credential that merges.
+    if (!query.includes('mutation') && !query.includes('mergeStateStatus'))
+      assert.fail('GITHUB_TOKEN used for a GraphQL read');
     return graphql(query, args);
   };
   return reads;

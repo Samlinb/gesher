@@ -71,6 +71,9 @@ async function nativeReleaseState(github, pr) {
 // returning on it strands a green PR: every later reconciliation republishes
 // the gate first and reads the same stale state. Re-read a bounded number of
 // times before deferring. Required evidence is still rechecked after this read.
+// mergeStateStatus is computed for the reading credential. A fork PR that
+// changes .github/workflows is BLOCKED for any token without workflows write,
+// so the state is read with the same credential that performs the release.
 const RELEASE_STATE = {attempts: 7, delayMs: 5000};
 async function settledReleaseState(github, pr, attempts = RELEASE_STATE.attempts) {
   let read = await nativeReleaseState(github, pr);
@@ -319,7 +322,7 @@ async function reconcile(github, prGithub, owner, repo, number, core, mergeGithu
         await statuses.set(pr.head.sha, false);
         return await cancel(github, owner, repo, pr, mergeGithub);
       }
-      const native = await settledReleaseState(github, pr, retry.attempt >= 1 ?
+      const native = await settledReleaseState(mergeGithub, pr, retry.attempt >= 1 ?
         RELEASE_STATE.attempts * RELEASE_RETRY.pollFactor : RELEASE_STATE.attempts);
       const finalEvent = await p.labelEvent(github, owner, repo, number);
       const finalEvidence = await ciEvidence(github, owner, repo, pr);

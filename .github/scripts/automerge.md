@@ -238,6 +238,12 @@ registered CI and the exact App receipt before releasing native SQUASH pinned to
 the reviewed head. `CLEAN`, `HAS_HOOKS` and `UNSTABLE` permit a protected
 `mergePullRequest` attempt; `BLOCKED` and `BEHIND` defer it without a mutation
 (see Deferred release retries).
+GitHub computes `mergeStateStatus` for the reading credential. A fork PR that
+changes `.github/workflows` stays `BLOCKED` for any token without workflows
+write, so the controller reads the state with the same credential that performs
+the merge (the App token, or the Actions/workflows token without the App). The
+state still reports unmet rules for an actor that can bypass them: bypass is
+reported separately (`viewerCanMergeAsAdmin`) and never read here.
 Unknown, conflicting, changed, closed or draft targets do not release. The
 mutation supplies `expectedHeadOid` and remains subject to all native required
 checks, approvals and other rules. This is the authorized label controller, not
