@@ -8,11 +8,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -27,7 +29,8 @@ using PTP_TIMER = void*;
 using PTP_CALLBACK_INSTANCE = void*;
 using PVOID = void*;
 using DWORD = uint32_t;
-struct FILETIME { DWORD low, high; };
+struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
+#define TRUE 1
 [[maybe_unused]] static constexpr int WAIT_TIMEOUT = 258;
 [[maybe_unused]] static int WaitForSingleObject(void*, int) { return WAIT_TIMEOUT; }
 using TimerCallback = void (*)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
@@ -37,18 +40,41 @@ static int64_t timer_due_ticks;
 static int64_t timer_now;
 static bool forked_child;
 static int alarm_worker_wakes;
-[[maybe_unused]] static PTP_TIMER CreateThreadpoolTimer(TimerCallback callback, PVOID, PVOID) {
+// Each Windows pool timer is fixture-owned; its callback runs only when a case
+// fires it, with the context the production code registered.
+struct PoolTimer {
+  TimerCallback callback;
+  PVOID context;
+  int64_t due;
+  bool closed;
+};
+static std::vector<std::unique_ptr<PoolTimer>> pool_timers;
+[[maybe_unused]] static PTP_TIMER CreateThreadpoolTimer(TimerCallback callback, PVOID context, PVOID) {
   if (timer_creation_fails) return nullptr;
   timer_callback = callback;
-  return &timer_callback;
+  pool_timers.push_back(std::make_unique<PoolTimer>(PoolTimer{callback, context, 0, false}));
+  return pool_timers.back().get();
 }
-[[maybe_unused]] static void SetThreadpoolTimer(PTP_TIMER, const FILETIME* time, DWORD, DWORD) {
+[[maybe_unused]] static void SetThreadpoolTimer(PTP_TIMER timer, const FILETIME* time, DWORD, DWORD) {
   timer_due_ticks = time == nullptr ? 0 :
-      static_cast<int64_t>(static_cast<uint64_t>(time->high) << 32 | time->low);
+      static_cast<int64_t>(static_cast<uint64_t>(time->dwHighDateTime) << 32 | time->dwLowDateTime);
+  static_cast<PoolTimer*>(timer)->due = timer_due_ticks;
 }
+[[maybe_unused]] static void WaitForThreadpoolTimerCallbacks(PTP_TIMER, int) {}
+[[maybe_unused]] static void CloseThreadpoolTimer(PTP_TIMER timer) {
+  static_cast<PoolTimer*>(timer)->closed = true;
+}
+[[maybe_unused]] static void GetSystemTimePreciseAsFileTime(FILETIME* time) { *time = {}; }
 namespace gesher {
 [[maybe_unused]] static int64_t MonotonicNanos() { return timer_now; }
+[[maybe_unused]] static int64_t BoottimeNanos() { return timer_now; }
 [[maybe_unused]] static bool InForkedChild() { return forked_child; }
+// Resume notifications only matter to CLOCK_BOOTTIME across a Windows sleep.
+class ResumeSubscription {
+ public:
+  int Start(void (*)(void*), void*) { return 0; }
+  void Reset() {}
+};
 }
 [[maybe_unused]] static void WakeAlarmWorker() { ++alarm_worker_wakes; }
 
@@ -66,8 +92,11 @@ struct ThreadState {
   void* lifetime = nullptr;
   bool internal = false;
 };
+struct PosixTimer;
 struct State {
   std::mutex mutex;
+  PosixTimer* posix_timers = nullptr;
+  int64_t next_posix_timer_id = 1;
   PTP_TIMER real_timer = nullptr;
   int64_t real_deadline = 0;
   int64_t real_interval = 0;
@@ -90,6 +119,7 @@ namespace gesher::arm64 {
 bool IsGuestCode(const void* address) {
   return reinterpret_cast<uintptr_t>(address) == kTranslatedHandler;
 }
+void* HostEntry(void* address) { return address; }
 }  // namespace gesher::arm64
 // The receiving thread is the one whose state is t_state; whether it has
 // translated guest code under way (an ARM64 frame to report) is a boundary.
@@ -822,9 +852,271 @@ static void IntervalTimer() {
 }
 #endif
 
+#ifdef GESHER_TEST_POSIX_TIMERS
+// SIGEV_THREAD's dedicated thread is a host thread here. Guest thread creation
+// is the boundary; the production thread loop runs unchanged.
+static std::mutex timer_thread_mutex;
+static std::condition_variable timer_thread_changed;
+static std::vector<std::thread> timer_threads;
+static int timer_threads_running;
+static uint32_t timer_thread_flags;
+extern "C" int BIONIC_SYSV gesher_bionic_pthread_create(
+    bionic_pthread_t* thread, const bionic_pthread_attr_t* attr,
+    void* (BIONIC_SYSV* start)(void*), void* argument) {
+  timer_thread_flags = attr->flags;
+  {
+    std::lock_guard<std::mutex> lock(timer_thread_mutex);
+    ++timer_threads_running;
+  }
+  timer_threads.emplace_back([start, argument] {
+    start(argument);
+    std::lock_guard<std::mutex> lock(timer_thread_mutex);
+    --timer_threads_running;
+    timer_thread_changed.notify_all();
+  });
+  *thread = timer_threads.size();
+  return 0;
+}
+
+static uintptr_t SignalTimer(int sig, uint64_t value) {
+  PosixSigevent event{};
+  event.notify = kTimerSignal;
+  event.signo = sig;
+  event.value = value;
+  uintptr_t id = 0;
+  check("create a SIGEV_SIGNAL timer", PosixTimerCreate(kTimerMonotonic, &event, &id) == 0 && id != 0);
+  return id;
+}
+static void ArmTimer(uintptr_t id, int64_t value, int64_t interval) {
+  const PosixTimerSpec spec{{0, interval}, {0, value}};
+  check("arm a relative timer", PosixTimerSettime(id, 0, &spec, nullptr) == 0);
+}
+// The Windows pool callback of a due timer, as the thread pool would run it.
+static void FireTimer(uintptr_t id) {
+  PoolTimer* pool;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    pool = static_cast<PoolTimer*>(FindPosixTimer(id)->native);
+  }
+  pool->callback(nullptr, pool->context, pool);
+}
+static void FireRealTimer() {
+  auto* pool = static_cast<PoolTimer*>(S().real_timer);
+  pool->callback(nullptr, pool->context, pool);
+}
+static int64_t RealTimerDue() { return static_cast<PoolTimer*>(S().real_timer)->due; }
+static bool TakeProcess(int sig, BionicSiginfo* info) {
+  std::lock_guard<std::mutex> lock(S().mutex);
+  if ((S().process_pending.Mask() & Bit(sig)) == 0) return false;
+  PopProcessPending(sig, info);
+  g_process_pending.store(S().process_pending.Mask() != 0);
+  return true;
+}
+static bool TimerInfo(const BionicSiginfo& info, int sig, uintptr_t id, uint64_t value, uint32_t overrun) {
+  return info.signo == sig && info.code == kSiTimer && info.pid == static_cast<int>(id) &&
+         info.uid == overrun && info.value == value;
+}
+static const BionicSiginfo* TimerRecordOf(int sig, uintptr_t id) {
+  return S().process_pending.Find(sig, [&](const BionicSiginfo& info) {
+    return TimerRecord(info, static_cast<int>(id));
+  });
+}
+static bool Rejected(uintptr_t id) {
+  PosixTimerSpec spec{{0, 0}, {1, 0}};
+  errno = 0;
+  bool rejected = PosixTimerSettime(id, 0, &spec, nullptr) == -1 && errno == kEINVAL;
+  errno = 0;
+  rejected &= PosixTimerGettime(id, &spec) == -1 && errno == kEINVAL;
+  errno = 0;
+  rejected &= PosixTimerGetoverrun(id) == -1 && errno == kEINVAL;
+  errno = 0;
+  return rejected && PosixTimerDelete(id) == -1 && errno == kEINVAL;
+}
+
+static std::mutex callback_gate_mutex;
+static std::condition_variable callback_gate_changed;
+static bool callback_entered, callback_released;
+static int callback_calls;
+static int callback_delete_result = -2;
+static uintptr_t self_deleting_timer;
+static void BIONIC_SYSV DeleteOwnTimer(uint64_t value) {
+  std::unique_lock<std::mutex> lock(callback_gate_mutex);
+  ++callback_calls;
+  callback_entered = true;
+  callback_gate_changed.notify_all();
+  callback_gate_changed.wait_for(lock, std::chrono::seconds(5), [] { return callback_released; });
+  lock.unlock();
+  if (value == 0x5e1f) callback_delete_result = PosixTimerDelete(self_deleting_timer);
+}
+
+static void PosixTimers() {
+  phase = "POSIX per-process timers";
+  variation = 0;
+  const int rt = kSigrtMin, user = 12;  // SIGUSR2
+  Reset(Bit(kSigalrm) | Bit(rt) | Bit(user));
+  S().threads.emplace(1, &state);
+  check("no ITIMER_REAL is left armed", Setitimer(0, nullptr, nullptr) == 0);
+  timer_now = 5000000000;
+  BionicSiginfo info{};
+
+  // ITIMER_REAL merged into a POSIX timer's SIGALRM record, then dequeued.
+  variation = 1;
+  const uintptr_t alarm_timer = SignalTimer(kSigalrm, 0xa1);
+  ArmTimer(alarm_timer, 1000000, 0);
+  AlarmItimerval real{{0, 5000}, {0, 2000}};
+  check("arm periodic ITIMER_REAL beside the POSIX timer", Setitimer(0, &real, nullptr) == 0);
+  timer_now += 1000000;
+  FireTimer(alarm_timer);
+  timer_now += 1000000;
+  FireRealTimer();
+  check("ITIMER_REAL expiry merges into the pending POSIX SIGALRM record",
+        queued_records == 1 && S().process_pending.Mask() == Bit(kSigalrm) && !S().real_armed &&
+        TimerInfo(*S().process_pending.Peek(kSigalrm), kSigalrm, alarm_timer, 0xa1, 0));
+  check("dequeuing the timer record forwards the merged ITIMER_REAL period",
+        TakeProcess(kSigalrm, &info) && TimerInfo(info, kSigalrm, alarm_timer, 0xa1, 0) &&
+        !S().process_pending.Mask() && queued_records == 0 && S().real_armed &&
+        RealTimerDue() == -50000 && PosixTimerGetoverrun(alarm_timer) == 0);
+  timer_now += 5000000;
+  FireRealTimer();
+  check("the forwarded ITIMER_REAL delivers its own SIGALRM",
+        TakeProcess(kSigalrm, &info) && info.code == kSiKernel && S().real_armed);
+
+  // The same merge, then timer_delete instead of a dequeue.
+  variation = 2;
+  ArmTimer(alarm_timer, 1000000, 0);
+  timer_now += 1000000;
+  FireTimer(alarm_timer);
+  timer_now += 4000000;
+  FireRealTimer();
+  check("ITIMER_REAL merges into the timer record again",
+        queued_records == 1 && !S().real_armed && TimerRecordOf(kSigalrm, alarm_timer) != nullptr);
+  check("deleting the timer drops its record and forwards ITIMER_REAL",
+        PosixTimerDelete(alarm_timer) == 0 && !S().process_pending.Mask() && !g_process_pending &&
+        queued_records == 0 && S().real_armed && RealTimerDue() == -50000);
+  check("a deleted SIGALRM timer is rejected with EINVAL", Rejected(alarm_timer));
+  timer_now += 5000000;
+  FireRealTimer();
+  check("only ITIMER_REAL's own SIGALRM follows the deletion",
+        TakeProcess(kSigalrm, &info) && info.code == kSiKernel && !S().process_pending.Mask());
+  check("disarm ITIMER_REAL", Setitimer(0, nullptr, nullptr) == 0);
+
+  // timer_delete while the timer's RT record is queued between other records.
+  variation = 3;
+  Queue(true, rt, 801);
+  const uintptr_t rt_timer = SignalTimer(rt, 0xc3);
+  ArmTimer(rt_timer, 1000000, 1000000);
+  timer_now += 1000000;
+  FireTimer(rt_timer);
+  Queue(true, rt, 802);
+  timer_now += 2000000;
+  FireTimer(rt_timer);
+  check("a periodic expiry adds overruns to the timer's own queued record",
+        queued_records == 3 && TimerRecordOf(rt, rt_timer) != nullptr &&
+        TimerRecordOf(rt, rt_timer)->uid == 2);
+  check("deleting the timer drops only its queued record",
+        PosixTimerDelete(rt_timer) == 0 && queued_records == 2 &&
+        TimerRecordOf(rt, rt_timer) == nullptr && g_process_pending);
+  check("a deleted RT timer is rejected with EINVAL", Rejected(rt_timer));
+  Queue(true, rt, 803);
+  bool ordered = true;
+  for (uint64_t value : {801, 802, 803})
+    ordered &= TakeProcess(rt, &info) && IsRecord(info, rt, value);
+  check("the surrounding RT records keep FIFO order and nothing is delivered for the timer",
+        ordered && !S().process_pending.Mask() && queued_records == 0);
+
+  // Two timers on one standard signal: one record each, found by identity.
+  variation = 4;
+  const uintptr_t first = SignalTimer(user, 0xd1), second = SignalTimer(user, 0xd2);
+  ArmTimer(first, 1000000, 1000000);
+  ArmTimer(second, 2000000, 2000000);
+  timer_now += 1000000;
+  FireTimer(first);
+  timer_now += 1000000;
+  FireTimer(second);
+  timer_now += 2000000;
+  FireTimer(second);  // Its record is not the head.
+  FireTimer(first);
+  check("each timer keeps its own record and overruns on one standard signal",
+        queued_records == 2 && TimerInfo(*S().process_pending.Peek(user), user, first, 0xd1, 3) &&
+        TimerRecordOf(user, second) != nullptr && TimerRecordOf(user, second)->uid == 1);
+  check("the first record dequeued is the first timer's, with its overrun",
+        TakeProcess(user, &info) && TimerInfo(info, user, first, 0xd1, 3) &&
+        PosixTimerGetoverrun(first) == 3 && PosixTimerGetoverrun(second) == 0 &&
+        S().process_pending.Mask() == Bit(user));
+  timer_now += 2000000;
+  FireTimer(first);   // A new record behind the second timer's.
+  FireTimer(second);
+  check("a dequeued timer queues a new record behind the other timer's",
+        queued_records == 2 && TimerInfo(*S().process_pending.Peek(user), user, second, 0xd2, 2) &&
+        TimerRecordOf(user, first) != nullptr && TimerRecordOf(user, first)->uid == 1);
+  check("deleting the head timer keeps the other timer's record pending",
+        PosixTimerDelete(second) == 0 && queued_records == 1 &&
+        S().process_pending.Mask() == Bit(user) && Rejected(second));
+  check("the remaining record belongs to the remaining timer",
+        TakeProcess(user, &info) && TimerInfo(info, user, first, 0xd1, 1) &&
+        PosixTimerGetoverrun(first) == 1 && !S().process_pending.Mask());
+  check("delete the last timer on the shared signal", PosixTimerDelete(first) == 0 && Rejected(first));
+
+  // A SIGEV_THREAD callback deletes its own periodic timer while another
+  // expiry is pending for the dedicated thread.
+  variation = 5;
+  PosixSigevent event{};
+  event.notify = kTimerThread;
+  event.value = 0x5e1f;
+  event.function = reinterpret_cast<uintptr_t>(&DeleteOwnTimer);
+  check("create a SIGEV_THREAD timer on a detached dedicated thread",
+        PosixTimerCreate(kTimerMonotonic, &event, &self_deleting_timer) == 0 &&
+        (timer_thread_flags & 1) != 0);
+  PoolTimer* pool;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    pool = static_cast<PoolTimer*>(FindPosixTimer(self_deleting_timer)->native);
+  }
+  ArmTimer(self_deleting_timer, 1000000, 1000000);
+  timer_now += 1000000;
+  FireTimer(self_deleting_timer);
+  {
+    std::unique_lock<std::mutex> lock(callback_gate_mutex);
+    check("the dedicated thread runs the callback",
+          callback_gate_changed.wait_for(lock, std::chrono::seconds(5), [] { return callback_entered; }));
+  }
+  timer_now += 1000000;
+  FireTimer(self_deleting_timer);  // Pending for the thread while the callback runs.
+  {
+    std::lock_guard<std::mutex> lock(callback_gate_mutex);
+    callback_released = true;
+  }
+  callback_gate_changed.notify_all();
+  bool exited;
+  {
+    std::unique_lock<std::mutex> lock(timer_thread_mutex);
+    exited = timer_thread_changed.wait_for(lock, std::chrono::seconds(5),
+                                           [] { return timer_threads_running == 0; });
+  }
+  check("the dedicated thread exits after its callback deletes the timer", exited);
+  if (!exited) {
+    std::fprintf(stderr, "FAIL SIGEV_THREAD worker did not exit\n");
+    std::fflush(stderr);
+    std::_Exit(1);
+  }
+  for (auto& thread : timer_threads) thread.join();
+  timer_threads.clear();
+  check("the callback's own timer_delete succeeds and no pending period runs after it",
+        callback_calls == 1 && callback_delete_result == 0 && pool->closed);
+  check("timer_settime/timer_gettime on the self-deleted timer fail with EINVAL",
+        Rejected(self_deleting_timer));
+  check("no POSIX timer remains", S().posix_timers == nullptr && !S().process_pending.Mask() &&
+        queued_records == 0);
+  S().threads.clear();
+}
+#endif
+
 int main() {
 #ifdef GESHER_TEST_INTERVAL_TIMER
   IntervalTimer();
+#endif
+#ifdef GESHER_TEST_POSIX_TIMERS
+  PosixTimers();
 #endif
   // A wait that blocks would hang forever; report it as a failure instead.
   std::thread watchdog([] {

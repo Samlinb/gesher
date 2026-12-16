@@ -37,10 +37,10 @@ class Pending {
   // signals retain one record per send, FIFO within each signal number.
   // Linux may lose siginfo when kill() cannot allocate; the pending bit
   // still guarantees a delivery. sigqueue(RT) must instead fail with EAGAIN.
-  bool Push(int sig, int code, const Info& info) {
+  bool Push(int sig, int code, const Info& info, bool exact = false) {
     static_assert(std::is_trivially_copyable<Info>::value, "signal record");
     const uint64_t bit = uint64_t{1} << (sig - 1);
-    if (sig < 32 && (mask_ & bit) != 0) return true;
+    if (!exact && sig < 32 && (mask_ & bit) != 0) return true;
     void* memory = std::malloc(sizeof(Node));
     Node* node = nullptr;
     if (memory != nullptr) {
@@ -53,7 +53,7 @@ class Pending {
       }
     }
     if (node == nullptr) {
-      if (sig >= 32 && code != 0 /* SI_USER */) return false;
+      if (exact || (sig >= 32 && code != 0 /* SI_USER */)) return false;
       mask_ |= bit;
       return true;
     }
@@ -83,6 +83,43 @@ class Pending {
       mask_ &= ~(uint64_t{1} << (sig - 1));
     }
     return node != nullptr;
+  }
+
+  // Timers keep at most one SI_TIMER record per timer identity, even when
+  // several independent timers use the same standard signal. Callers own the
+  // lock and must not retain a pointer across a mutation.
+  template <class Predicate>
+  Info* Find(int sig, Predicate match) {
+    for (Node* node = heads_[sig]; node != nullptr; node = node->next)
+      if (match(node->info)) return &node->info;
+    return nullptr;
+  }
+
+  const Info* Peek(int sig) const {
+    return heads_[sig] != nullptr ? &heads_[sig]->info : nullptr;
+  }
+
+  template <class Predicate>
+  void RemoveIf(int sig, Predicate match) {
+    Node* previous = nullptr;
+    Node* node = heads_[sig];
+    bool removed = false;
+    while (node != nullptr) {
+      Node* next = node->next;
+      if (match(node->info)) {
+        if (previous != nullptr) previous->next = next;
+        else heads_[sig] = next;
+        if (tails_[sig] == node) tails_[sig] = previous;
+        node->~Node();
+        std::free(node);
+        gesher_signal_queue_release();
+        removed = true;
+      } else {
+        previous = node;
+      }
+      node = next;
+    }
+    if (removed && heads_[sig] == nullptr) mask_ &= ~(uint64_t{1} << (sig - 1));
   }
 
   void Discard(int sig) {

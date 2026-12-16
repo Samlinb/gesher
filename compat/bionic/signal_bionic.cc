@@ -79,6 +79,7 @@
 #include <gesher/clocks.h>
 #include <gesher/resume.h>
 #include <gesher/tid.h>
+#include <gesher/timerfd.h>
 
 #include <windows.h>
 
@@ -104,6 +105,10 @@ extern "C" int (*gesher_signal_hook)(int sig, int sender_pid);
 
 namespace gesher::bionic {
 
+// Use the same guest-aware thread bootstrap and TLS/exit cleanup as pthread_create.
+extern "C" int BIONIC_SYSV gesher_bionic_pthread_create(
+    bionic_pthread_t*, const bionic_pthread_attr_t*, void* (BIONIC_SYSV*)(void*), void*);
+
 namespace {
 
 constexpr int kNsig = 65;  // signals 1..64
@@ -117,7 +122,7 @@ constexpr int kSaRestart = 0x10000000;
 constexpr int kSigBlock = 0, kSigUnblock = 1, kSigSetmask = 2;
 constexpr int kSigkill = 9, kSigstop = 19, kSigabrt = 6;
 constexpr int kSigalrm = 14;
-constexpr int kSiUser = 0, kSiQueue = -1, kSiTkill = -6, kSiKernel = 128;
+constexpr int kSiUser = 0, kSiQueue = -1, kSiTimer = -2, kSiTkill = -6, kSiKernel = 128;
 
 // bionic's LP64 struct sigaction.
 struct BionicSigaction {
@@ -318,8 +323,13 @@ struct ThreadState {
   std::atomic<bool> directed_target{false};
 };
 
+struct PosixTimer;
 struct State {
   std::mutex mutex;
+  // The timer list, deadlines, pending counts and deletion state share this
+  // lock with signal delivery. IDs are never reused within a process.
+  PosixTimer* posix_timers = nullptr;
+  int64_t next_posix_timer_id = 1;
   // ITIMER_REAL and the process-pending SIGALRM share this lock.
   PTP_TIMER real_timer = nullptr;
   int64_t real_deadline = 0;
@@ -861,12 +871,21 @@ extern "C" int GesherBionicFaultHook(gesher_fault* fault) {
 }
 
 void RearmRealTimerLocked();
+void PosixTimerDequeued(const BionicSiginfo& info);
 
 void PopProcessPending(int sig, BionicSiginfo* info) {
+  BionicSiginfo local{};
+  if (info == nullptr) info = &local;
   Pop(S().process_pending, sig, info);
-  // Linux forwards the next period at dequeue. While SIGALRM is blocked,
-  // one pending record represents any missed periods without extra wakes.
-  if (sig == kSigalrm) RearmRealTimerLocked();
+  if (info->code == kSiTimer) {
+    PosixTimerDequeued(*info);
+  }
+  if (sig == kSigalrm) {
+    // ITIMER_REAL is independent of the POSIX timers using SIGALRM, but a
+    // standard signal has one pending record: its expiry may have merged into a
+    // timer record. Rearming is idempotent, so every SIGALRM dequeue forwards it.
+    RearmRealTimerLocked();
+  }
 }
 
 // Takes one pending signal this thread does not block (its own first, then
@@ -1534,20 +1553,20 @@ void RearmRealTimerLocked() {
 
 enum class AlarmDelivery { Ignore, Pending, Worker };
 
-AlarmDelivery AlarmDeliveryLocked() {
+AlarmDelivery AlarmDeliveryLocked(int sig = kSigalrm) {
   bool have_thread = false, unblocked = false, waiter = false;
   for (const auto& entry : S().threads) {
     ThreadState* thread = entry.second;
     if (thread->internal || WaitForSingleObject(thread->lifetime, 0) != WAIT_TIMEOUT) continue;
     have_thread = true;
-    unblocked |= (thread->mask & Bit(kSigalrm)) == 0;
-    waiter |= (thread->waiting_for & Bit(kSigalrm)) != 0;
+    unblocked |= (thread->mask & Bit(sig)) == 0;
+    waiter |= (thread->waiting_for & Bit(sig)) != 0;
   }
   // An explicit waiter or a fully blocked signal must be able to collect the
   // record, including when its default action would terminate the process.
   if (have_thread && !unblocked) return AlarmDelivery::Pending;
-  const BionicSigaction& action = S().actions[kSigalrm];
-  if (action.handler == kSigIgn) return AlarmDelivery::Ignore;
+  const BionicSigaction& action = S().actions[sig];
+  if (action.handler == kSigIgn || (action.handler == kSigDfl && DefaultIgnores(sig))) return AlarmDelivery::Ignore;
   if (waiter || (action.sa_flags & (kSaSiginfo | kSaOnstack)) != 0) {
     return AlarmDelivery::Pending;
   }
@@ -1651,6 +1670,356 @@ unsigned BIONIC_SYSV Alarm(unsigned seconds) {
   return static_cast<unsigned>(result);
 }
 
+
+// --- POSIX per-process timers -------------------------------------------------
+// Android LP64 timer_t is an opaque pointer-sized value; Linux sigevent has a
+// 64-byte layout, with the callback and its attributes at offsets 16 and 24.
+// These are guest ABI types, not the host CRT's time or signal types.
+struct PosixSigevent {
+  uint64_t value;
+  int32_t signo;
+  int32_t notify;
+  uintptr_t function;
+  const bionic_pthread_attr_t* attributes;
+  uint8_t padding[32];
+};
+static_assert(sizeof(PosixSigevent) == 64);
+static_assert(offsetof(PosixSigevent, function) == 16);
+using PosixTimerSpec = gesher::TimerFdSpec;
+using PosixTimerTime = gesher::TimerFdTime;
+constexpr int kTimerSignal = 0, kTimerNone = 1, kTimerThread = 2, kTimerThreadId = 4;
+constexpr int kTimerRealtime = 0, kTimerMonotonic = 1, kTimerBoottime = 7;
+constexpr int kTimerAbstime = 1;
+constexpr int64_t kTimerEpoch = 116444736000000000LL;
+constexpr int kTimerMaxOverrun = std::numeric_limits<int>::max();
+
+struct PosixTimer {
+  PosixTimer* next_timer = nullptr;
+  int id = 0;
+  int clock = 0;
+  int notify = kTimerSignal;
+  int sig = kSigalrm;
+  uint64_t value = 0;
+  void (BIONIC_SYSV* function)(uint64_t) = nullptr;
+  uint64_t inherited_mask = 0;
+  std::atomic<unsigned> references{1};
+  PTP_TIMER native = nullptr;
+  gesher::ResumeSubscription resume;
+  bool deleted = false;
+  bool absolute_realtime = false;
+  int64_t deadline = 0;
+  int64_t interval = 0;
+  uint64_t thread_pending = 0;
+  int last_overrun = 0;
+};
+
+PosixTimer* FindPosixTimer(uintptr_t id) {
+  for (auto* timer = S().posix_timers; timer != nullptr; timer = timer->next_timer)
+    if (static_cast<uintptr_t>(timer->id) == id) return timer;
+  return nullptr;
+}
+
+void ReleasePosixTimer(PosixTimer* timer) {
+  if (timer->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete timer;
+}
+
+bool TimerTimeValid(PosixTimerTime value) {
+  return value.tv_sec >= 0 && value.tv_nsec >= 0 && value.tv_nsec < kAlarmNanos;
+}
+
+int64_t TimerNanos(PosixTimerTime value) {
+  return static_cast<int64_t>(std::min(static_cast<__int128>(kAlarmMax),
+      static_cast<__int128>(value.tv_sec) * kAlarmNanos + value.tv_nsec));
+}
+
+PosixTimerTime TimerTime(int64_t value) {
+  return {value / kAlarmNanos, value % kAlarmNanos};
+}
+
+int64_t TimerNow(const PosixTimer& timer) {
+  if (timer.absolute_realtime) {
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    const uint64_t ticks = (static_cast<uint64_t>(time.dwHighDateTime) << 32) |
+                           time.dwLowDateTime;
+    const __int128 nanos = (static_cast<__int128>(ticks) - kTimerEpoch) * 100;
+    return static_cast<int64_t>(std::clamp(nanos, -static_cast<__int128>(kAlarmMax),
+                                        static_cast<__int128>(kAlarmMax)));
+  }
+  return timer.clock == kTimerBoottime ? gesher::BoottimeNanos() : gesher::MonotonicNanos();
+}
+
+// Compute the next period from the original deadline, not callback latency.
+int64_t TimerNext(int64_t deadline, int64_t interval, int64_t now) {
+  if (deadline == 0 || now < deadline) return deadline;
+  if (interval == 0 || now == kAlarmMax) return 0;
+  const __int128 elapsed = static_cast<__int128>(now) - deadline;
+  const __int128 next = static_cast<__int128>(now) + interval - elapsed % interval;
+  return static_cast<int64_t>(std::min(next, static_cast<__int128>(kAlarmMax)));
+}
+
+PosixTimerSpec TimerSnapshot(const PosixTimer& timer) {
+  const int64_t now = TimerNow(timer);
+  const int64_t next = TimerNext(timer.deadline, timer.interval, now);
+  const __int128 left = next == 0 ? 0 : static_cast<__int128>(next) - now;
+  const int64_t remaining = static_cast<int64_t>(
+      std::clamp(left, static_cast<__int128>(0), static_cast<__int128>(kAlarmMax)));
+  return {TimerTime(timer.interval), TimerTime(remaining)};
+}
+
+void ArmPosixTimer(PosixTimer& timer) {
+  if (timer.deleted || timer.deadline == 0 || timer.notify == kTimerNone) return;
+  int64_t ticks;
+  if (timer.absolute_realtime) {
+    // Absolute Windows FILETIME follows adjustments to the wall clock.
+    ticks = kTimerEpoch + timer.deadline / 100 + (timer.deadline % 100 != 0);
+  } else {
+    const __int128 left = static_cast<__int128>(timer.deadline) - TimerNow(timer);
+    ticks = -static_cast<int64_t>(std::max(static_cast<__int128>(1), (left + 99) / 100));
+  }
+  const uint64_t bits = static_cast<uint64_t>(ticks);
+  FILETIME due{static_cast<DWORD>(bits), static_cast<DWORD>(bits >> 32)};
+  SetThreadpoolTimer(timer.native, &due, 0, 0);
+}
+
+int TimerOverruns(uint64_t count) {
+  return static_cast<int>(std::min(count, static_cast<uint64_t>(kTimerMaxOverrun)));
+}
+
+bool TimerRecord(const BionicSiginfo& info, int id) {
+  // SI_TIMER overlays si_pid/si_uid with si_timerid/si_overrun in Linux LP64.
+  return info.code == kSiTimer && info.pid == id;
+}
+
+void PosixTimerDequeued(const BionicSiginfo& info) {
+  if (auto* timer = FindPosixTimer(static_cast<uintptr_t>(info.pid)))
+    timer->last_overrun = TimerOverruns(info.uid);
+}
+
+void ExpirePosixTimer(PosixTimer& timer) {
+  bool wake_worker = false;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    if (timer.deleted || timer.deadline == 0 || timer.notify == kTimerNone) return;
+    const auto now = TimerNow(timer);
+    if (now < timer.deadline) {
+      ArmPosixTimer(timer);  // An old callback or a clock adjustment.
+      return;
+    }
+    uint64_t count = 1;
+    if (timer.interval != 0) {
+      const __int128 periods = (static_cast<__int128>(now) - timer.deadline) / timer.interval;
+      count += static_cast<uint64_t>(std::min(periods, static_cast<__int128>(kTimerMaxOverrun)));
+    }
+    timer.deadline = TimerNext(timer.deadline, timer.interval, now);
+    if (timer.notify == kTimerThread) {
+      timer.thread_pending = std::min(timer.thread_pending + count,
+                                     static_cast<uint64_t>(kTimerMaxOverrun) + 1);
+      S().sent.notify_all();
+    } else {
+      const auto delivery = AlarmDeliveryLocked(timer.sig);
+      if (delivery != AlarmDelivery::Ignore) {
+        auto& pending = S().process_pending;
+        auto* record = pending.Find(timer.sig, [&](const BionicSiginfo& info) {
+          return TimerRecord(info, timer.id);
+        });
+        if (record != nullptr) {
+          record->uid = TimerOverruns(static_cast<uint64_t>(record->uid) + count);
+        } else {
+          BionicSiginfo info{};
+          info.signo = timer.sig;
+          info.code = kSiTimer;
+          info.pid = timer.id;
+          info.uid = TimerOverruns(count - 1);
+          info.value = timer.value;
+          // Unlike ordinary kill(), a lost SI_TIMER record must not turn into
+          // a fabricated SI_USER notification. Queue exhaustion is diagnosed.
+          if (!pending.Push(timer.sig, info.code, info, true)) {
+            std::fprintf(stderr, "gesher signal: POSIX timer %d notification queue full\n", timer.id);
+          }
+        }
+        g_process_pending.store(pending.Mask() != 0, std::memory_order_release);
+        S().sent.notify_all();
+        wake_worker = delivery == AlarmDelivery::Worker;
+      }
+    }
+    ArmPosixTimer(timer);
+  }
+  // The worker's queue lock precedes the signal-state lock.
+  if (wake_worker) WakeAlarmWorker();
+}
+
+void CALLBACK PosixTimerExpired(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER) {
+  ExpirePosixTimer(*static_cast<PosixTimer*>(context));
+}
+
+void PosixTimerResumed(void* context) {
+  ExpirePosixTimer(*static_cast<PosixTimer*>(context));
+}
+
+void* BIONIC_SYSV PosixTimerThread(void* context) {
+  auto* timer = static_cast<PosixTimer*>(context);
+  ThreadState* self = Self();
+  if (self != nullptr) self->mask = timer->inherited_mask;
+  // Android Bionic uses a detached dedicated thread for SIGEV_THREAD. Never
+  // execute guest callbacks on the Windows timer pool or under S().mutex.
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(S().mutex);
+      S().sent.wait(lock, [&] { return timer->deleted || timer->thread_pending != 0; });
+      if (timer->deleted) break;
+      timer->last_overrun = TimerOverruns(timer->thread_pending - 1);
+      timer->thread_pending = 0;
+    }
+    timer->function(timer->value);
+  }
+  ReleasePosixTimer(timer);
+  return nullptr;
+}
+
+// Called only after unlinking/marking deleted, or before publishing an ID.
+// Joining pool/resume callbacks while holding S().mutex would deadlock.
+void StopPosixTimer(PosixTimer* timer) {
+  timer->resume.Reset();
+  if (timer->native != nullptr) {
+    SetThreadpoolTimer(timer->native, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer->native, TRUE);
+    CloseThreadpoolTimer(timer->native);
+  }
+  ReleasePosixTimer(timer);
+}
+
+int BIONIC_SYSV PosixTimerCreate(int clock, const PosixSigevent* event, uintptr_t* id) {
+  if (id == nullptr) return errno = kEFAULT, -1;
+  if (clock != kTimerRealtime && clock != kTimerMonotonic && clock != kTimerBoottime) {
+    // CPU and wakeup-alarm clocks require a distinct backend; do not fake them.
+    return errno = (clock < 0 || clock == 2 || clock == 3 || clock == 8 || clock == 9)
+        ? kENOSYS : kEINVAL, -1;
+  }
+  if (gesher::InForkedChild()) return errno = kENOSYS, -1;
+  const int notify = event != nullptr ? event->notify : kTimerSignal;
+  const int sig = event != nullptr ? event->signo : kSigalrm;
+  if (notify == kTimerThreadId) return errno = kENOSYS, -1;
+  if (notify != kTimerSignal && notify != kTimerNone && notify != kTimerThread)
+    return errno = kEINVAL, -1;
+  if (notify == kTimerSignal && !Valid(sig)) return errno = kEINVAL, -1;
+  if (notify == kTimerThread && event->function == 0) return errno = kEINVAL, -1;
+  ThreadState* self = Self();
+  if (self == nullptr) return errno = kEAGAIN, -1;
+
+  auto* timer = new (std::nothrow) PosixTimer();
+  if (timer == nullptr) return errno = kENOMEM, -1;
+  timer->clock = clock;
+  timer->notify = notify;
+  timer->sig = sig;
+  timer->inherited_mask = self->mask.load();
+  if (notify == kTimerThread) {
+    auto* function = reinterpret_cast<void*>(event->function);
+    if (gesher::arm64::IsGuestCode(function)) function = gesher::arm64::HostEntry(function);
+    if (function == nullptr) { delete timer; return errno = kEAGAIN, -1; }
+    timer->function = reinterpret_cast<void(BIONIC_SYSV*)(uint64_t)>(function);
+  }
+  if (notify != kTimerNone) {
+    timer->native = CreateThreadpoolTimer(PosixTimerExpired, timer, nullptr);
+    if (timer->native == nullptr) { delete timer; return errno = kEAGAIN, -1; }
+    if (clock == kTimerBoottime) {
+      const int error = timer->resume.Start(PosixTimerResumed, timer);
+      if (error != 0) { StopPosixTimer(timer); return errno = error, -1; }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    if (S().next_posix_timer_id <= kTimerMaxOverrun)
+      timer->id = static_cast<int>(S().next_posix_timer_id++);
+  }
+  if (timer->id == 0) { StopPosixTimer(timer); return errno = kEAGAIN, -1; }
+  timer->value = event != nullptr ? event->value : static_cast<uint64_t>(timer->id);
+  if (notify == kTimerThread) {
+    bionic_pthread_attr_t attr{};
+    if (event->attributes != nullptr) attr = *event->attributes;
+    attr.flags |= 1;  // Bionic PTHREAD_ATTR_FLAG_DETACHED.
+    timer->references.fetch_add(1, std::memory_order_relaxed);
+    bionic_pthread_t thread = 0;
+    const int error = gesher_bionic_pthread_create(&thread, &attr, PosixTimerThread, timer);
+    if (error != 0) {
+      ReleasePosixTimer(timer);
+      StopPosixTimer(timer);
+      return errno = error, -1;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    timer->next_timer = S().posix_timers;
+    S().posix_timers = timer;
+    *id = static_cast<uintptr_t>(timer->id);
+  }
+  return 0;
+}
+
+int BIONIC_SYSV PosixTimerSettime(uintptr_t id, int flags, const PosixTimerSpec* value,
+                                  PosixTimerSpec* old) {
+  if (value == nullptr) return errno = kEFAULT, -1;
+  const auto requested = *value;  // old and new may alias.
+  if ((flags & ~kTimerAbstime) != 0 || !TimerTimeValid(requested.it_value) ||
+      !TimerTimeValid(requested.it_interval)) return errno = kEINVAL, -1;
+  std::lock_guard<std::mutex> lock(S().mutex);
+  auto* timer = FindPosixTimer(id);
+  if (timer == nullptr) return errno = kEINVAL, -1;
+  if (old != nullptr) *old = TimerSnapshot(*timer);
+  if (timer->native != nullptr) SetThreadpoolTimer(timer->native, nullptr, 0, 0);
+  timer->absolute_realtime = timer->clock == kTimerRealtime && (flags & kTimerAbstime) != 0;
+  timer->interval = TimerNanos(requested.it_interval);
+  const int64_t duration = TimerNanos(requested.it_value);
+  timer->deadline = duration;
+  if (duration != 0 && (flags & kTimerAbstime) == 0) {
+    const __int128 target = static_cast<__int128>(TimerNow(*timer)) + duration;
+    timer->deadline = static_cast<int64_t>(std::min(target, static_cast<__int128>(kAlarmMax)));
+  }
+  ArmPosixTimer(*timer);
+  return 0;
+}
+
+int BIONIC_SYSV PosixTimerGettime(uintptr_t id, PosixTimerSpec* value) {
+  if (value == nullptr) return errno = kEFAULT, -1;
+  std::lock_guard<std::mutex> lock(S().mutex);
+  auto* timer = FindPosixTimer(id);
+  if (timer == nullptr) return errno = kEINVAL, -1;
+  *value = TimerSnapshot(*timer);
+  return 0;
+}
+
+int BIONIC_SYSV PosixTimerGetoverrun(uintptr_t id) {
+  std::lock_guard<std::mutex> lock(S().mutex);
+  auto* timer = FindPosixTimer(id);
+  if (timer == nullptr) return errno = kEINVAL, -1;
+  return timer->last_overrun;
+}
+
+int BIONIC_SYSV PosixTimerDelete(uintptr_t id) {
+  PosixTimer* timer;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    PosixTimer** link = &S().posix_timers;
+    while (*link != nullptr && static_cast<uintptr_t>((*link)->id) != id)
+      link = &(*link)->next_timer;
+    if (*link == nullptr) return errno = kEINVAL, -1;
+    timer = *link;
+    *link = timer->next_timer;
+    timer->deleted = true;
+    if (timer->notify == kTimerSignal) {
+      S().process_pending.RemoveIf(timer->sig, [&](const BionicSiginfo& info) {
+        return TimerRecord(info, timer->id);
+      });
+      // A removed record may also have carried a merged ITIMER_REAL expiry.
+      if (timer->sig == kSigalrm) RearmRealTimerLocked();
+      g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
+    }
+    S().sent.notify_all();  // A SIGEV_THREAD callback may delete its own timer.
+  }
+  StopPosixTimer(timer);
+  return 0;
+}
+
 // sys_siglist / sys_signame (bionic exports both, 65 entries).
 const char* g_sys_siglist[kNsig];
 const char* g_sys_signame[kNsig];
@@ -1717,17 +2086,30 @@ DWORD WINAPI SignalThread(void*) {
     }
     self->mask = 0;
     if (q.sig == 0) {
-      BionicSiginfo info;
-      BionicSigaction action;
-      {
-        std::lock_guard<std::mutex> lock(S().mutex);
-        if ((S().process_pending.Mask() & Bit(kSigalrm)) == 0 ||
-            AlarmDeliveryLocked() != AlarmDelivery::Worker ||
-            !ClaimActionLocked(self, kSigalrm, &action)) continue;
-        PopProcessPending(kSigalrm, &info);
-        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
+      // Timers share the existing signal worker. Only dequeue a timer
+      // record (or the existing ITIMER_REAL alarm), never steal an unrelated
+      // queued signal. Recheck masks/disposition for every delivery.
+      for (;;) {
+        BionicSiginfo info{};
+        BionicSigaction action{};
+        int selected = 0;
+        {
+          std::lock_guard<std::mutex> lock(S().mutex);
+          for (int sig = 1; sig < kNsig; ++sig) {
+            if ((S().process_pending.Mask() & Bit(sig)) == 0) continue;
+            const auto* record = S().process_pending.Peek(sig);
+            if (sig != kSigalrm && (record == nullptr || record->code != kSiTimer)) continue;
+            if (AlarmDeliveryLocked(sig) != AlarmDelivery::Worker ||
+                !ClaimActionLocked(self, sig, &action)) continue;
+            selected = sig;
+            PopProcessPending(sig, &info);
+            g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
+            break;
+          }
+        }
+        if (selected == 0) break;
+        Dispatch(self, selected, info, action);
       }
-      Dispatch(self, kSigalrm, info, action);
       continue;
     }
     if (Run(self, q.sig, q.info) != 0) {
@@ -1921,6 +2303,9 @@ void SignalForkChild() {
   if (g_queue != nullptr) g_queue->clear();
   g_signal_thread_started = false;
   g_alarm_worker_wake = false;
+  // POSIX timers are not inherited across fork. Do not touch copied parent
+  // threadpool or resume registrations; the child does not own those handles.
+  S().posix_timers = nullptr;
   S().real_timer = nullptr;  // The parent's thread pool does not run in the child.
   S().real_deadline = 0;
   S().real_interval = 0;
@@ -2227,6 +2612,11 @@ void RegisterSignal(SymbolTable& t) {
   E("__gesher_alarm_syscall", AlarmSyscall);
   E("getitimer", Getitimer);
   E("setitimer", Setitimer);
+  E("timer_create", PosixTimerCreate);
+  E("timer_settime", PosixTimerSettime);
+  E("timer_gettime", PosixTimerGettime);
+  E("timer_getoverrun", PosixTimerGetoverrun);
+  E("timer_delete", PosixTimerDelete);
 #undef E
   for (int i = 1; i < kNsig; ++i) {
     g_sys_siglist[i] = i < 32 ? kDescriptions[i] : "Real-time signal";

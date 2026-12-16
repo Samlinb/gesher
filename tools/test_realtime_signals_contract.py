@@ -25,7 +25,7 @@ def main():
                '-pthread', str(source), '-o', str(binary)]
     subprocess.run(command, check=True, timeout=60)
     cases = ['fifo', 'ignore', 'quota', 'priority', 'timeout', 'thread', 'handler',
-             'cross', 'stop', 'status', 'interval-timer']
+             'cross', 'stop', 'status', 'interval-timer', 'posix-timer']
     results = []
     # The process ends by its own SIGKILL; see expected_exit below.
     cases.append('self-kill')

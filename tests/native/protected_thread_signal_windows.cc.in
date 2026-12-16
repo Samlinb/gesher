@@ -51,6 +51,7 @@ extern "C" void gesher_futex_interrupt_request(gesher_futex_interrupt* cell) {
 }
 namespace {
 @CONSTANTS@
+struct PosixTimer;
 @TYPES@
 thread_local ThreadState* t_state = nullptr;
 std::atomic<bool> g_process_pending{false}, g_directed_pending{false};
@@ -93,6 +94,7 @@ void InterruptGuestThread(uint32_t) {}
 // Timer scheduling is outside this thread-routing fixture. Abort if an actual
 // SIGALRM dequeue reaches it; never report timer success from this boundary.
 void RearmRealTimerLocked() { std::abort(); }
+void PosixTimerDequeued(const BionicSiginfo&) { std::abort(); }
 @DELIVERY@
 std::atomic<int> remote_calls{0}, remote_result{0}, remote_pid{0};
 int KillOtherProcess(int pid, int sig) {

@@ -6,7 +6,9 @@ fixture boundaries.
 The actual pending container and extracted action/claim/delivery helpers execute
 alongside the mask entry points. This tests mask arithmetic, preflight, pending
 records and error/output rules, not Windows thread registration or guest handler
-execution. The shared native guest fixture separately exercises the real APIs.
+execution. The interval and POSIX per-process timers run unchanged against a
+fixture-owned clock and thread pool; SIGEV_THREAD's thread is a host thread.
+The shared native guest fixture separately exercises the real APIs.
 """
 from __future__ import annotations
 
@@ -60,12 +62,25 @@ def main() -> int:
         declarations.extend(matches)
     timer = []
     timer_hook = []
+    headers = {}
     if "void RearmRealTimerLocked() {" in source:
         declarations.extend(re.findall(r"^constexpr int kSigalrm[^\n]+", source, re.M))
         timer_hook = [function(source, "void PopProcessPending(")]
         start = source.index("struct AlarmTimeval {")
         end = source.index("// sys_siglist", start)
-        timer = ["#define GESHER_TEST_INTERVAL_TIMER 1", source[start:end]]
+        timer = ["#define GESHER_TEST_INTERVAL_TIMER 1", "bool DefaultIgnores(int sig);"]
+        # POSIX per-process timers follow ITIMER_REAL and share its signal state.
+        if "// --- POSIX per-process timers" in source:
+            declarations.extend(re.findall(r"^constexpr int kENOMEM[^\n]+", shim, re.M))
+            abi = read_source("compat/bionic/abi_types.h")
+            headers["gesher/timerfd.h"] = read_source("compat/posix/include/gesher/timerfd.h")
+            timer += ["#define GESHER_TEST_POSIX_TIMERS 1", '#include "gesher/timerfd.h"',
+                      re.search(r"^using bionic_pthread_t [^\n]+", abi, re.M).group(0),
+                      function(abi, "struct bionic_pthread_attr_t {") + ";",
+                      re.search(r'^extern "C" int BIONIC_SYSV gesher_bionic_pthread_create\([^;]+;',
+                                source, re.M).group(0),
+                      function(source, "bool Valid(")]
+        timer.append(source[start:end])
     # The shared reserved-signal filter; a historical --source-ref inlines it.
     filters = ([function(source, "uint64_t FilterReservedSignals(")]
                if "uint64_t FilterReservedSignals(" in source else [])
@@ -121,6 +136,8 @@ def main() -> int:
         cpp.write_text(fixture)
         (directory / "gesher").mkdir()
         (directory / "gesher/pending_signals.h").write_text(pending)
+        for name, text in headers.items():
+            (directory / name).write_text(text)
         command = shlex.split(args.cxx) + ["-std=c++20", "-O1", "-g", "-Wall", "-Wextra",
                    "-Werror", "-Wno-unused-const-variable", "-pthread", "-iquote", str(directory),
                    str(cpp), "-o", str(executable)]
