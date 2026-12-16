@@ -207,15 +207,40 @@ this result does not establish arbitrary accessibility or screen-reader UX.
   Each placement also collects the views drawn above the WebView's branch:
   in every ancestor, the siblings after it (or with a higher Z), descended to
   views with a background or without children, visible and overlapping the
-  visible rectangle. Their shapes are cut out of the container's window
-  region (`SetWindowRgn`), so the app's pixels show and the app's window gets
-  the mouse there: each view's outline (`ViewOutlineProvider`: a round button
-  is an oval, a card a round rect, a path a polygon from `Path.approximate`),
-  else its visible rectangle. The WebView's own outline, and its ancestors',
-  when they `clipToOutline` is kept as the region's base (rounded corners).
+  visible rectangle. A passive transparent view is not cut out: exactly a
+  `View`, `FrameLayout` or `Space` (no subclass) whose background is none or
+  exactly a `ColorDrawable` (no subclass or other drawable, even one that
+  reports itself transparent) that is untinted, of alpha 0 and with no color
+  filter, with no background tint, foreground, listener (`mListenerInfo`),
+  overlay (`mOverlay`), touch delegate, animation, scroll bars, nonzero Z,
+  tooltip text (a tooltip makes the view consume touches) or pointer icon,
+  and not clickable, long- or context-clickable, focusable or focused (if
+  those two framework fields cannot be read, no view is passive). It draws
+  nothing and takes no input, so the WebView's pixels stay visible there and
+  its mouse, touch and pen input goes to WebView2, as Android passes such a
+  view's touches on to the views below it (so an empty full-window
+  placeholder does not blank or block the page). This holds only when every
+  container between the view and the WebView's ancestor is itself passive
+  (none for that ancestor's own children): inside any other container, such
+  as a custom `ViewGroup` or a `ConstraintLayout` with no background, a
+  passive view is cut out, as that container can still take the touch
+  (`onInterceptTouchEvent`, `onTouchEvent`) or draw over the area. A passive
+  `FrameLayout` is descended into, so its drawn children are still cut out;
+  past the depth limit (16) it is cut out whole. The other views' shapes are
+  cut out of the container's window region (`SetWindowRgn`), so the app's
+  pixels show and the app's window gets the mouse there: each view's outline
+  (`ViewOutlineProvider`: a round button is an oval, a card a round rect, a
+  path a polygon from `Path.approximate`), else its visible rectangle. The
+  WebView's own outline, and its ancestors', when they `clipToOutline` is
+  kept as the region's base (rounded corners).
   Scale and rotation of those views are not applied. The log says
   `gesher-webview: N view(s) over the WebView cut out of its window: oval
-  300,300-360,360; ...` when they change (ADR 0050).
+  300,300-360,360; ...` when they change (ADR 0050). When a cut-out view
+  covers the WebView's whole visible rectangle, the line ends with
+  `| full-cover candidate: ` and the first such view's class name,
+  background and foreground drawable classes (with the background's alpha
+  for a `ColorDrawable`), alpha, Z, `willNotDraw`, clickable, focusable and
+  child count, to find the view behind a WebView that is hidden entirely.
 - **Input and focus.** Mouse, touch, pen and keys over the WebView go to
   WebView2's own window; the app's window and its InputChannel never see
   them. WebView2 getting focus (a click) makes the WebView the focused view

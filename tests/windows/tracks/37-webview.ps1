@@ -232,6 +232,20 @@ function WebAppCheck([string] $Name, [string[]] $Arguments, [string[]] $Expect, 
         $problems += "phase 1: windows '$($windows -join '; ')', views asset $asset remote $remote"
       }
     }
+    # Phase 2: an actual opaque clickable cover must still hide the WebViews.
+    $m = & $waitFor 'WebActivity phase 2: opaque overlay visible' 120
+    if (-not $m.Success) {
+      $problems += 'no opaque overlay phase'
+    } else {
+      $covered = [GesherWebViewWin32]::CaptureFull($hwnd)
+      if ($null -eq $covered) {
+        $problems += 'opaque overlay capture failed'
+      } else {
+        $white = [GesherWebViewWin32]::Count($covered, 0, $covered[1], 0xffffff)
+        Write-Host "INFO  webapp.apk opaque overlay: white $($white[0]) of $($white[1]) pixels"
+        if ($white[0] -lt 0.95 * $white[1]) { $problems += 'opaque overlay did not cover the WebViews' }
+      }
+    }
     # Phase 3: the header grew (the asset WebView moved down), the remote one is hidden.
     $m = & $waitFor 'WebActivity phase 3: remote hidden: ([^\r\n]*)' 120
     if (-not $m.Success) {

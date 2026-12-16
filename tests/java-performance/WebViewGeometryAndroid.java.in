@@ -22,6 +22,10 @@ public class Rect {
         set(Math.max(left,r.left), Math.max(top,r.top), Math.min(right,r.right), Math.min(bottom,r.bottom));
         return true;
     }
+    public boolean contains(Rect r) {
+        return left < right && top < bottom
+                && left <= r.left && top <= r.top && right >= r.right && bottom >= r.bottom;
+    }
     public static boolean intersects(Rect a, Rect b) {
         return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
     }
@@ -74,14 +78,75 @@ public final class Outline {
     public void setPath(Path path) { mMode=MODE_PATH; mPath=path; }
 }
 
+// FILE: android/graphics/PixelFormat.java
+package android.graphics;
+public class PixelFormat { public static final int OPAQUE=-1, TRANSPARENT=-2, TRANSLUCENT=-3; }
+
+// FILE: android/graphics/ColorFilter.java
+package android.graphics;
+public class ColorFilter {}
+
+// FILE: android/content/res/ColorStateList.java
+package android.content.res;
+public class ColorStateList {}
+
 // FILE: android/graphics/drawable/Drawable.java
 package android.graphics.drawable;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 public class Drawable {
     private final Rect bounds=new Rect();
+    public ColorFilter colorFilter;
     public Rect getBounds() { return bounds; }
     public void setBounds(int l,int t,int r,int b) { bounds.set(l,t,r,b); }
+    public int getAlpha() { return 0xff; }
+    public ColorFilter getColorFilter() { return colorFilter; }
+    public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 }
+
+// FILE: android/graphics/drawable/ColorDrawable.java
+package android.graphics.drawable;
+import android.content.res.ColorStateList;
+import android.graphics.PixelFormat;
+// Android's ColorDrawable: its own tint (setTintList, also applied from the view's
+// backgroundTint) or a color filter makes it translucent even with a transparent color.
+public class ColorDrawable extends Drawable {
+    public int color;
+    public ColorStateList tint;
+    public ColorDrawable(int color) { this.color=color; }
+    @Override public int getAlpha() { return color>>>24; }
+    @Override public int getOpacity() {
+        if (tint != null || getColorFilter() != null) return PixelFormat.TRANSLUCENT;
+        switch (color>>>24) {
+            case 255: return PixelFormat.OPAQUE;
+            case 0: return PixelFormat.TRANSPARENT;
+        }
+        return PixelFormat.TRANSLUCENT;
+    }
+}
+
+// FILE: android/graphics/drawable/TransparentDrawable.java
+package android.graphics.drawable;
+import android.graphics.PixelFormat;
+// Another drawable class that reports itself as transparent: only an exact
+// ColorDrawable is known to draw nothing, whatever a subclass or other class reports.
+public class TransparentDrawable extends Drawable {
+    @Override public int getAlpha() { return 0; }
+    @Override public int getOpacity() { return PixelFormat.TRANSPARENT; }
+}
+
+// FILE: android/view/PointerIcon.java
+package android.view;
+public class PointerIcon {}
+
+// FILE: android/view/TouchDelegate.java
+package android.view;
+public class TouchDelegate {}
+
+// FILE: android/view/animation/Animation.java
+package android.view.animation;
+public class Animation {}
 
 // FILE: android/view/ViewParent.java
 package android.view;
@@ -94,8 +159,10 @@ public abstract class ViewOutlineProvider { public abstract void getOutline(View
 
 // FILE: android/view/View.java
 package android.view;
+import android.content.res.ColorStateList;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
+import android.view.animation.Animation;
 public class View implements ViewParent {
     public static final int VISIBLE=0, INVISIBLE=4, GONE=8;
     public int x, y, width=100, height=100, visibility=VISIBLE, windowVisibility=VISIBLE;
@@ -105,7 +172,16 @@ public class View implements ViewParent {
     public final Rect visibleRect=new Rect(0,0,100,100);
     public ViewParent parent;
     public ViewOutlineProvider outline;
-    public Drawable background;
+    public Drawable background, foreground;
+    public ColorStateList backgroundTint;
+    public boolean clickable, longClickable, contextClickable, focusable, focused,
+            horizontalScrollBar, verticalScrollBar, willNotDraw;
+    public TouchDelegate touchDelegate;
+    public Animation animation;
+    public CharSequence tooltipText;
+    public PointerIcon pointerIcon;
+    // Read reflectively by production, as Android's View fields of the same names.
+    public Object mListenerInfo, mOverlay;
     public int locations, visibleReads, outlineReads;
     public RuntimeException locationFailure;
     public void getLocationInWindow(int[] out) {
@@ -124,6 +200,20 @@ public class View implements ViewParent {
     public ViewParent getParent() { return parent; }
     public boolean getClipToOutline() { return clipToOutline; }
     public Drawable getBackground() { return background; }
+    public Drawable getForeground() { return foreground; }
+    public ColorStateList getBackgroundTintList() { return backgroundTint; }
+    public boolean isClickable() { return clickable; }
+    public boolean isLongClickable() { return longClickable; }
+    public boolean isContextClickable() { return contextClickable; }
+    public boolean isFocusable() { return focusable; }
+    public boolean isFocused() { return focused; }
+    public TouchDelegate getTouchDelegate() { return touchDelegate; }
+    public Animation getAnimation() { return animation; }
+    public CharSequence getTooltipText() { return tooltipText; }
+    public PointerIcon getPointerIcon() { return pointerIcon; }
+    public boolean isHorizontalScrollBarEnabled() { return horizontalScrollBar; }
+    public boolean isVerticalScrollBarEnabled() { return verticalScrollBar; }
+    public boolean willNotDraw() { return willNotDraw; }
     public ViewOutlineProvider getOutlineProvider() { ++outlineReads; return outline; }
 }
 
@@ -139,3 +229,11 @@ public class ViewGroup extends View {
     public View getChildAt(int i) { return children.get(i); }
     public int indexOfChild(View child) { return children.indexOf(child); }
 }
+
+// FILE: android/widget/FrameLayout.java
+package android.widget;
+public class FrameLayout extends android.view.ViewGroup {}
+
+// FILE: android/widget/Space.java
+package android.widget;
+public class Space extends android.view.View {}

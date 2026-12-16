@@ -45,6 +45,7 @@ public class WebActivity extends Activity {
     private View mHeader;
     private WebView mAsset;
     private WebView mRemote;
+    private View mOpaqueOverlay;
     private boolean mAssetDone;
     private boolean mRemoteDone;
     private boolean mPhase2;
@@ -195,12 +196,30 @@ public class WebActivity extends Activity {
         FrameLayout frame = new FrameLayout(this);
         frame.addView(root, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // Empty full-window placeholders must not mask the WebViews. A
+        // genuinely drawn child must still create its normal cut-out.
+        frame.addView(new View(this), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        FrameLayout passive = new FrameLayout(this);
+        passive.setBackgroundColor(Color.TRANSPARENT);
+        View empty = new View(this);
+        empty.setBackgroundColor(Color.TRANSPARENT);
+        passive.addView(empty, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        frame.addView(passive, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         View over = new View(this);
         over.setBackgroundColor(Color.BLUE);
         FrameLayout.LayoutParams overParams = new FrameLayout.LayoutParams(40, 40,
                 Gravity.TOP | Gravity.END);
         overParams.topMargin = 220;
-        frame.addView(over, overParams);
+        passive.addView(over, overParams);
+        mOpaqueOverlay = new View(this);
+        mOpaqueOverlay.setBackgroundColor(Color.WHITE);
+        mOpaqueOverlay.setClickable(true);
+        mOpaqueOverlay.setVisibility(View.GONE);
+        frame.addView(mOpaqueOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(frame);
 
         mAsset.loadUrl("file:///android_asset/index.html");
@@ -222,6 +241,15 @@ public class WebActivity extends Activity {
         mHeader.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 150));
         say("WebActivity phase 2: header 150");
+        mOpaqueOverlay.setVisibility(View.VISIBLE);
+        mHandler.postDelayed(() -> {
+            say("WebActivity phase 2: opaque overlay visible");
+            mHandler.postDelayed(this::finishPhase2, 8000);
+        }, 1000);
+    }
+
+    private void finishPhase2() {
+        mOpaqueOverlay.setVisibility(View.GONE);
         CookieManager cookies = CookieManager.getInstance();
         cookies.setCookie("https://example.com/", "gesher=1; path=/", ok -> {
             say("WebActivity setCookie: " + ok);
