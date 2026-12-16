@@ -354,6 +354,11 @@ jobs:
           path: out/framework/jvm-tools
           key: framework-jvm-tools-kotlin-2.1.21
 
+      # After setup-java: the guard tests compile classes with javac, and on
+      # GitHub Actions they fail rather than skip without it.
+      - name: Verify the cloud media provider plan and runtime-split guard
+        run: python3 -m unittest discover -s tools/tests -p test_framework_cloud_media.py -v
+
       - name: Restore the coremod
         id: coremod
         uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c

@@ -26,6 +26,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,110 @@ def run(cmd, **kw):
 
 def safe(key):
     return re.sub(r'[^\w.@-]+', '_', key)
+
+
+UNQUOTED_HEADER = re.compile(r' (cpp_header|ndk_header|rust_type) ([^\s";]+)')
+
+
+def quote_unstructured_headers(text):
+    """aidl --preprocess writes an unstructured parcelable's cpp_header,
+    ndk_header and rust_type values without the quotes its own grammar
+    requires there (preprocess.cpp streams the parsed, unquoted value:
+    `parcelable android.os.PersistableBundle cpp_header binder/...h;`), so
+    reading the file back with -p fails: "unexpected identifier, expecting
+    string literal". Quote them again on those declaration lines; nothing
+    else in the file changes."""
+    return ''.join(
+        UNQUOTED_HEADER.sub(r' \1 "\2"', line)
+        if line.lstrip().startswith('parcelable ') and '{' not in line else line
+        for line in text.splitlines(keepends=True))
+
+
+def class_refs(data):
+    """The classes a class file's constant pool names: its CONSTANT_Class
+    entries (supertypes, instantiated, cast and called classes) and the
+    class types in its member and method-type descriptors."""
+    count = struct.unpack_from('>H', data, 8)[0]
+    utf8, names, descriptors, i, idx = {}, [], [], 10, 1
+    while idx < count:
+        tag = data[i]
+        if tag == 1:  # Utf8
+            n = struct.unpack_from('>H', data, i + 1)[0]
+            utf8[idx] = data[i + 3:i + 3 + n].decode('utf-8', 'replace')
+            i += 3 + n
+        elif tag == 7:  # Class
+            names.append(struct.unpack_from('>H', data, i + 1)[0])
+            i += 3
+        elif tag == 12:  # NameAndType
+            descriptors.append(struct.unpack_from('>H', data, i + 3)[0])
+            i += 5
+        elif tag == 16:  # MethodType
+            descriptors.append(struct.unpack_from('>H', data, i + 1)[0])
+            i += 3
+        elif tag in (3, 4):
+            i += 5
+        elif tag in (5, 6):
+            i += 9
+            idx += 1
+        elif tag in (8, 19, 20):
+            i += 3
+        elif tag in (9, 10, 11, 17, 18):
+            i += 5
+        elif tag == 15:
+            i += 4
+        else:
+            raise ValueError(f'constant pool tag {tag}')
+        idx += 1
+    # The class's own fields and methods name their descriptors directly
+    # (Utf8 entries no NameAndType points at): access_flags, this_class,
+    # super_class, the interfaces, then fields and methods, each followed by
+    # attributes (u2 name, u4 length) that are skipped.
+    interfaces = struct.unpack_from('>H', data, i + 6)[0]
+    i += 8 + 2 * interfaces
+    for _ in range(2):  # fields, then methods
+        members = struct.unpack_from('>H', data, i)[0]
+        i += 2
+        for _ in range(members):
+            descriptor, attributes = struct.unpack_from('>HH', data, i + 4)
+            descriptors.append(descriptor)
+            i += 8
+            for _ in range(attributes):
+                i += 6 + struct.unpack_from('>I', data, i + 2)[0]
+    refs = set()
+    for n in names:
+        name = utf8[n]
+        if name.startswith('['):
+            refs.update(re.findall(r'L([^;]+);', name))
+        else:
+            refs.add(name)
+    for d in descriptors:
+        refs.update(re.findall(r'L([^;]+);', utf8[d]))
+    return refs
+
+
+def java_types(text):
+    """The member types a Java source declares, each as its chain of
+    enclosing type names (('MediaStore', 'Images', 'Media')). Local and
+    anonymous classes, which are not named Outer$Inner, are left out."""
+    text = re.sub(r'"""(?:\\.|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|'
+                  r"'(?:\\.|[^'\\\n])+'|//[^\n]*|/\*.*?\*/", ' ', text, flags=re.S)
+    declared, stack, pending = set(), [], None
+    for m in re.finditer(r'(?<![\w.$])(?:(?:class|interface|enum|@\s*interface)\s+(\w+)'
+                         r'|record\s+(\w+)\s*(?:<[^>{]*>\s*)?\()|([{}])', text):
+        name = m.group(1) or m.group(2)
+        if name:
+            pending = name
+        elif m.group(3) == '{':
+            # A type's body, or a method, initializer or other block (None).
+            if pending and None not in stack:
+                declared.add(tuple(stack) + (pending,))
+                stack.append(pending)
+            else:
+                stack.append(None)
+            pending = None
+        elif stack:
+            stack.pop()
+    return declared
 
 
 class Builder:
@@ -109,6 +214,17 @@ class Builder:
         if task.kind == 'aidl':
             # Soong's java_library adds the roots of its .aidl sources.
             dirs.update(self.package_root(self.path(f)) for f in task.args['files'])
+            source = task.args.get('includes_from')
+            if source:
+                # Imports resolved as another library's AIDL resolves them.
+                dirs.update(self.path(i) for i in self.plan.aidl_includes.get(source, ()))
+                dirs.update(self.package_root(self.path(f))
+                            for f in self.plan.tasks[source].args['files'])
+                # And against its types, preprocessed, as Soong compiles a
+                # module's AIDL against framework.aidl: aidl finds a type
+                # used without an import (ICloudMediaSurfaceController's
+                # Bundle) only by its simple name among preprocessed types.
+                cmd += ['-p', self.preprocessed(source)]
         cmd += [f'-I{d}' for d in sorted(d for d in dirs if d and os.path.isdir(d))]
         return cmd
 
@@ -143,8 +259,8 @@ class Builder:
         return flags
 
     def preprocessed(self, key):
-        """An interface version's types as one preprocessed .aidl file, the
-        form its importers read it in."""
+        """An interface version's (or an AIDL task's) types as one
+        preprocessed .aidl file, the form its importers read it in."""
         out = os.path.join(self.out, 'preprocessed', safe(key) + '.aidl')
         if key not in self.preprocessed_done:
             task = self.plan.tasks[key]
@@ -154,9 +270,19 @@ class Builder:
                 cmd.append('--structured')
             if task.args.get('stability'):
                 cmd.append(f'--stability={task.args["stability"]}')
-            cmd += [f'-I{self.path(i)}' for i in sorted(self.plan.aidl_includes.get(key, ()))]
+            if task.kind == 'aidl':  # the include directories its compile uses
+                cmd += [a for a in self.aidl_cmd(task, self.plan.aidl_includes.get(key, ()))
+                        if a.startswith('-I')]
+            else:
+                cmd += [f'-I{self.path(i)}' for i in sorted(self.plan.aidl_includes.get(key, ()))]
             cmd += self.interface_flags(task)
             run(cmd + [self.path(f) for f in task.args['files']])
+            with open(out, encoding='utf-8') as f:
+                text = f.read()
+            fixed = quote_unstructured_headers(text)
+            if fixed != text:
+                with open(out, 'w', encoding='utf-8') as f:
+                    f.write(fixed)
             self.preprocessed_done.add(key)
         return out
 
@@ -745,6 +871,7 @@ class Builder:
         planner.library(self.args.module)
         if self.args.module == 'framework-minus-apex':
             planner.ext_libraries()
+            planner.cloud_media_provider()
         plan = self.plan = planner.plan
         if self.args.checkout:
             checkout(tree, plan.needed | {
@@ -942,6 +1069,73 @@ class Builder:
             self.package()
         return r.returncode
 
+    # The cloud media provider's public SDK 36 classes and the Binder stubs and
+    # flags they are built from (Planner.cloud_media_provider bundles them).
+    CLOUD_MEDIA_REQUIRED = (
+        'android/provider/CloudMediaProvider',
+        'android/provider/CloudMediaProvider$CloudMediaSurfaceController',
+        'android/provider/CloudMediaProvider$CloudMediaSurfaceStateChangedCallback',
+        'android/provider/CloudMediaProviderContract',
+        'android/provider/CloudMediaProviderContract$AlbumColumns',
+        'android/provider/CloudMediaProviderContract$Capabilities',
+        'android/provider/CloudMediaProviderContract$Capabilities$Builder',
+        'android/provider/CloudMediaProviderContract$MediaCategoryColumns',
+        'android/provider/CloudMediaProviderContract$MediaCollectionInfo',
+        'android/provider/CloudMediaProviderContract$MediaColumns',
+        'android/provider/CloudMediaProviderContract$MediaSetColumns',
+        'android/provider/CloudMediaProviderContract$SearchSuggestionColumns',
+        'android/provider/IAsyncContentProvider$Stub',
+        'android/provider/ICloudMediaSurfaceController$Stub',
+        'android/provider/ICloudMediaSurfaceStateChangedCallback$Stub',
+        'com/android/providers/media/flags/Flags',
+    )
+    # gesher-app.jar's sources (app/build.sh), after framework.jar on the boot
+    # class path: Gesher's MediaStore, which the framework must not shadow.
+    GESHER_APP_SOURCES = [os.path.join(HERE, '..', '..', 'app', d) for d in ('java', 'compat-java')]
+    # app/build.sh leaves app/java/com/google (client-SDK stubs) out of the jar.
+    GESHER_APP_EXCLUDED = os.path.join(GESHER_APP_SOURCES[0], 'com', 'google', '')
+
+    def check_cloud_media_provider(self, split):
+        """The runtime split (not javac's tree, which also holds compile-only
+        API stubs) holds the cloud media provider's classes, and every class
+        they reference (load, link and verify time) is on Gesher's boot class
+        path: this split, libcore's java.base or gesher-app.jar's sources."""
+        present = {os.path.relpath(os.path.join(dp, f), split)[:-len('.class')].replace(os.sep, '/')
+                   for dp, _, fs in os.walk(split) for f in fs if f.endswith('.class')}
+        owned = sorted(c for c in present if any(
+            c.startswith(p) if p.endswith('/') else c == p or c.startswith(p + '$')
+            for p in self.plan.cloud_media))
+        problems = [f'{c} missing' for c in self.CLOUD_MEDIA_REQUIRED if c not in present]
+        if 'android/provider/MediaStore' in present:
+            problems.append('android/provider/MediaStore would shadow Gesher\'s MediaStore')
+        unresolved = collections.defaultdict(set)
+        for c in owned:
+            with open(os.path.join(split, c + '.class'), 'rb') as f:
+                for ref in class_refs(f.read()):
+                    if ref not in present and not self.boot_class(ref):
+                        unresolved[ref].add(c)
+        problems += [f'{ref} (used by {", ".join(sorted(users))}) is not on the boot class path'
+                     for ref, users in sorted(unresolved.items())]
+        if problems:
+            raise RuntimeError('cloud media provider runtime split:\n  ' + '\n  '.join(problems))
+        print(f'cloud media provider: {len(owned)} classes; their references resolve')
+
+    def boot_class(self, name):
+        """A class libcore's java.base or gesher-app.jar's sources define."""
+        if os.path.isfile(os.path.join(self.args.core_classes, name + '.class')):
+            return True
+        chain = tuple(name.rsplit('/', 1)[-1].split('$'))
+        top = name.split('$')[0]
+        for d in self.GESHER_APP_SOURCES:
+            path = os.path.join(d, top + '.java')
+            if path.startswith(self.GESHER_APP_EXCLUDED):
+                continue
+            if os.path.isfile(path):
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    if chain in java_types(f.read()):
+                        return True
+        return False
+
     R8 = 'https://dl.google.com/android/maven2/com/android/tools/r8/9.5.26/r8-9.5.26.jar'
     R8_SHA256 = '3502f087388ce95bbf5254555927f09385dc2636873964d0bd53f3eaf4fb49ad'
 
@@ -961,6 +1155,8 @@ class Builder:
             if not os.path.isfile(r8):
                 run(['curl', '-fsSL', '-o', r8, self.R8])
         split = os.path.join(self.out, 'split', self.args.module)
+        if getattr(self.plan, 'cloud_media', None):
+            self.check_cloud_media_provider(split)
         dex = os.path.join(self.out, 'dex', self.args.module)
         shutil.rmtree(dex, ignore_errors=True)
         os.makedirs(dex)
