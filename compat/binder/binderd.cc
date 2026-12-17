@@ -391,7 +391,14 @@ struct LoopbackApplicationLane {
     const auto found = g_loopback_applications.find(installation);
     const unsigned limit = local ? gesher::loopback_relay::kLocalEndpointLimit
                                  : gesher::loopback_relay::kNetworkEndpointLimit;
-    if (found != g_loopback_applications.end() && found->second >= limit) return;
+    if (found != g_loopback_applications.end() && found->second >= limit) {
+      // Name the full lane so a log shows why a socket was refused (#877).
+      static std::atomic<unsigned> reports{0};
+      if (reports.fetch_add(1) < 16)
+        Log("loopback %s lane full: %u of %u endpoints in use by one installation",
+            local ? "local" : "network", found->second, limit);
+      return;
+    }
     ++g_loopback_applications[installation];
     admitted = true;
   }
