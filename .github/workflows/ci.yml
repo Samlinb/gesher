@@ -900,6 +900,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_native2_producer_context.py
           python3 -m unittest discover -s tools/ci -p test_component_producer.py
           python3 -m unittest discover -s tools/ci -p test_wait_for_job.py
+          python3 -m unittest discover -s tools/ci -p test_webview_warmup.py
           python3 -m unittest discover -s tools/toolchain -p test_pthread_cancel_archive.py
           python3 -m unittest discover -s tools/media_capture -p 'test_*.py'
           python3 tools/toolchain/test_coherent_tcp_context.py
@@ -3626,6 +3627,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/media_capture/host_roles.py verify --dist dist --fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Since the 2026-12-13 runner images the first WebView2 starts on a fresh
+      # runner can take over a minute (later starts take seconds; the runtime is
+      # unchanged). Start WebView2 here until it is warm, before the first step
+      # of these shards that starts it, to absorb what appears to be a
+      # per-runner first-start cost (a hypothesis; see the step summary).
+      # Machine-level caches stay warm, so the fixtures' 30 s cold-start
+      # allowances are no longer exercised cold in these shards. The warm-up
+      # checks nothing and changes no test; a failed warm-up is a warning, and
+      # a broken WebView2 still fails the tests that use it.
+      - name: Warm up WebView2 before the WebView tests
+        if: contains(fromJSON('["windowing","contracts","compilation"]'), matrix.shard)
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/ci/warm_webview2.ps1 -Dir dist -Label '${{ matrix.os }} / ${{ matrix.shard }}'
 
       # These use fresh profiles in a separate process and share the verified
       # runtime with the shorter compilation shard.

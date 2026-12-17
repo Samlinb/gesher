@@ -67,7 +67,10 @@ final class Checks {
                 stored[0]=Boolean.TRUE.equals(ok);
                 done.countDown();
             }));
-            require(done.await(deadline-System.nanoTime(),java.util.concurrent.TimeUnit.NANOSECONDS) && stored[0]);
+            boolean called=done.await(deadline-System.nanoTime(),java.util.concurrent.TimeUnit.NANOSECONDS);
+            System.out.println("viewlife: cookie write callback="+called+" stored="+stored[0]
+                    +" ms="+(System.nanoTime()-start)/1000000);
+            require(called && stored[0]);
         } finally {
             thread.quitSafely();
         }
