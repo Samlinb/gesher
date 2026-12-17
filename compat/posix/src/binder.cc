@@ -1537,7 +1537,9 @@ int binder_endpoint::FileRecordLock(HANDLE file, int command, record_locks::Linu
   }
   int error = ReceiveRecordStatus(pipe.handle, &reply);
   if (error) {
-    Report(Phase::kClientReply, error);
+    // A conflict is the expected answer to a nonblocking request, and a
+    // brokered F_SETLKW polls with one. Keep the bounded receipts for failures.
+    if (error != EAGAIN) Report(Phase::kClientReply, error);
     return error;
   }
   if (command != 5 && command != 36) return reply.size() == sizeof(int32_t) ? 0 : EPROTO;
