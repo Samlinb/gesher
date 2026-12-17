@@ -276,7 +276,11 @@ void WriteLaunchFailureFile(DWORD status, std::string_view output = {}) {
   wchar_t path[32768]{};
   const DWORD length = GetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path, 32768);
   if (!length || length >= 32768) return;
-  const char* key = "protected_launch_failed";
+  // Every protected operation needs the machine runtime's services. A missing
+  // registration (portable extraction, a portable update or an interrupted
+  // elevated runtime Setup) is a setup step, not an app failure.
+  const char* key = status == ERROR_SERVICE_DOES_NOT_EXIST ? "protected_launch_runtime_missing"
+                                                           : "protected_launch_failed";
   // A launch by file can have an install receipt before the failure.
   while (!output.empty()) {
     const auto end = output.find('\n');
@@ -597,6 +601,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (status != ERROR_SUCCESS && !application_exit) std::fprintf(stderr,
       "Gesher private device operation failed (status %lu).\n",
       static_cast<unsigned long>(status));
+  if (status == ERROR_SERVICE_DOES_NOT_EXIST && !application_exit) std::fputs(
+      "The protected Android runtime is not installed on this PC. Run protected-runtime-setup.exe from the folder that contains gesher-app.exe as administrator, then retry.\n", stderr);
   if (status == ERROR_INVALID_DRIVE) std::fputs(
       "Saved drive-relative document grants need their original Windows drive. Before first import, run gesher-app start --legacy-documents-drive D with the original drive letter.\n", stderr);
   return static_cast<int>(status);

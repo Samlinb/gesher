@@ -74,6 +74,11 @@ function New-PanelActionWorker([string] $operation, $request) {
                     if ($LASTEXITCODE -eq 15 -and $arguments.Count -eq 1 -and $arguments[0] -eq 'start') {
                         $message += "`n`n" + (Get-GesherText 'cp_start_drive_help')
                     }
+                    # ERROR_SERVICE_DOES_NOT_EXIST: the machine-wide protected
+                    # runtime (GesherUsbAuthority/GesherProtectedRuntime) is not registered.
+                    if ($LASTEXITCODE -eq 1060) {
+                        $message += "`n`n" + (Get-GesherText 'cp_protected_runtime_missing')
+                    }
                     throw $message
                 }
             }

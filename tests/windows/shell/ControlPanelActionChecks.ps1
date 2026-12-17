@@ -330,6 +330,11 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
         $script:Fixture.Exit = 5; Save-ActionFixture
         [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
         Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(5))) 'An unrelated startup failure received drive advice'
+        Reset-Action
+        $script:Fixture.Exit = 1060; Save-ActionFixture
+        [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
+        Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq
+            ((Get-GesherText 'cp_action_failed' @(1060)) + "`n`n" + (Get-GesherText 'cp_protected_runtime_missing'))) 'A missing protected runtime lost its setup guidance'
     }
     $script:GesherUiLanguage = 'en'
 

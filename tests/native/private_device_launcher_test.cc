@@ -371,6 +371,28 @@ void LaunchFailureFile() {
   transport = ERROR_SUCCESS;
 
   fill("");
+  transport = ERROR_SERVICE_DOES_NOT_EXIST;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_SERVICE_DOES_NOT_EXIST,
+      "a missing machine runtime keeps its status");
+  {
+    const auto text = contents();
+    Check(text.find("protected-runtime-setup.exe") != std::string::npos &&
+        text.find("status " + std::to_string(ERROR_SERVICE_DOES_NOT_EXIST)) != std::string::npos,
+        "a missing machine runtime names its setup step and the actual status");
+  }
+  transport = ERROR_SUCCESS;
+  {
+    const DWORD saved_response = response;
+    fill("");
+    response = ERROR_SERVICE_DOES_NOT_EXIST;
+    response_output = "exited\torg.example.app\t1060\n";
+    Check(Route({L"launch", L"org.example.app", L"--wait"}) == ERROR_SERVICE_DOES_NOT_EXIST && contents().empty(),
+        "an application that exits with 1060 is not reported as a missing runtime");
+    response = saved_response;
+    response_output.clear();
+  }
+
+  fill("");
   response = 42; response_output = "launched\torg.example.app\t1\nexited\torg.example.app\t42\n";
   Check(Route({L"launch", L"org.example.app", L"--wait"}) == 42 && contents().empty(),
       "an observed nonzero application exit is not a failure to launch");
