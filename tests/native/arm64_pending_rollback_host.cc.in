@@ -129,6 +129,7 @@ constexpr bool Has(HaltReason a, HaltReason b) {
   return (static_cast<uint32_t>(a) & static_cast<uint32_t>(b)) != 0;
 }
 namespace A64 {
+using Vector = std::array<uint64_t, 2>;
 enum class InstructionCacheOperation {
   InvalidateByVAToPoU,
   InvalidateAllToPoU,
@@ -156,6 +157,7 @@ class Jit {
   std::function<void(uintptr_t page)> read_code;
   std::unordered_map<uintptr_t, uint32_t> code;
   std::array<uint64_t, 31> registers{};
+  std::array<Vector, 32> vectors{};
   uint64_t pc = 0, sp = 0;
   std::atomic<uint32_t> halt{0};
   std::mutex invalidation_mutex;
@@ -223,6 +225,8 @@ class Jit {
   uint64_t GetSP() const { return sp; }
   uint64_t GetRegister(size_t index) const { return registers.at(index); }
   void SetRegister(size_t index, uint64_t value) { registers.at(index) = value; }
+  Vector GetVector(size_t index) const { return vectors.at(index); }
+  void SetVector(size_t index, Vector value) { vectors.at(index) = value; }
   // A raw clone with a child stack sets it (ADR 0092); not reached here.
   void SetSP(uint64_t value) { sp = value; }
 };
@@ -239,6 +243,7 @@ namespace fixture {
 constexpr int kSigSys = 31;
 constexpr int kSigIll = gesher_arm64::kSigIll;
 const gesher_arm64_host* g_host = nullptr;
+constexpr uintptr_t g_return_stub = 0;  // No guest return stub is emitted here.
 thread_local int t_guest_running = 0;
 std::shared_mutex g_host_pages_mutex;
 std::unordered_map<uintptr_t, bool> g_host_pages;

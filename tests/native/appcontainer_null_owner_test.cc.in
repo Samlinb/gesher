@@ -3,6 +3,7 @@
 // All handle opens, identity checks, duplicates, reads, writes and closes are Win32.
 #include "startup_null.h"
 
+#include <atomic>
 #include <cstdio>
 
 namespace {

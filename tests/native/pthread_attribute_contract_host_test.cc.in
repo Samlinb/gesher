@@ -63,7 +63,11 @@ namespace gesher_arm64 {
 static std::atomic<bool> hold_attach{false}, attach_started{false};
 static thread_local uint32_t current_fpcr = 0, current_fpsr = 0;
 static thread_local std::vector<uint8_t> translated_stack;
+// The attachment code publishes pthread_self in Bionic TLS slot 1.
+static thread_local uint8_t tls_block_[2 * sizeof(uintptr_t)]{};
 static void* ResolveHost(const char* name) {
+  if (std::strcmp(name, "pthread_self") == 0)
+    return reinterpret_cast<void*>(&gesher::bionic::gesher_bionic_pthread_self);
   if (std::strcmp(name, "__gesher_arm64_set_thread_stack") == 0)
     return reinterpret_cast<void*>(&gesher::bionic::gesher_bionic___gesher_arm64_set_thread_stack);
   return nullptr;
@@ -119,6 +123,7 @@ struct Worker {
   std::shared_ptr<test_windows::Thread> native;
   bool translated = false;
   uintptr_t translated_base = 0;
+  uintptr_t translated_self = 0;
   uint32_t fpcr = 0, fpsr = 0;
 };
 static void* BIONIC_SYSV RunWorker(void* raw) {
@@ -131,6 +136,8 @@ static void* BIONIC_SYSV RunWorker(void* raw) {
 #ifndef GESHER_ATTRIBUTE_BASELINE
   if (worker.translated) {
     worker.translated_base = reinterpret_cast<uintptr_t>(gesher_arm64::translated_stack.data());
+    std::memcpy(&worker.translated_self, gesher_arm64::tls_block_ + sizeof(uintptr_t),
+                sizeof(worker.translated_self));
     worker.fpcr = gesher_arm64::GuestFpcr();
     worker.fpsr = gesher_arm64::GuestFpsr();
   }
@@ -351,6 +358,8 @@ static void TranslatedContracts() {
   Await([&] { return returned.load(); }, "translated stack publication releases creator");
   creator.join();
   Await([&] { return worker.ready.load(); }, "translated user callback starts");
+  Check(worker.translated_self == target && target == worker.id,
+        "translated TLS identifies the created pthread before its callback");
   Attr guest{}, native{};
   Check(created == 0 && guest_getattr(target, &guest) == 0 &&
             reinterpret_cast<uintptr_t>(guest.stack_base) == worker.translated_base &&
@@ -373,6 +382,8 @@ static void TranslatedContracts() {
     RunWorker(&external);
   });
   Await([&] { return external.ready.load(); }, "external provider publishes before callback");
+  Check(external.translated_self == external.id,
+        "external attachment publishes its own pthread descriptor in TLS");
   Check(guest_getattr(external.id, &guest) == 0 &&
             reinterpret_cast<uintptr_t>(guest.stack_base) == external.translated_base,
         "external translated thread is found through retained identity");

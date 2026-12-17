@@ -154,6 +154,9 @@ Bitmap& toBitmap(jlong ptr) { return *reinterpret_cast<Bitmap*>(ptr); }
 }
 @COPY@
 struct ViewSurface {
+  // BindCurrent returns immediately outside RenderThread, as in this synchronous fixture.
+  struct Refresh { void BindCurrent() {} };
+  std::shared_ptr<Refresh> refresh = std::make_shared<Refresh>();
   android::sp<QueueSurface> surface;
   FrameImages images;
   std::atomic<uint64_t> traced_frame{0};
