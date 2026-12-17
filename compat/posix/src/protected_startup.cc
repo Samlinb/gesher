@@ -6,6 +6,7 @@
 #include <gesher/usb_block.h>
 
 #include "../../usb_storage/protected_runtime_client.h"
+#include "startup_null.h"
 
 #include <windows.h>
 #include <fcntl.h>
@@ -55,6 +56,7 @@ uint32_t InitializeProtectedProcessResources() try {
     snapshots[i] = CaptureFileHandle(handles[i].get());
     if (!snapshots[i] || snapshots[i]->kind != DescriptorKind::kFile) return ERROR_INVALID_HANDLE;
   }
+  if (handles[0]) RegisterProtectedNullInput(handles[0].get());
   constexpr DWORD standard[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
   for (int fd = 0; fd < 3; ++fd) {
     if (!snapshots[fd]) {
