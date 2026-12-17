@@ -62,6 +62,7 @@
 #include <gesher/perf_trace.h>
 
 #include "frame_invalidation.h"
+#include "../../hwui/gl/surface_refresh.h"
 #include "queue_surface.h"
 #include "surface_parcel_bridge.h"
 #include "surface_texture_gl.h"
@@ -538,6 +539,7 @@ void JNICALL RC_drawTextureLayer(jlong canvas_ptr, jlong layer_ptr) {
 // --- SurfaceView ----------------------------------------------------------------------------
 
 struct ViewSurface {
+  std::shared_ptr<gesher::hwui::SurfaceRefresh> refresh = std::make_shared<gesher::hwui::SurfaceRefresh>();
   android::sp<QueueSurface> surface;
   jweak view = nullptr;  // the SurfaceView, invalidated by each frame
   FrameImages images;
@@ -612,6 +614,9 @@ std::shared_ptr<ViewSurface> ViewSurfaceFor(jlong blast, bool create) {
   vs->surface->SetListener([weak] {
     std::shared_ptr<ViewSurface> v = weak.lock();
     if (v == nullptr) return;
+    // The committed display list can sample the latest frame even while
+    // the UI thread is busy. Keep normal invalidation for layout and fallback.
+    v->refresh->Request();
     const auto result = v->invalidation.Request([&] {
       JNIEnv* env = Env();
       if (env == nullptr) return FrameInvalidation::Result::kNoEnv;
@@ -654,14 +659,8 @@ class ViewSurfaceDrawable : public SkDrawable {
     static gesher::perf::Site draw_site("SurfaceView: draw its frame into the window (count: frames not shown)");
     const int64_t draw_start = gesher::perf::Now();
     const auto frame = vs_->surface->Latest();
+    vs_->refresh->BindCurrent();
     sk_sp<SkImage> image = vs_->images.Get(frame);
-    if (gesher::perf::Enabled() && frame != nullptr) {
-      const uint64_t last = vs_->traced_frame.exchange(frame->number, std::memory_order_relaxed);
-      if (last != frame->number) {
-        draw_site.Add(gesher::perf::Now() - draw_start,
-                      last != 0 && frame->number > last + 1 ? static_cast<int64_t>(frame->number - last - 1) : 0);
-      }
-    }
     if (TraceInvalidation()) {
       const unsigned consume = vs_->consumes.fetch_add(1, std::memory_order_relaxed) + 1;
       if (consume <= 16) {
@@ -684,6 +683,13 @@ class ViewSurfaceDrawable : public SkDrawable {
                           frame->video_scaling_mode == 2 ? SkCanvas::kStrict_SrcRectConstraint
                                                          : SkCanvas::kFast_SrcRectConstraint);
     canvas->restore();
+    if (gesher::perf::Enabled()) {
+      const uint64_t last = vs_->traced_frame.exchange(frame->number, std::memory_order_relaxed);
+      if (last != frame->number) {
+        draw_site.Add(gesher::perf::Now() - draw_start,
+                      last != 0 && frame->number > last + 1 ? static_cast<int64_t>(frame->number - last - 1) : 0);
+      }
+    }
   }
 
  private:
@@ -751,6 +757,7 @@ void JNICALL BBQ_destroy(JNIEnv* env, jclass, jlong ptr) {
     auto it = gViewSurfaces.find(ptr);
     if (it != gViewSurfaces.end()) {
       vs = it->second;
+      vs->refresh->Detach();
       gViewSurfaces.erase(it);
     }
     gPendingSize.erase(ptr);

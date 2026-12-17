@@ -1806,7 +1806,9 @@ public final class WindowSession extends IWindowSession.Stub {
             }
             for (int i = 0; i < mWindows.size(); i++) {
                 AppWindow v = mWindows.valueAt(i);
-                if (v.popup || v.nativeWindow == null || v.minimized) continue;
+                // SW_SHOWMINNOACTIVE would make a hidden Activity visible in
+                // the taskbar. Restoring it can activate a stale video window.
+                if (v.popup || v.nativeWindow == null || v.minimized || !v.shown || v.coverHidden) continue;
                 if (v.attrs.token == activityToken || (taskId >= 0 && v.taskId == taskId)) {
                     windows.add(v);
                 }

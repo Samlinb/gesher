@@ -27,7 +27,10 @@
 namespace gesher::perf {
 
 inline bool Enabled() {
-  static const bool on = getenv("GESHER_PERF_TRACE") != nullptr;
+  // The protected launcher forwards the opt-in surface diagnostic, not
+  // arbitrary environment variables from the desktop session.
+  static const bool on = getenv("GESHER_PERF_TRACE") != nullptr ||
+                         getenv("GESHER_SURFACE_TRACE_INVALIDATION") != nullptr;
   return on;
 }
 

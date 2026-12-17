@@ -45,6 +45,7 @@
 #include <include/gpu/ganesh/gl/GrGLDirectContext.h>
 
 #include <gesher/egl_angle.h>
+#include <gesher/perf_trace.h>
 
 #include "gesher_native_window.h"
 #include "gr_context_options.h"
@@ -369,8 +370,14 @@ EGLBoolean EGLAPIENTRY eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface su
   // A child surface (a Java app's EGL14 on a SurfaceView) posts its frame; its
   // hidden swap chain is presented only to resize it.
   if (!gesher_egl_before_swap(dpy, surface)) return EGL_TRUE;
-  if (has_damage) return ANGLE(eglSwapBuffersWithDamageKHR)(dpy, surface, rects, n_rects);
-  return ANGLE(eglSwapBuffers)(dpy, surface);
+  const auto start = gesher::perf::Now();
+  const EGLBoolean ok = has_damage ? ANGLE(eglSwapBuffersWithDamageKHR)(dpy, surface, rects, n_rects)
+                                   : ANGLE(eglSwapBuffers)(dpy, surface);
+  if (gesher::perf::Enabled() && gesher_egl_surface_hwnd(surface)) {
+    static gesher::perf::Site swaps("HWUI: window buffer swaps (count: failures)");
+    swaps.Add(gesher::perf::Now() - start, ok ? 0 : 1);
+  }
+  return ok;
 }
 
 // --- sync objects and images -----------------------------------------------------------------------

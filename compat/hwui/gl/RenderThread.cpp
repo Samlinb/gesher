@@ -26,6 +26,12 @@
 // Vulkan is not built.
 
 #include "renderthread/RenderThread.h"
+#include "renderthread/CanvasContext.h"
+#include "DamageAccumulator.h"
+#include "TreeInfo.h"
+#include "surface_refresh.h"
+#include <atomic>
+#include <map>
 
 #include <android-base/properties.h>
 #include <include/core/SkGraphics.h>
@@ -41,6 +47,80 @@
 #include "renderstate/RenderState.h"
 #include "renderthread/EglManager.h"
 #include "renderthread/VulkanManager.h"
+
+namespace gesher::hwui {
+using namespace android::uirenderer;
+using namespace android::uirenderer::renderthread;
+
+// CanvasContext calls removeFrameCallback on the render thread before
+// preparing any new tree, pausing, stopping, losing its surface or dying.
+// Never pass a CanvasContext pointer to a producer or capture it in a task.
+struct RedrawTarget { CanvasContext* context; };
+static thread_local bool on_render_thread;
+// The process singleton is never destroyed (see getInstance below).
+static std::atomic<RenderThread*> renderer{nullptr};
+static thread_local std::map<IFrameCallback*, std::shared_ptr<RedrawTarget>> targets;
+
+void SurfaceRefresh::BindCurrent() {
+    if (!on_render_thread) return;
+    auto* context = CanvasContext::getActiveContext();
+    if (!context || context->isStopped()) return;
+    std::lock_guard lock(mutex_);
+    if (detached_) return;
+    auto& target = targets[context];
+    if (!target) target = std::make_shared<RedrawTarget>(RedrawTarget{context});
+    target_ = target;
+}
+
+void SurfaceRefresh::Request() {
+    {
+        std::lock_guard lock(mutex_);
+        if (queued_ || target_.expired()) return;
+        queued_ = true;
+    }
+    renderer.load()->queue().post([self = shared_from_this()] {
+        std::shared_ptr<RedrawTarget> current;
+        {
+            std::lock_guard lock(self->mutex_);
+            self->queued_ = false;
+            if (self->detached_) return;
+            // A UI traversal may have rebound this consumer while its task
+            // was waiting. Use only the binding that is live at dispatch.
+            current = self->target_.lock();
+        }
+        if (!current) return;
+        auto* context = current->context;
+        if (context->isStopped() || !context->getRenderPipeline()->isSurfaceReady() ||
+            !context->makeCurrent()) return;
+        const auto size = context->getNextFrameSize();
+        if (size.isEmpty() || size.width() == INT32_MAX || size.height() == INT32_MAX) return;
+        // As in CanvasContext::prepareAndDraw, use only the committed tree.
+        // A SurfaceView's pixels changed without a Java RenderNode mutation.
+        auto& clock = renderer.load()->timeLord();
+        const auto vsync = clock.computeFrameTimeNanos();
+        int64_t frame[UI_THREAD_FRAME_INFO_SIZE]{};
+        UiFrameInfoBuilder(frame).addFlag(FrameInfoFlags::RTAnimation)
+                .setVsync(vsync, vsync, clock.lastVsyncId(), clock.lastFrameDeadline(),
+                          clock.frameIntervalNanos());
+        TreeInfo info(TreeInfo::MODE_RT_ONLY, *context);
+        context->prepareTree(info, frame, systemTime(SYSTEM_TIME_MONOTONIC), nullptr);
+        if (info.out.skippedFrameReason) {
+            context->waitOnFences();
+            // prepareTree cancels the callback even when the last vsync
+            // already has a frame. No drawable runs to renew it in that case.
+            // Keep the committed binding for the next video frame only when
+            // the surface remains ready. Never resurrect stopped contexts.
+            if (*info.out.skippedFrameReason == SkippedFrameReason::AlreadyDrawn &&
+                !context->isStopped() && context->getRenderPipeline()->isSurfaceReady()) {
+                targets.try_emplace(context, current);
+            }
+            return;
+        }
+        info.damageAccumulator->dirty(0, 0, size.width(), size.height());
+        context->draw(false);
+    });
+}
+}  // namespace gesher::hwui
 
 namespace android {
 namespace uirenderer {
@@ -160,6 +240,8 @@ sk_sp<GrDirectContext> RenderThread::requireGrContext() {
 }
 
 bool RenderThread::threadLoop() {
+    gesher::hwui::on_render_thread = true;
+    gesher::hwui::renderer.store(this);
     if (gOnStartHook) {
         gOnStartHook("RenderThread");
     }
@@ -177,6 +259,7 @@ bool RenderThread::threadLoop() {
 void RenderThread::postFrameCallback(IFrameCallback* callback) {}
 
 bool RenderThread::removeFrameCallback(IFrameCallback* callback) {
+    gesher::hwui::targets.erase(callback);
     return false;
 }
 

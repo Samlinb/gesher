@@ -1,8 +1,9 @@
 // Coalesce posted UI invalidations; a failed post must leave the next frame retryable.
 #pragma once
 
-#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 
 namespace gesher::media {
@@ -13,20 +14,22 @@ class FrameInvalidation {
 
   template <typename Post>
   Result Request(Post&& post) {
-    uint64_t observed = state_.load(std::memory_order_acquire);
-    for (;;) {
-      if (observed & 1) return Result::kCoalesced;
-      if (state_.compare_exchange_weak(observed, observed | 1, std::memory_order_acq_rel,
-                                      std::memory_order_acquire)) break;
+    uint64_t ticket;
+    {
+      std::lock_guard lock(mutex_);
+      // postInvalidate returns normally even when the view has no AttachInfo.
+      // Allow a subsequent frame to recover a lost post without depending on
+      // a focus or resize event. Never duplicate a post still inside Java.
+      if (pending_ && (posting_ || Clock::now() < retry_)) return Result::kCoalesced;
+      pending_ = posting_ = true;
+      ticket = ++generation_;
     }
-    const uint64_t ticket = observed | 1;
     const Result result = std::forward<Post>(post)();
-    if (result != Result::kPosted) {
-      // A draw and a newer successful post may have overtaken this callback.
-      // Only release the pending request owned by this exact generation.
-      uint64_t expected = ticket;
-      state_.compare_exchange_strong(expected, ticket + 1, std::memory_order_release,
-                                      std::memory_order_relaxed);
+    std::lock_guard lock(mutex_);
+    if (generation_ == ticket) {
+      posting_ = false;
+      pending_ = result == Result::kPosted;
+      retry_ = Clock::now() + std::chrono::milliseconds(100);
     }
     return result;
   }
@@ -34,14 +37,17 @@ class FrameInvalidation {
   template <typename Bind>
   void Acknowledge(Bind&& bind) {
     std::forward<Bind>(bind)();
-    uint64_t observed = state_.load(std::memory_order_relaxed);
-    while (!state_.compare_exchange_weak(observed, (observed | 1) + 1,
-                                         std::memory_order_release, std::memory_order_relaxed)) {}
+    std::lock_guard lock(mutex_);
+    ++generation_;
+    posting_ = pending_ = false;
   }
 
  private:
-  // Low bit: pending. Other bits: generation, advanced by every draw/release.
-  std::atomic<uint64_t> state_{0};
+  using Clock = std::chrono::steady_clock;
+  std::mutex mutex_;
+  uint64_t generation_ = 0;
+  bool pending_ = false, posting_ = false;
+  Clock::time_point retry_{};
 };
 
 }  // namespace gesher::media
