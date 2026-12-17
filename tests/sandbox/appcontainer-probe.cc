@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <gesher/environment.h>
 #include <gesher/system_properties.h>
+#include <io.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -31,6 +32,7 @@
 
 #include "app_container.h"
 #include "posix/src/binder_wire.h"
+#include "posix/src/startup_null.h"
 #include "services_zygote.h"
 
 namespace wire = gesher::binder_wire;
@@ -58,6 +60,44 @@ bool Transfer(HANDLE pipe, void* bytes, DWORD size, bool write) {
     size -= count;
   }
   return true;
+}
+
+// SpawnInAppContainer supplies a read-only NUL stdin without a writable
+// Binder startup device. The random device must still return actual bytes.
+bool VerifyReadOnlyRandom() {
+  HANDLE input = gesher::DuplicateVerifiedNull(GetStdHandle(STD_INPUT_HANDLE));
+  if (!input) return false;
+  unsigned char bytes[32]{};
+  DWORD written = 0;
+  const bool read_only = !WriteFile(input, bytes, 1, &written, nullptr) && GetLastError() == ERROR_ACCESS_DENIED;
+  CloseHandle(input);
+  if (!read_only) return false;
+
+  const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    std::printf("urandom open errno=%d windows=%lu\n", errno, GetLastError());
+    return false;
+  }
+  const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  const bool passed = fcntl(fd, F_GETFD) == FD_CLOEXEC &&
+                      read(fd, bytes, sizeof(bytes)) == sizeof(bytes) &&
+                      write(fd, bytes, 1) == -1 && errno == EBADF &&
+                      !WriteFile(handle, bytes, 1, &written, nullptr) && GetLastError() == ERROR_ACCESS_DENIED;
+  if (close(fd) != 0 || !passed) return false;
+
+  // Where Windows disallows a fresh writable open, the inherited read-only
+  // handle must never let the fallback manufacture a writable descriptor.
+  HANDLE direct = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+  if (direct != INVALID_HANDLE_VALUE) {
+    CloseHandle(direct);
+    return true;
+  }
+  if (GetLastError() != ERROR_ACCESS_DENIED) return false;
+  const int writer = open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (writer < 0) return errno == EACCES;
+  close(writer);
+  return false;
 }
 
 bool EventLoopDescriptors() {
@@ -196,6 +236,11 @@ int Child(const std::wstring& device, const std::wstring& canary, DWORD parent) 
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line reaches the log, even on a crash
   const bool wake_descriptors = VerifyWakeDescriptors();
   std::printf("wake-descriptors %s\n", wake_descriptors ? "pass" : "fail");
+  DWORD contained = 0, size = 0;
+  if (GetTokenInformation(GetCurrentProcessToken(), TokenIsAppContainer,
+                          &contained, sizeof(contained), &size) && contained) {
+    std::printf("read-only-urandom %s\n", VerifyReadOnlyRandom() ? "pass" : "fail");
+  }
   close(STDIN_FILENO);
   std::printf("event-loop %s\n", EventLoopDescriptors() ? "ready" : "failed");
   HANDLE file = CreateFileW(canary.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -615,10 +660,12 @@ int main(int argc, char** argv) {
   failures += !Expect(admitted, "hello-other-pid status -1", "binderd refuses the container's claim of another pid (EPERM)");
   failures += !Expect(admitted, "serve-instance error 5", "a container cannot serve an instance of the device's pipe");
   failures += !Expect(admitted, "wake-descriptors pass", "a container can wake epoll through an eventfd");
+  failures += !Expect(admitted, "read-only-urandom pass", "read-only NUL supports urandom without a write grant");
   failures += !Expect(admitted, "read-only-properties pass", "a container reads and waits for property updates");
 
   std::string refused = RunContained(exe, container, {u"gesherRuntimeFiles"}, device, canary, log);
   std::printf("-- contained, without gesherBinderClient:\n%s", refused.c_str());
+  failures += !Expect(refused, "read-only-urandom pass", "urandom does not require the Binder capability");
   failures += !Expect(refused, "hello-app open error 5", "binderd's pipe is closed to a container without the capability");
 
   // The pipe's Low label admits Low integrity; outside a container it must not

@@ -168,6 +168,16 @@ class AppContainerNull {
 
   ~AppContainerNull() {
     if (handle_ != nullptr) CloseHandle(handle_);
+    if (HANDLE input = protected_input_.load()) CloseHandle(input);
+  }
+
+  // Protected startup delivers stdio after static initialization. Retain
+  // only a verified NUL, independently of later redirection of descriptor 0.
+  void RegisterInput(HANDLE input) {
+    if (!contained_ || handle_) return;
+    HANDLE candidate = DuplicateVerifiedNull(input);
+    HANDLE empty = nullptr;
+    if (candidate && !protected_input_.compare_exchange_strong(empty, candidate)) CloseHandle(candidate);
   }
 
   HANDLE NewPlaceholder(bool inheritable) const {
@@ -189,8 +199,13 @@ class AppContainerNull {
 
   HANDLE NewNull(DWORD access, bool inheritable) const {
     HANDLE duplicate = INVALID_HANDLE_VALUE;
-    if (!verified_writable_) return INVALID_HANDLE_VALUE;
-    return DuplicateHandle(GetCurrentProcess(), handle_, GetCurrentProcess(), &duplicate,
+    // Protected sessions supply a verified, read-only NUL as stdin. It can
+    // back read-only device descriptors (including /dev/urandom), but must
+    // never be used to obtain a writable handle.
+    if (!verified_writable_ && access != GENERIC_READ) return INVALID_HANDLE_VALUE;
+    HANDLE source = handle_ ? handle_ : protected_input_.load();
+    if (!source) return INVALID_HANDLE_VALUE;
+    return DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &duplicate,
                            access, inheritable, 0) ? duplicate : INVALID_HANDLE_VALUE;
   }
 
@@ -198,11 +213,16 @@ class AppContainerNull {
   bool contained_ = false;
   bool verified_writable_ = false;
   HANDLE handle_ = nullptr;
+  std::atomic<HANDLE> protected_input_{nullptr};
 };
 
-const AppContainerNull app_container_null;
+AppContainerNull app_container_null;
 
 }  // namespace
+
+void RegisterProtectedNullInput(HANDLE input) {
+  app_container_null.RegisterInput(input);
+}
 
 HANDLE OpenDescriptorPlaceholder(bool inheritable) {
   SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, inheritable};

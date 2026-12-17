@@ -12,6 +12,7 @@ namespace gesher {
 // An inert CRT reservation, never a real application /dev/null descriptor.
 HANDLE OpenDescriptorPlaceholder(bool inheritable = false);
 HANDLE OpenNullDevice(DWORD access, bool inheritable);
+void RegisterProtectedNullInput(HANDLE input);
 
 inline HANDLE DuplicateVerifiedNull(HANDLE inherited) {
   HANDLE candidate = nullptr;
