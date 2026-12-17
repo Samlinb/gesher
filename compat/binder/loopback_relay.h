@@ -17,9 +17,9 @@ namespace gesher::loopback_relay {
 
 // Bound network traffic and local IPC independently per installation.
 // A busy network pool must not prevent an Android window opening input.
-inline constexpr unsigned kLocalEndpointLimit = 32;
+inline constexpr unsigned kLocalEndpointLimit = 64;
 // Media applications pool connections across several worker processes.
-inline constexpr unsigned kNetworkEndpointLimit = 96;
+inline constexpr unsigned kNetworkEndpointLimit = 64;
 
 // A closed set of TCP controls. Neither a native level/name nor a handle is
 // accepted from the application. Values and failures come from the real socket.
