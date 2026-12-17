@@ -393,13 +393,15 @@ int DescriptorFcntl(int descriptor, int command, void* user_flock) {
     LinuxFlock output;
     std::memcpy(&output, &prepared.input, sizeof(output));
     error = binder_endpoint::FileRecordLock(file, command, &output);
-    if (error) diagnostics::Report(diagnostics::Phase::kClientBroker, error);
+    // EAGAIN is the conflict answer to F_SETLK, which callers such as SQLite
+    // retry; keep the bounded receipts for actual failures.
+    if (error && error != EAGAIN) diagnostics::Report(diagnostics::Phase::kClientBroker, error);
     if (!error && prepared.query) error = CopyQueryResult(output, user_flock);
     if (!error && !prepared.query && prepared.input.type != 2) guest_record_locks = true;
   } else {
     error = Initialize();
     if (!error) error = RunOperation(file, local->process, prepared, nullptr, user_flock);
-    if (error) diagnostics::Report(diagnostics::Phase::kClientLocal, error);
+    if (error && error != EAGAIN) diagnostics::Report(diagnostics::Phase::kClientLocal, error);
   }
   if (error) return errno = error, -1;
   errno = saved_errno;
