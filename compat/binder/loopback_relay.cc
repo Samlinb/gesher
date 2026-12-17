@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -946,7 +947,11 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
   if (!Prepare(pipe)) return;
   const auto deadline = GetTickCount64() + kConnectMs;
   Reply reply;
-  if (server_sessions.fetch_add(1) >= kMaxSessions) { server_sessions.fetch_sub(1); return; }
+  if (const unsigned sessions = server_sessions.fetch_add(1); sessions >= kMaxSessions) {
+    server_sessions.fetch_sub(1);
+    ReportFull(Full::kSessions, sessions, kMaxSessions);
+    return;
+  }
   struct Slot { std::atomic<unsigned>& count; ~Slot() { count.fetch_sub(1); } } slot{server_sessions};
   auto send_reply = [&] {
     const auto response_deadline = GetTickCount64() + 250;
@@ -1010,6 +1015,23 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
   }
   if (!send_reply() || reply.error || !live()) return;
   RelayHost(pipe, socket.value, live);
+}
+
+void ReportFull(Full limit, size_t used, size_t allowed) {
+  static constexpr const char* kNames[] = {
+      "one installation's local relay sessions", "one installation's network relay sessions",
+      "one installation's local endpoints", "one installation's network endpoints",
+      "loopback endpoints of all installations", "relay sessions of all installations"};
+  static_assert(std::size(kNames) == static_cast<size_t>(Full::kCount));
+  static std::atomic<ULONGLONG> last[std::size(kNames)]{};
+  const auto index = static_cast<size_t>(limit);
+  if (index >= std::size(kNames)) return;
+  const ULONGLONG now = GetTickCount64();
+  ULONGLONG previous = last[index].load(std::memory_order_relaxed);
+  if (previous && now - previous < 60'000) return;
+  if (!last[index].compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+  fprintf(stderr, "binderd: loopback relay refused a socket: %s at %zu of %zu\n",
+          kNames[index], used, allowed);
 }
 
 #include "loopback_datagram.inc"
