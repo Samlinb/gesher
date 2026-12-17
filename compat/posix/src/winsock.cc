@@ -390,6 +390,10 @@ bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) {
   return Relay(description) != nullptr || Datagram(description) != nullptr;
 }
 bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
+bool RelayListening(const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) return datagram->State().listening;
+  return false;
+}
 namespace {
 bool RelayOption(Option option, loopback_relay::Option* mapped) {
   using R = loopback_relay::Option;

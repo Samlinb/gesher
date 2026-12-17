@@ -261,6 +261,7 @@ bool IsLoopbackRelayTarget(const Address& target);
 int AwaitLoopbackRelay(const std::shared_ptr<SocketDescription>& description, bool nonblocking);
 bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description);
 bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description);
+bool RelayListening(const std::shared_ptr<SocketDescription>& description);
 int StartDatagramRelay(Socket socket, Family family, const std::shared_ptr<SocketDescription>& description,
                        bool stream = false, bool attaching = false);
 int AttachDatagramRelay(Socket socket, const std::shared_ptr<SocketDescription>& description);

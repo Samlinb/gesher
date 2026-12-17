@@ -462,6 +462,34 @@ void BoundedEmptyPackets() {
   Require(lane.client->State().packets == 32, "one returned packet credit permits one new record");
   std::puts("PASS UDP bounded byte and packet queues with zero-length credit accounting");
 }
+void LocalPairBudget() {
+  const relay::LocalCredentials creator{static_cast<int32_t>(GetCurrentProcessId()), 10001, 10001};
+  std::vector<SOCKET> held;
+  {
+    // Retain the actual socket identities after their command lanes close.
+    for (unsigned i = 0; i <= relay::kNetworkEndpointLimit; ++i) {
+      SOCKET network = socket(AF_INET, SOCK_DGRAM, 0);
+      Require(network != INVALID_SOCKET, "network identity");
+      held.push_back(network);
+      Lane active(network, {}, i == relay::kNetworkEndpointLimit ? WSAENOBUFS : 0);
+    }
+    constexpr unsigned pairs = relay::kLocalEndpointLimit / 2;
+    for (unsigned i = 0; i <= pairs; ++i) {
+      HANDLE copies[2]{};
+      for (HANDLE& copy : copies) {
+        SOCKET identity = socket(AF_INET, SOCK_STREAM, 0);
+        Require(identity != INVALID_SOCKET && DuplicateHandle(GetCurrentProcess(),
+            reinterpret_cast<HANDLE>(identity), GetCurrentProcess(), &copy, 0, FALSE,
+            DUPLICATE_SAME_ACCESS), "local pair identity");
+        held.push_back(identity);
+      }
+      int status = relay::CreateLocalPair(copies[0], copies[1], 3, creator, {}, [] { return true; }, {});
+      Require(status == (i == pairs ? WSAENOBUFS : 0), "independent bounded local pair admission");
+    }
+  }
+  for (SOCKET identity : held) closesocket(identity);
+  std::puts("PASS network and local IPC have independent bounded capacity");
+}
 void LocalPairs() {
   const relay::LocalCredentials creator{static_cast<int32_t>(GetCurrentProcessId()), 10001, 10001};
   for (uint32_t kind : {1u, 2u, 3u}) {
@@ -585,6 +613,9 @@ int main() {
   KernelIdentityChurn();
   for (unsigned i = 0; i < 300 && relay::HasProcessLocalState(); ++i) Sleep(10);
   Require(!relay::HasProcessLocalState(), "all packet workers and descriptions retire before fork admission");
+  LocalPairBudget();
+  for (unsigned i = 0; i < 300 && relay::HasProcessLocalState(); ++i) Sleep(10);
+  Require(!relay::HasProcessLocalState(), "local pair budget released on last close");
   Require(relay::TryLockForkGate(), "quiescent fork gate"); relay::UnlockForkGate();
   WSACleanup(); return 0;
 }

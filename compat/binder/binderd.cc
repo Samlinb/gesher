@@ -378,13 +378,16 @@ bool LiveBroker(const peer::Registry::Lease& process) {
   return g_peer_registry && g_peer_registry->Live(process);
 }
 std::mutex g_loopback_admission_mutex;
-std::map<std::array<uint8_t, 16>, unsigned> g_loopback_applications;
+using LaneKey = std::pair<std::array<uint8_t, 16>, bool>;  // installation, local IPC
+std::map<LaneKey, unsigned> g_loopback_applications;
 std::atomic<unsigned> g_loopback_queries{0};
 struct LoopbackApplicationLane {
-  explicit LoopbackApplicationLane(const std::array<uint8_t, 16>& owner) : installation(owner) {
+  LoopbackApplicationLane(const std::array<uint8_t, 16>& owner, bool local) : installation(owner, local) {
     std::lock_guard lock(g_loopback_admission_mutex);
     const auto found = g_loopback_applications.find(installation);
-    if (found != g_loopback_applications.end() && found->second >= 32) return;
+    const unsigned limit = local ? gesher::loopback_relay::kLocalEndpointLimit
+                                 : gesher::loopback_relay::kNetworkEndpointLimit;
+    if (found != g_loopback_applications.end() && found->second >= limit) return;
     ++g_loopback_applications[installation];
     admitted = true;
   }
@@ -393,7 +396,7 @@ struct LoopbackApplicationLane {
     std::lock_guard lock(g_loopback_admission_mutex);
     if (--g_loopback_applications[installation] == 0) g_loopback_applications.erase(installation);
   }
-  std::array<uint8_t, 16> installation;
+  LaneKey installation;
   bool admitted = false;
 };
 #ifdef GESHER_PROTECTED_BINDER
@@ -5697,7 +5700,10 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
   uint32_t version = 0;
   const auto caller = NetworkIdentity(pipe, protected_peer);
   if (!caller.process || !in.Get(&version) || version != wire::kVersion) return;
-  LoopbackApplicationLane lane(caller.installation);
+  gesher::loopback_relay::Request request{};
+  if (!query && (!in.Get(&request) || in.p != in.end)) return;
+  LoopbackApplicationLane lane(caller.installation,
+      !query && request.reserved == gesher::loopback_relay::kLocalRequest);
   if (!lane.admitted) return;
   if (query) {
     if (in.p != in.end) return;
@@ -5716,8 +5722,6 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
     }
     return;
   }
-  gesher::loopback_relay::Request request{};
-  if (!in.Get(&request) || in.p != in.end) return;
   const auto grants = gesher::network_broker::ReadGrants(caller.process);
   const bool stream = request.reserved != gesher::loopback_relay::kDatagramRequest;
 #ifdef GESHER_PROTECTED_BINDER
