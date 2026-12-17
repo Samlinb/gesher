@@ -42,6 +42,28 @@ void CoalesceUntilDraw() {
             next == Result::kPosted && posts == 2 && bindings == 1, "coalesce-until-draw");
 }
 
+// postInvalidate may return normally while the view is detached. When
+// playback resumes on the same queue, there is no draw to acknowledge it.
+void DroppedPostOnReattach() {
+  FrameInvalidation gate;
+  int posts = 0, displayed = 1;
+  bool attached = false;
+  auto publish = [&](int frame) {
+    gate.Request([&] {
+      ++posts;
+      if (attached) displayed = frame;
+      return Result::kPosted;
+    });
+  };
+  publish(1);
+  for (int i = 2; i <= 5; ++i) publish(i);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  attached = true;
+  publish(6);
+  publish(7);
+  Check(displayed == 6 && posts == 2, "unacknowledged-post-after-reattach");
+}
+
 void BindBeforeAcknowledge() {
   FrameInvalidation gate;
   gate.Request([] { return Result::kPosted; });
@@ -141,6 +163,7 @@ int main() {
   FailedPost(Result::kNoView, "no-view-then-recovery");
   FailedPost(Result::kJavaFailure, "java-post-failure-then-recovery");
   CoalesceUntilDraw();
+  DroppedPostOnReattach();
   BindBeforeAcknowledge();
   ConcurrentProducers();
   OldFailureKeepsNewPost();
