@@ -527,6 +527,11 @@ target_compile_options(native3_lock_duplicate_test PRIVATE -Wall -Wextra -Werror
   "SHELL:-idirafter ${AOSP_DIR}/bionic/libc/kernel/uapi")
 target_link_libraries(native3_lock_duplicate_test PRIVATE gesher_posix)
 
+# Keep the UCRT descriptor and FILE locks independent of the POSIX wrappers.
+add_executable(native3_lock_diagnostics_test EXCLUDE_FROM_ALL tests/native3-locks/record_lock_diagnostics_test.cc)
+target_compile_options(native3_lock_diagnostics_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(native3_lock_diagnostics_test PRIVATE -static)
+
 # Internal finite wait checkpoint: public blocking commands remain unsupported.
 add_executable(native3_lock_blocking_worker EXCLUDE_FROM_ALL tests/native3-locks/blocking_worker.cc)
 # Compile the real transaction/wait sources into this executable only. Static

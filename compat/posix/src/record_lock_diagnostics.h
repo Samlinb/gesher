@@ -1,6 +1,7 @@
 // Closed, bounded failure receipts. No filenames or caller-supplied text.
 #pragma once
 #include <windows.h>
+#include <io.h>
 #include <cerrno>
 #include <cstdio>
 
@@ -18,6 +19,26 @@ enum class Phase : unsigned {
   kRegistryDirectoryCreate = 41, kRegistryDirectoryOpen = 42,
   kRegistryDirectoryInformation = 43,
 };
+
+// Report can hold DescriptorGuard. Stdio takes the FILE lock before that
+// guard, so never acquire it here. Pin the current stderr destination for a
+// single write and fail closed if the CRT and Windows no longer agree.
+inline void WriteClientReceipt(const char* record, DWORD length) {
+  const HANDLE target = GetStdHandle(STD_ERROR_HANDLE);
+  if (!target || target == INVALID_HANDLE_VALUE || target == GetCurrentThread()) return;
+  HANDLE output = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), target, GetCurrentProcess(), &output,
+                       0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+  // A redirected pipe may need the descriptor lock in its reader. The
+  // runtime supplies a log file, and interactive clients can use a console.
+  const DWORD type = GetFileType(output);
+  if ((type == FILE_TYPE_DISK || type == FILE_TYPE_CHAR) &&
+      target == reinterpret_cast<HANDLE>(_get_osfhandle(2))) {
+    DWORD written = 0;
+    WriteFile(output, record, length, &written, nullptr);
+  }
+  CloseHandle(output);
+}
 
 inline void Report(Phase phase, int error, DWORD native_error = 0) {
   const DWORD saved_native = GetLastError();
@@ -40,9 +61,8 @@ inline void Report(Phase phase, int error, DWORD native_error = 0) {
       // path. Other clients use their existing stderr (system_server.log).
       wchar_t path[32768]{};
       const DWORD length = GetEnvironmentVariableW(L"GESHER_ANDROID_DATA_HOST_PATH", path, 32768);
-      if (!length) {
-        std::fwrite(record, 1, static_cast<size_t>(used), stderr);
-        std::fflush(stderr);
+      if (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        WriteClientReceipt(record, static_cast<DWORD>(used));
       } else if (length < 32768 && length > 8 && path[1] == L':' && path[2] == L'\\' &&
           CompareStringOrdinal(path + length - 5, 5, L"\\data", 5, TRUE) == CSTR_EQUAL &&
           length + 32 < 32768) {
