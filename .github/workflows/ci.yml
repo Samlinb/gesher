@@ -1610,7 +1610,7 @@ jobs:
             boottime_resume_windows_test thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test capture_policy_channel_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test
+          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test capture_policy_channel_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test relay_epoll_edges_test native3_lock_diagnostics_test
           "$GESHER_BUILD_LLVM/bin/llvm-readobj" --coff-imports out/raw_dns_probe.exe > out/raw_dns_probe.imports.txt
           cat out/raw_dns_probe.imports.txt
           if grep -Ei 'Name: (USER32|SHELL32|WS2_32|FWPUCLNT)\.dll' out/raw_dns_probe.imports.txt; then
@@ -2190,6 +2190,10 @@ jobs:
           & .\dist\capture_policy_channel_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\loopback_datagram_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\relay_epoll_edges_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\native3_lock_diagnostics_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\retained_socket_fork_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
