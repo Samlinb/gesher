@@ -6,6 +6,7 @@
 #include <gesher/binder_endpoint.h>
 #include <gesher/bionic_shim.h>
 #include <gesher/cohost_bootstrap.h>
+#include <gesher/record_locks.h>
 #include <io.h>
 #include <poll.h>
 #include <share.h>
@@ -116,11 +117,11 @@ int Hold(const fs::path& dir) {
   const int other = OpenData(dir);
   auto lock = Range(F_WRLCK);
   if (!Check(first >= 0 && other >= 0, "holder opens two descriptions")) return 1;
-  if (!Check(fcntl(first, F_SETLK, &lock) == 0, "holder acquires POSIX range")) return 1;
+  if (!Check(fcntl(first, F_SETLKW, &lock) == 0, "holder acquires blocking POSIX range")) return 1;
   Mark("POSIX held");
   if (!WaitPhase(dir, '1') || !Check(close(other) == 0, "independent close releases POSIX owner")) return 1;
   Mark("POSIX released");
-  if (!WaitPhase(dir, '2') || !Check(fcntl(first, F_OFD_SETLK, &lock) == 0, "holder acquires OFD range")) return 1;
+  if (!WaitPhase(dir, '2') || !Check(fcntl(first, F_OFD_SETLKW, &lock) == 0, "holder acquires blocking OFD range")) return 1;
   const int alias = dup(first);
   if (!Check(alias >= 0 && close(first) == 0, "OFD survives close with an alias")) return 1;
   Mark("OFD held");
@@ -148,6 +149,11 @@ int Observe(const fs::path& dir, int pid) {
     if (!Check(conflict.l_type == F_WRLCK && conflict.l_start == 4 && conflict.l_len == 8 &&
                conflict.l_pid == pid && fcntl(fd, F_SETLK, &attempt) == -1 &&
                (errno == EAGAIN || errno == EACCES), "observer sees actual conflict, range and owner")) return 1;
+    for (int command : {F_SETLKW, F_OFD_SETLKW}) {
+      volatile long interrupted = 1;
+      if (!Check(gesher_fcntl_lock_wait(fd, command, &attempt, &interrupted, nullptr, nullptr) == -1 &&
+                 errno == EINTR && !interrupted, "brokered conflict allows signal interruption")) return 1;
+    }
   } else if (!Check(conflict.l_type == F_UNLCK, "observer sees released lock while holder remains alive")) {
     return 1;
   }

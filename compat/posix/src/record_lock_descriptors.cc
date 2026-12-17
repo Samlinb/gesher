@@ -577,6 +577,44 @@ int CreateWaitEvent(const WaitingRequest& request, HANDLE* event) {
   }
   return 0;
 }
+
+// Called under DescriptorGuard on each attempt, including after signal handlers
+// that may have closed the descriptor and reused its number for another file.
+int WaitingFile(int descriptor, const File& expected, HANDLE* file) {
+  int error = DrainPrivateReservations();
+  if (error) return error;
+  *file = gesher::HandleFromFd(descriptor);
+  File current{};
+  if (*file == INVALID_HANDLE_VALUE || FileIdentity(*file, &current) || !(current == expected)) return EBADF;
+  return 0;
+}
+
+// The protected endpoint accepts nonblocking operations. Keep the wait in the
+// client so a contended request never occupies the broker lane needed to unlock.
+// Only the broker may open the registry or publish a lock for this caller.
+int WaitProtected(int descriptor, int nonblocking, const PreparedOperation& prepared,
+                  volatile long* interrupt, int (*restart)(void*), void* context) {
+  LinuxFlock request = prepared.input;
+  request.whence = 0;  // SEEK_SET: never re-evaluate SEEK_CUR/SEEK_END on retry.
+  request.start = static_cast<int64_t>(prepared.range.start);
+  request.length = prepared.range.end == kThroughEof ? 0 :
+                   static_cast<int64_t>(prepared.range.end - prepared.range.start);
+  for (;;) {
+    {
+      DescriptorGuard guard;
+      HANDLE file;
+      int error = WaitingFile(descriptor, prepared.file, &file);
+      if (error) return error;
+      error = binder_endpoint::FileRecordLock(file, nonblocking, &request);
+      if (!error) guest_record_locks = true;
+      if (error != EAGAIN) return error;
+    }
+    // Try once before consuming a pending signal, as in the local wait.
+    // Do not hold the descriptor guard during sleep or signal delivery.
+    Sleep(10);
+    if (interrupt && InterlockedExchange(interrupt, 0) && (!restart || !restart(context))) return EINTR;
+  }
+}
 }  // namespace
 
 int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt,
@@ -602,6 +640,12 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
     int error = PrepareOperation(file, nonblocking, &snapshot, &prepared);
     if (error) return errno = error, -1;
   }
+  if (binder_endpoint::UsesProtectedRecordLocks()) {
+    int error = WaitProtected(descriptor, nonblocking, prepared, interrupt, restart, context);
+    if (error) return errno = error, -1;
+    errno = saved_errno;
+    return 0;
+  }
   WaitingRequest request{};
   int error = CurrentThreadIdentity(&request.thread);
   if (!error && !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&request.token_low),
@@ -625,12 +669,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
     // request the caller can have now. Signals are checked only while waiting.
     {
       DescriptorGuard guard;
-      error = DrainPrivateReservations();
-      HANDLE file = error ? INVALID_HANDLE_VALUE : gesher::HandleFromFd(descriptor);
-      if (!error && file == INVALID_HANDLE_VALUE) error = EBADF;
-      File current{};
-      // The descriptor was closed and reused for another file while waiting.
-      if (!error && (FileIdentity(file, &current) || !(current == prepared.file))) error = EBADF;
+      HANDLE file;
+      error = WaitingFile(descriptor, prepared.file, &file);
       if (!error) error = Initialize();
       if (!error) error = CloseCommitted();
       RegistryState* state = nullptr;
