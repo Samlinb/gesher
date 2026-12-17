@@ -55,6 +55,50 @@ private directories and refreshes native storage identities before relaunch;
 backup exports only the selected package to the explicitly selected destination.
 Interrupted maintenance is recovered before application admission.
 
+Listing accounts still requires Windows elevation. The elevated launcher sends
+only a successful account list back to the requesting launcher over a one-use
+local pipe. Its DACL retains the requesting Windows user's access and permits
+an enabled Builtin Administrators SID only `FILE_WRITE_DATA | SYNCHRONIZE` plus
+`FILE_READ_ATTRIBUTES`, which `CreateFileW` adds to every open, to permit the
+reply connection when UAC uses another administrator's account.
+This adds no access for unrelated ordinary users, AppContainer packages or
+capabilities. A filtered administrator's deny-only group cannot grant access.
+The administrator ACE grants neither reading nor creating another pipe instance:
+[`FILE_GENERIC_WRITE` would also grant `FILE_CREATE_PIPE_INSTANCE`](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights),
+so the writer requests only its specific write/wait rights. The reader still
+checks the exact launched process ID through its retained process handle and
+the exit status. The writer still checks the reader's process ID, creation time
+and session and forbids pipe-server impersonation; remote clients remain rejected.
+When another administrator cannot open the reader process through its DACL, the
+writer temporarily enables its already-assigned `SeDebugPrivilege` on a disposable
+clone of its effective token, solely for a `PROCESS_QUERY_LIMITED_INFORMATION |
+SYNCHRONIZE` handle to that same-session pipe server (whose PID must match the key).
+It restores the exact original thread token, or absence of impersonation, before
+checking creation time/liveness or writing data. It never changes the primary
+process token or the reader's DACL, never substitutes an unrestricted primary
+token for a restricted thread token, and fails closed if the privilege is absent.
+A failure to restore the security context terminates the writer. This avoids
+adding temporary administrator grants to the reader process's DACL. It changes
+only the temporary return channel, not the authority's authorization.
+Account removal does not use this channel. The Control Center's internal
+`accounts list-encoded` command emits `accounts-empty` for a confirmed empty
+list. Missing output is an error. Plain `accounts list` keeps its existing format.
+
+The native routing fixture checks the production pipe's actual Windows DACL,
+`AccessCheck` and pipe opens with restricted token clones. Making the current
+user SID deny-only isolates the enabled administrator grant; disabling both
+SIDs models an unrelated ordinary user, and the standard `RESTRICTED` SID as a
+restricting SID exercises the restricted-token access-check pass. AppContainer
+denial follows from the DACL holding exactly those two ACEs, with no package or
+capability ACE. These are models, not another logged-in account or a real
+AppContainer. The fixture's real child processes exercise the
+production reply protocol against a reader process DACL that grants only its own
+user and SYSTEM, including an administrator-only writer model, missing privilege,
+failed privilege/impersonation operations, exact token restoration, failures and
+output bounds. Neither fixture runs UAC or supplies another account's
+credentials; an installed Windows
+test with actual UAC consent remains necessary to qualify that complete flow.
+
 Installed APKs are public read-only code on Android, including resources opened
 through an `ApplicationInfo` supplied by another application. Gesher preserves
 that operation through file capabilities for authenticated current applications;

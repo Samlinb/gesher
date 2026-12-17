@@ -4,9 +4,13 @@
 
 function ConvertFrom-AccountsOutput([string[]] $lines) {
     $accounts = [Collections.Generic.List[object]]::new()
+    $empty = $false
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     foreach ($line in $lines) {
-        if ($line.StartsWith("account64`t", [StringComparison]::Ordinal)) {
+        if (!$line.Length) { continue }
+        if ($line -ceq 'accounts-empty' -and !$empty -and !$accounts.Count) {
+            $empty = $true
+        } elseif (!$empty -and $line.StartsWith("account64`t", [StringComparison]::Ordinal)) {
             # Account names and types may contain tabs, newlines, quotes and Unicode.
             # Keep the process protocol ASCII and decode only after framing it.
             $fields = $line.Split([char]9)
@@ -15,8 +19,9 @@ function ConvertFrom-AccountsOutput([string[]] $lines) {
             $name = $utf8.GetString([Convert]::FromBase64String($fields[2]))
             if (-not $type.Length -or -not $name.Length) { throw 'Invalid account response' }
             $accounts.Add([PSCustomObject]@{ Type = $type; Name = $name })
-        }
+        } else { throw 'Invalid account response' }
     }
+    if (!$empty -and !$accounts.Count) { throw 'Missing account response' }
     return $accounts.ToArray()
 }
 

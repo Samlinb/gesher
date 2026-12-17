@@ -46,6 +46,7 @@ add_executable(private_device_launcher_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/private_device_launcher_test.cc
   ${CMAKE_SOURCE_DIR}/compat/shell/private_device_launcher.cc)
 target_compile_options(private_device_launcher_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_compile_definitions(private_device_launcher_test PRIVATE GESHER_TEST_PRIVATE_ELEVATION)
 target_link_options(private_device_launcher_test PRIVATE -municode)
 target_link_libraries(private_device_launcher_test PRIVATE advapi32 shell32 ole32 uuid user32)
 add_library(gesher_shellext SHARED
