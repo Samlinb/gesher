@@ -112,6 +112,14 @@ std::wstring StringOf(HSTRING s) {
   return chars != nullptr ? std::wstring(chars, length) : std::wstring();
 }
 
+HRESULT CreateString(const wchar_t* s, size_t length, HSTRING* out) {
+  *out = nullptr;
+  const Api& api = GetApi();
+  if (!api.ok) return E_NOTIMPL;
+  if (length > 0x7FFFFFFF) return E_INVALIDARG;
+  return api.WindowsCreateString(s, static_cast<UINT32>(length), out);
+}
+
 void DeleteString(HSTRING s) {
   if (s != nullptr && GetApi().ok) GetApi().WindowsDeleteString(s);
 }

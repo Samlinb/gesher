@@ -641,6 +641,15 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     private final Map<Object, DocumentSession> mDocumentPickers = new HashMap<>();
     private DocumentPicker.Backend mDocumentDialog = DocumentPicker.WINDOWS;
     private volatile PrintManagerService mPrint;
+    private WindowsShareWork mShareWork = WindowsShareWork.SHARES;
+    private WindowsShare.Backend mWindowsShare = WindowsShare.WINDOWS; // server-local UI fixture only
+    /** Stream access for Windows Share; null: the sender's providers through mAm. Fixture only. */
+    private WindowsShare.Streams mShareStreams;
+    /** Where Windows Share copies live while Windows reads them; null: the server's temporary directory. */
+    private java.io.File mShareRoot;
+    private final Object mShareRootLock = new Object(); // never the ATM monitor: the sweep does disk I/O
+    private boolean mShareRootSwept;
+    private boolean mShareRootBlocked;
     private final Map<Object, IntentChoice> mIntentChoosers = new HashMap<>();
     private IntentChooser.Dialog mIntentChooserDialog = IntentChooser.HOST; // server-local UI fixture only
     private int mNextTaskId = 1;
@@ -1394,9 +1403,10 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
         if (creatorInfo == null) return ActivityManager.START_CANCELED;
         DocumentPicker.Backend documents = mDocumentDialog;
+        WindowsShare.Backend share = mWindowsShare;
         IntentChooser request = new IntentChooser(mPm, verifiedCaller, incoming,
                 mAm == null ? null : mAm.mimeResolver(creatorInfo, process),
-                documents != null && documents.available());
+                documents != null && documents.available(), share != null && share.available());
         // A document target's system picker is one of the options (IntentChooser.Option
         // documentPicker); as the only one it auto-launches like any single choice.
         if (request.unsupported || request.options.isEmpty()) return ActivityManager.START_INTENT_NOT_RESOLVED;
@@ -1452,6 +1462,21 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             }
             if (pauseCovered) pause(choice.covered, false,
                     (incoming.getFlags() & Intent.FLAG_ACTIVITY_NO_USER_ACTION) == 0);
+            if (request.autoLaunch && request.options.get(0).windowsShare) {
+                // Reading the sender's streams must not hold its Binder thread: the share
+                // is prepared like a chosen dialog row, on the chooser's own worker.
+                updateTopResumed();
+                Thread worker = new Thread(() -> {
+                    try {
+                        if (awaitCoveredPause(choice)) shareIntentChoice(choice, request.options.get(0));
+                    } catch (RuntimeException | LinkageError failure) {
+                        SystemServer.log("windows share unavailable: " + failure.getClass().getSimpleName());
+                    } finally { finishIntentChoice(choice, false); }
+                }, "intent-chooser");
+                worker.setDaemon(true);
+                worker.start();
+                return ActivityManager.START_SUCCESS;
+            }
             if (request.autoLaunch) {
                 int result = launchIntentChoice(choice, 0, started);
                 finishIntentChoice(choice, ActivityManager.isStartResultSuccessful(result));
@@ -1462,17 +1487,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 boolean launched = false;
                 try {
                     // A modal host dialog must not block the caller's Binder/UI thread.
-                    // Wait for onPause, bounded like Android's pause timeout.
-                    synchronized (ActivityTaskManagerService.this) {
-                        long until = SystemClock.uptimeMillis() + 500;
-                        while (choice.active() && choice.covered != null && choice.covered.state == State.PAUSING) {
-                            long left = until - SystemClock.uptimeMillis();
-                            if (left <= 0) break;
-                            try { ActivityTaskManagerService.this.wait(left); }
-                            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
-                        }
-                    }
-                    if (!choice.active()) return;
+                    if (!awaitCoveredPause(choice)) return;
                     String[] labels = new String[request.options.size()];
                     boolean[] enabled = new boolean[labels.length];
                     for (int i = 0; i < labels.length; ++i) {
@@ -1481,8 +1496,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     }
                     int index = dialog.choose(creator, request.title, labels, enabled, choice::active);
                     if (choice.active() && index >= 0 && index < labels.length) {
-                        launched = ActivityManager.isStartResultSuccessful(
-                                launchIntentChoice(choice, index, new ActivityRecord[1]));
+                        if (request.options.get(index).windowsShare) {
+                            // Not an activity launch: the chooser then ends as Android's does
+                            // after a system action, with RESULT_CANCELED to its recipient.
+                            shareIntentChoice(choice, request.options.get(index));
+                        } else {
+                            launched = ActivityManager.isStartResultSuccessful(
+                                    launchIntentChoice(choice, index, new ActivityRecord[1]));
+                        }
                     }
                 } catch (RuntimeException | LinkageError failure) {
                     SystemServer.log("intent chooser unavailable: " + failure.getClass().getSimpleName());
@@ -1497,9 +1518,31 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
     }
 
+    /**
+     * Waits for the covered activity's onPause before host UI covers it, bounded like
+     * Android's pause timeout. False when the choice ended or the worker was interrupted.
+     */
+    private boolean awaitCoveredPause(IntentChoice choice) {
+        synchronized (this) {
+            long until = SystemClock.uptimeMillis() + 500;
+            while (choice.active() && choice.covered != null && choice.covered.state == State.PAUSING) {
+                long left = until - SystemClock.uptimeMillis();
+                if (left <= 0) break;
+                try {
+                    wait(left);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return choice.active();
+    }
+
     private int launchIntentChoice(IntentChoice choice, int index, ActivityRecord[] started) {
         IntentChooser.Option option = choice.request.options.get(index);
         if (option.documentPicker) return launchDocumentChoice(choice, option);
+        if (option.windowsShare) return ActivityManager.START_CANCELED; // never an activity
         if (!choice.active() || !option.current(mPm, choice.creator)) return ActivityManager.START_CANCELED;
         Intent launch = IntentChooser.snapshot(option.intent);
         if (choice.newTask) launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -1572,6 +1615,170 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             SystemServer.log("intent chooser: document picker request rejected: " + invalid.getMessage());
             return ActivityManager.START_CANCELED;
         } finally { Binder.restoreCallingIdentity(identity); }
+    }
+
+    /**
+     * The chooser's Windows Share entry (docs/windows-share.md). Its streams are read only
+     * when an Android row would have carried them: the prepared target holds
+     * FLAG_GRANT_READ_URI_PERMISSION (explicit, or added by the framework's SEND
+     * migration) and the creator could grant each URI to a recipient without access of
+     * its own. The copies are then made through the providers, and Windows' Share UI
+     * opens from the covered application's window. Returns once it shows or failed; the
+     * copies are removed when the share is over: Windows completes or releases it, or
+     * 30 seconds after it was dismissed or its request failed, or 30 minutes after it
+     * opened at the latest. Nothing is reported to a chooser callback: Windows targets
+     * are not Android components. A text share's preview image is read the same way
+     * ({@link #copySharePreview}) and given to Windows only as the package's thumbnail,
+     * which the target may read; when it cannot be read, the text is shared without
+     * it. Called on the chooser worker without ATM, launch or package monitors.
+     */
+    private void shareIntentChoice(IntentChoice choice, IntentChooser.Option option) {
+        WindowsShare.Backend backend = mWindowsShare;
+        WindowsShare.Payload payload = WindowsShare.payload(option.intent);
+        if (backend == null || payload == null || !choice.active()) return;
+        try {
+            mShareWork.execute(choice::active, (control, shown) -> {
+                long identity = Binder.clearCallingIdentity();
+                WindowsShareFiles files = null, preview = null;
+                try {
+                    requireDelegableStreams(choice, option.intent, payload.streams());
+                    var creatorInfo = choice.creatorCode != null ? choice.creatorCode.applicationInfo(0)
+                            : mPm.getApplicationInfo(choice.creator, 0, 0);
+                    if (creatorInfo == null) return;
+                    String senderLabel = creatorInfo.nonLocalizedLabel != null
+                            ? creatorInfo.nonLocalizedLabel.toString() : choice.creator;
+                    String title = WindowsShare.title(payload, choice.request.chooser, senderLabel);
+                    files = payload.streams().isEmpty() ? null : copyShareStreams(choice, creatorInfo, payload, control);
+                    preview = payload.preview() == null ? null
+                            : copySharePreview(choice, option.intent, creatorInfo, payload.preview(), control);
+                    control.check();
+                    WindowsShare.Session session = backend.show(title, payload.text(), payload.html(),
+                            files != null ? files.files : List.of(), preview != null ? preview.files.get(0) : null,
+                            shareOwnerPid(choice), control::live);
+                    shown.getAsBoolean();
+                    session.awaitEnd();
+                } finally {
+                    if (files != null && !files.delete()) {
+                        control.retain();
+                        SystemServer.log("windows share: copies remain in " + files.directory);
+                    }
+                    if (preview != null && !preview.delete()) {
+                        control.retain();
+                        SystemServer.log("windows share: the preview copy remains in " + preview.directory);
+                    }
+                    Binder.restoreCallingIdentity(identity);
+                }
+            });
+        } catch (java.io.IOException failure) {
+            SystemServer.log("windows share: " + failure.getMessage());
+        }
+    }
+
+    /**
+     * Throws SecurityException unless every stream would reach a chosen Android app:
+     * the same grant flag and the same UriGrants check, with the creator's UID.
+     */
+    private void requireDelegableStreams(IntentChoice choice, Intent prepared, List<android.net.Uri> streams) {
+        if (streams.isEmpty()) return;
+        if ((prepared.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) {
+            throw new SecurityException("the share grants no read access to its streams");
+        }
+        UriGrants grants = uriGrants();
+        if (grants == null) throw new SecurityException("URI grants are unavailable");
+        int creatorUid = choice.creatorCode != null ? choice.creatorCode.uid() : android.os.Process.SYSTEM_UID;
+        for (android.net.Uri uri : streams) {
+            grants.checkGrantUriPermission_ignoreNonSystem(creatorUid, null, uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION, 0);
+        }
+    }
+
+    /** Read-only copies of the streams for Windows targets, named as the provider names them. */
+    private WindowsShareFiles copyShareStreams(IntentChoice choice,
+            android.content.pm.ApplicationInfo creatorInfo, WindowsShare.Payload payload, WindowsShareWork.Control control)
+            throws java.io.IOException {
+        WindowsShare.Streams streams = mShareStreams != null ? mShareStreams
+                : mAm.shareStreams(creatorInfo, choice.owner, control);
+        List<android.net.Uri> uris = payload.streams();
+        List<WindowsShareFiles.Source> sources = new ArrayList<>(uris.size());
+        for (android.net.Uri uri : uris) {
+            control.check();
+            String type = streams.type(uri);
+            // The share's own type names a single stream's content only when it is exact.
+            if (type == null && uris.size() == 1 && payload.type() != null && !payload.type().contains("*")) {
+                type = payload.type();
+            }
+            String extension = type == null ? null
+                    : android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+            control.check();
+            String name = streams.displayName(uri);
+            control.check();
+            sources.add(new WindowsShareFiles.Source() {
+                @Override public java.io.InputStream open() throws java.io.IOException { return control.watch(streams.open(uri)); }
+                @Override public String displayName() { return name; }
+                @Override public String extension() { return extension; }
+            });
+        }
+        return WindowsShareFiles.copy(shareRoot(), sources, control::live, WindowsShareFiles.MAX_BYTES, control::retain);
+    }
+
+    /**
+     * A read-only copy of a text share's preview image (WindowsShare.Payload.preview), or
+     * null when the share goes on without one. It is read only as a stream would be: the
+     * prepared target grants read access and the creator could delegate it
+     * ({@link #requireDelegableStreams}), through the creator's provider access, while the
+     * creator's provider still reports an image type, and up to
+     * {@link WindowsShare#MAX_PREVIEW_BYTES}. Any other failure leaves the share without a
+     * preview and is logged; only the share's own cancellation or deadline ends it.
+     */
+    private WindowsShareFiles copySharePreview(IntentChoice choice, Intent prepared,
+            android.content.pm.ApplicationInfo creatorInfo, android.net.Uri uri, WindowsShareWork.Control control)
+            throws java.io.InterruptedIOException {
+        try {
+            requireDelegableStreams(choice, prepared, List.of(uri));
+            WindowsShare.Streams streams = mShareStreams != null ? mShareStreams
+                    : mAm.shareStreams(creatorInfo, choice.owner, control);
+            control.check();
+            String type = streams.type(uri);
+            control.check();
+            if (!WindowsShare.previewType(type)) throw new java.io.IOException("its type is " + type);
+            String extension = android.webkit.MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(Intent.normalizeMimeType(type));
+            WindowsShareFiles.Source source = new WindowsShareFiles.Source() {
+                @Override public java.io.InputStream open() throws java.io.IOException { return control.watch(streams.open(uri)); }
+                @Override public String displayName() { return "preview"; }
+                @Override public String extension() { return extension; }
+            };
+            return WindowsShareFiles.copy(shareRoot(), List.of(source), control::live,
+                    WindowsShare.MAX_PREVIEW_BYTES, control::retain);
+        } catch (java.io.InterruptedIOException canceled) {
+            throw canceled;
+        } catch (java.io.IOException | RuntimeException unreadable) {
+            control.check();  // a read the share's cancellation broke ends the share, not only its preview
+            SystemServer.log("windows share: sharing without its preview image, which could not be read: "
+                    + unreadable.getMessage());
+            return null;
+        }
+    }
+
+    /** The application window the Share UI belongs to: the covered activity's, else the caller's. */
+    private static int shareOwnerPid(IntentChoice choice) {
+        if (choice.coveredProcess != null) return choice.coveredProcess.pid;
+        if (choice.originProcess != null) return choice.originProcess.pid;
+        return choice.owner != null ? choice.owner.pid : 0;
+    }
+
+    private java.io.File shareRoot() throws java.io.IOException {
+        java.io.File root = mShareRoot != null ? mShareRoot
+                : new java.io.File(System.getProperty("java.io.tmpdir", "."), "gesher_share");
+        synchronized (mShareRootLock) {
+            if (!mShareRootSwept || mShareRootBlocked) {
+                WindowsShareFiles.sweep(root, System.currentTimeMillis(), WindowsShareFiles.STALE_MS);
+                mShareRootBlocked = WindowsShareFiles.hasCopies(root);
+                mShareRootSwept = true;
+            }
+        }
+        if (mShareRootBlocked) throw new java.io.IOException("Previous Windows share copies await cleanup");
+        return root;
     }
 
     private void finishIntentChoice(IntentChoice choice, boolean launched) {

@@ -400,6 +400,24 @@ jobs:
         run: |
           python tools/test_dns_resolver_admission.py --java-home "$JAVA_HOME"
           python tools/test_dns_deadline_retirement_controls.py --java-home "$JAVA_HOME"
+      - name: Build actual Windows Share DataPackage natives without UI
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_windows_test.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-windows-test.exe ole32.lib user32.lib uuid.lib
+      - name: Fill a real DataPackage through the DataRequested handler; release sessions and files
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\share-windows-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Share DataPackage checks failed' }
+      - name: Build the manual Windows Share probe (tests/share/HUMAN_TEST.md)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_probe.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-probe.exe ole32.lib user32.lib uuid.lib
+      - name: Windows Share copies, bounds, abandonment and removal on Windows files
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python tools/test_windows_share.py --java-home "$JAVA_HOME"
       - name: Durable settings journal, replacement and crash recovery contracts
         if: ${{ !cancelled() }}
         shell: bash

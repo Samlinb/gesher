@@ -84,6 +84,10 @@
       "en": "Gesher — choose an app",
       "he": "גשר — בחירת יישום"
     },
+    "intent_chooser_windows_share": {
+      "en": "Windows Share (Windows apps and devices)",
+      "he": "שיתוף ב־Windows (יישומים ומכשירים של Windows)"
+    },
     "chooser_title": {
       "en": "Gesher accounts",
       "he": "גשר — בחירת חשבון"

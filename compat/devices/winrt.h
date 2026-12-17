@@ -69,6 +69,9 @@ HRESULT CreateString(const wchar_t* s, UINT32 length, HSTRING* out);
 
 // The characters of an HSTRING (empty for null), and releasing one.
 std::wstring StringOf(HSTRING s);
+// A new HSTRING holding `length` characters of `s` (null for an empty
+// string); E_NOTIMPL when combase lacks the string functions.
+HRESULT CreateString(const wchar_t* s, size_t length, HSTRING* out);
 void DeleteString(HSTRING s);
 
 // Waits for an IAsyncOperation/IAsyncAction to finish, polling its

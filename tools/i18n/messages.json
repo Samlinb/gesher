@@ -27,6 +27,7 @@
     "device_admin_lock": {"en": "This app will be allowed to lock your Windows session. Sign in to Windows to unlock it. Activate only if you trust this app.", "he": "האפליקציה תוכל לנעול את ההפעלה שלך ב־Windows. כדי לבטל את הנעילה יש להיכנס שוב ל־Windows. יש לאשר רק אם האפליקציה מהימנה בעיניך."},
     "device_admin_unsupported": {"en": "This app requests device administration policies that Gesher cannot enforce on this PC. Administration will not be activated.", "he": "האפליקציה מבקשת סמכויות ניהול שגשר אינו יכול לאכוף במחשב הזה. הרשאת הניהול לא תופעל."},
     "intent_chooser_title": {"en": "Gesher — choose an app", "he": "גשר — בחירת יישום"},
+    "intent_chooser_windows_share": {"en": "Windows Share (Windows apps and devices)", "he": "שיתוף ב־Windows (יישומים ומכשירים של Windows)"},
     "chooser_title": {"en": "Gesher accounts", "he": "גשר — בחירת חשבון"},
     "chooser_prompt": {"en": "Choose an account for this application:", "he": "בחר חשבון עבור יישום זה:"},
     "chooser_select": {"en": "Select", "he": "בחירה"},

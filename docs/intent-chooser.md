@@ -106,7 +106,16 @@ actions require further contracts. A request using one of these nonempty feature
 returns `START_INTENT_NOT_RESOLVED`. Empty or null optional arrays do not request a
 feature. No requested application step is silently skipped. Native Windows share
 applications and the external browser adapter have no Android activity/result/grant
-owner and are not offered as installed Android targets.
+owner and are not offered as installed Android targets. Windows' own Share UI is
+offered separately, as a system choice of a `SEND`/`SEND_MULTIPLE` chooser that
+reports no component, unless exactly one Android app handles the share, which then
+opens directly as before ([windows-share.md](windows-share.md)). A text share whose
+only `ClipData` URI is its preview image (the sharesheet's rich preview) still
+offers it: Windows gets the image only as the package's thumbnail, which a share
+target may read, as on Android, and the target gets the text with no file; the
+chooser recognizes the image through the same privileged MIME lookup that
+resolves its targets' types
+([windows-share.md](windows-share.md#preview-image)).
 
 ## Validation
 

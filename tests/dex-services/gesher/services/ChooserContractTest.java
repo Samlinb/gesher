@@ -180,6 +180,9 @@ public final class ChooserContractTest {
             root = record("Root", ownerProcess, "RESUMED");
             set(tasks, "mNextTaskId", 10);
             set(tasks, "mIntentChooserDialog", ui.dialog());
+            // Windows' Share UI is offered only where a test installs its fixture; the
+            // production backend would otherwise depend on the host running the suite.
+            set(tasks, "mWindowsShare", null);
             if (!realBinder) api = (IActivityTaskManager)tasks;
             else {
                 IBinder target = StandIn.of(IActivityTaskManager.class, (IActivityTaskManager)tasks).asBinder();
@@ -781,6 +784,480 @@ public final class ChooserContractTest {
         check(raced.launched(FIRST + ".Share") == null && !raced.access(raced.target1, uri, 1),
                 "Caller retirement during final activity publication escaped the capability check");
     }
+    /** Windows' Share UI at its native boundary; the content and stream access are production. */
+    private static final class Share {
+        final List<Object[]> shown = new CopyOnWriteArrayList<>();
+        final CountDownLatch release = new CountDownLatch(1), ended = new CountDownLatch(1);
+        final AtomicInteger opened = new AtomicInteger();
+        volatile boolean available = true;
+        volatile List<java.io.File> files;
+        volatile String firstFile;
+        volatile java.io.File preview;
+        volatile String previewBytes;
+        static Object object(Object proxy, Method m, Object[] args) {
+            switch (m.getName()) {
+                case "equals": return proxy == args[0];
+                case "hashCode": return System.identityHashCode(proxy);
+                default: return "fixture";
+            }
+        }
+        @SuppressWarnings("unchecked") Object backend() throws Exception {
+            Class<?> api = type("WindowsShare$Backend"), session = type("WindowsShare$Session");
+            return Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, (p, m, args) -> {
+                if (m.getDeclaringClass() == Object.class) return object(p, m, args);
+                if (m.getName().equals("available")) return available;
+                shown.add(args.clone());
+                files = (List<java.io.File>)args[3];
+                if (!files.isEmpty()) firstFile = new String(java.nio.file.Files.readAllBytes(files.get(0).toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                preview = (java.io.File)args[4];
+                if (preview != null) previewBytes = new String(java.nio.file.Files.readAllBytes(preview.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                return Proxy.newProxyInstance(session.getClassLoader(), new Class<?>[]{session}, (q, n, a) -> {
+                    if (n.getDeclaringClass() == Object.class) return object(q, n, a);
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Fixture share was not released");
+                    ended.countDown();
+                    return null;
+                });
+            });
+        }
+        /**
+         * The sender's provider: a path naming an image ("preview", "broken", "oversized")
+         * has an image type; "broken" cannot be opened and "oversized" exceeds the preview cap.
+         */
+        Object streams() throws Exception {
+            Class<?> api = type("WindowsShare$Streams");
+            return Proxy.newProxyInstance(api.getClassLoader(), new Class<?>[]{api}, (p, m, args) -> {
+                if (m.getDeclaringClass() == Object.class) return object(p, m, args);
+                String path = String.valueOf(((Uri)args[0]).getPath());
+                boolean image = path.contains("preview") || path.contains("broken") || path.contains("oversized");
+                switch (m.getName()) {
+                    case "open": opened.incrementAndGet();
+                        if (path.contains("broken")) throw new java.io.FileNotFoundException("Fixture image is unreadable");
+                        if (path.contains("oversized")) return new java.io.InputStream() {
+                            long left = (16L << 20) + 1;
+                            @Override public int read() { return left-- > 0 ? 0 : -1; }
+                            @Override public int read(byte[] b, int off, int len) {
+                                if (left <= 0) return -1;
+                                int n = (int)Math.min(len, left); left -= n; return n;
+                            }
+                        };
+                        return new java.io.ByteArrayInputStream((image ? "preview bytes" : "shared bytes")
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    case "displayName": return "note";
+                    default: return image ? "image/png" : "text/plain";
+                }
+            });
+        }
+        Share install(Harness h, java.io.File root) throws Exception {
+            set(h.tasks, "mWindowsShare", backend()); set(h.tasks, "mShareStreams", streams()); set(h.tasks, "mShareRoot", root);
+            return this;
+        }
+    }
+    private static boolean emptied(java.io.File root) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline) {
+            String[] left = root.list();
+            if (left == null || left.length == 0) return true;
+            Thread.sleep(5);
+        }
+        return false;
+    }
+    /**
+     * Test-only: Main.bootstrap installs Android's MIME map in production processes, and
+     * this harness does not run it. libcore's minimal stand-in names text/plain "text",
+     * Android's map "txt", so the Windows file names are checked under Android's map (or,
+     * on a host JVM without the framework's resources, a map with just that entry).
+     */
+    private static void windowsShare() throws Exception {
+        libcore.content.type.MimeMap previous = libcore.content.type.MimeMap.getDefault();
+        libcore.content.type.MimeMap androidMap;
+        try {
+            androidMap = android.content.type.DefaultMimeMapFactory.create();
+        } catch (RuntimeException missingResources) {
+            androidMap = libcore.content.type.MimeMap.builder().addMimeMapping("text/plain", "txt")
+                    .addMimeMapping("image/png", "png").build();
+        }
+        libcore.content.type.MimeMap fixture = androidMap;
+        libcore.content.type.MimeMap.setDefaultSupplier(() -> fixture);
+        try {
+            windowsShareContracts();
+        } finally {
+            libcore.content.type.MimeMap.setDefaultSupplier(() -> previous);
+        }
+    }
+
+    private static void windowsShareContracts() throws Exception {
+        java.io.File root = java.nio.file.Files.createTempDirectory("gesher-chooser-share-").toFile();
+        Harness h = new Harness(); Share share = new Share().install(h, root); Receiver receiver = new Receiver();
+        Object broadcasts = get(h.am, "mBroadcasts"); String action = "fixture.chooser.SHARED";
+        h.asOwner(() -> invoke(broadcasts, "registerReceiver", new Class<?>[]{IApplicationThread.class, String.class,
+                IIntentReceiver.class, IntentFilter.class, int.class, String.class, int.class}, h.owner, OWNER, receiver,
+                new IntentFilter(action), PID, null, Context.RECEIVER_NOT_EXPORTED));
+        AtomicReference<IIntentSender> sender = new AtomicReference<>();
+        h.asOwner(() -> sender.set(h.am.getIntentSenderWithFeature(ActivityManager.INTENT_SENDER_BROADCAST,
+                OWNER, null, null, null, 81, new Intent[]{new Intent(action).setPackage(OWNER)}, new String[]{null},
+                PendingIntent.FLAG_MUTABLE, null, 0)));
+        Uri uri = Uri.parse("content://" + OWNER + ".files/shared");
+        Intent target = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "Shared text")
+                .putExtra(Intent.EXTRA_SUBJECT, "Subject line").putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent request = Intent.createChooser(target, "Share via")
+                .putExtra(Intent.EXTRA_CHOSEN_COMPONENT_INTENT_SENDER, new IntentSender(sender.get()));
+        check(h.start(request) == ActivityManager.START_SUCCESS, "Share chooser was not admitted"); h.ui.displayed();
+        // The row's text is the catalog's (tools/i18n/messages.json) in the system language.
+        String shareRow = com.gesher.app.locale.UiMessages.text("intent_chooser_windows_share",
+                com.gesher.app.locale.SystemLocale.locales().toLanguageTags());
+        check(h.ui.labels.length == 3 && h.ui.labels[2].equals(shareRow),
+                "Windows Share does not follow the Android targets of a callback-bearing SEND chooser");
+        check(share.shown.isEmpty() && share.opened.get() == 0, "A stream was read before the user chose Windows Share");
+        h.ui.choose(2); h.settled();
+        check(share.shown.size() == 1, "Choosing Windows Share did not open it exactly once");
+        Object[] shown = share.shown.get(0);
+        check("Subject line".equals(shown[0]) && "Shared text".equals(shown[1]) && shown[2] == null,
+                "Windows did not receive EXTRA_SUBJECT as title and EXTRA_TEXT as text, or HTML was invented");
+        check(((Integer)shown[5]) == PID, "Windows Share is not owned by the covered application's window");
+        check(shown[4] == null, "A share without a preview image gave Windows one");
+        check(share.files.size() == 1 && share.files.get(0).getName().equals("note.txt") && "shared bytes".equals(share.firstFile)
+                && share.opened.get() == 1, "The stream did not reach Windows once, as its bytes under its display name and type");
+        check(h.records().size() == 1 && h.launched(FIRST + ".Share") == null && h.launched(SECOND + ".Share") == null,
+                "Windows Share launched an Android activity");
+        check(!h.access(h.target1, uri, 1) && !h.access(h.target2, uri, 1), "Windows Share granted the stream to an Android app");
+        check(h.owner.results.size() == 1 && h.owner.results.get(0).mResultCode == Activity.RESULT_CANCELED,
+                "The chooser's recipient did not get Android's RESULT_CANCELED exactly once");
+        check(!receiver.received.await(150, TimeUnit.MILLISECONDS) && receiver.calls.get() == 0,
+                "A Windows target was reported as a chosen Android component");
+        check(h.owner.count(ResumeActivityItem.class) == 1 && ((Integer)get(h.root, "chooserCoverCount")) == 0,
+                "Windows Share did not end the chooser's coverage of its caller");
+        check(share.files.get(0).exists(), "The copy was removed while Windows may still read it");
+        share.release.countDown();
+        check(share.ended.await(3, TimeUnit.SECONDS) && emptied(root), "Windows' release did not remove the copies");
+
+        // The sender's access is checked before any read: here it holds no grant.
+        Harness denied = new Harness(); Share refused = new Share().install(denied, root);
+        Uri foreign = Uri.parse("content://" + FIRST + ".files/private");
+        denied.start(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_STREAM, foreign), "Share")); denied.ui.displayed();
+        denied.ui.choose(denied.ui.labels.length - 1); denied.settled();
+        check(refused.shown.isEmpty() && refused.opened.get() == 0 && emptied(root),
+                "A stream the sender cannot delegate reached Windows");
+        check(denied.owner.results.size() == 1 && denied.owner.results.get(0).mResultCode == Activity.RESULT_CANCELED,
+                "A refused Windows Share did not end the chooser as canceled");
+
+        // Without FLAG_GRANT_READ_URI_PERMISSION on the prepared target an Android row would
+        // not receive the stream either, so Windows does not. The framework's SEND migration
+        // decides whether it adds the flag; the sender's own URI is otherwise delegable.
+        Intent ungranted = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri);
+        Intent migrated = new Intent(ungranted);
+        migrated.migrateExtraStreamToClipData(new ContextWrapper(null) {
+            @Override public android.content.pm.ApplicationInfo getApplicationInfo() {
+                android.content.pm.ApplicationInfo info = new android.content.pm.ApplicationInfo();
+                info.packageName = OWNER;
+                return info;
+            }
+            @Override public String getPackageName() { return OWNER; }
+        });
+        boolean frameworkGrants = (migrated.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0;
+        Harness implicit = new Harness(); Share implicitShare = new Share().install(implicit, root);
+        implicit.start(Intent.createChooser(ungranted, "Implicit")); implicit.ui.displayed();
+        implicit.ui.choose(implicit.ui.labels.length - 1); implicit.settled();
+        check(implicitShare.shown.size() == (frameworkGrants ? 1 : 0) && implicitShare.opened.get() == (frameworkGrants ? 1 : 0),
+                "Windows Share did not follow the framework's implicit SEND grant decision");
+        implicitShare.release.countDown();
+        check(emptied(root), "An implicit-grant share left copies behind");
+
+        // Content Windows cannot carry faithfully is not offered rather than altered.
+        Harness offers = new Harness(); Share none = new Share().install(offers, root);
+        offers.start(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_STREAM, Uri.parse("file:///data/data/" + OWNER + "/secret.txt")), "File"));
+        offers.ui.displayed();
+        check(offers.ui.labels.length == 2, "A file:// stream was offered to Windows");
+        offers.ui.choose(-1); offers.settled();
+        Intent several = new Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain")
+                .putCharSequenceArrayListExtra(Intent.EXTRA_TEXT, new ArrayList<>(List.of("one", "two")));
+        check(offers.start(Intent.createChooser(several, "Texts")) == ActivityManager.START_INTENT_NOT_RESOLVED,
+                "Several texts were merged for Windows");
+        check(offers.start(Intent.createChooser(new Intent(Intent.ACTION_VIEW).setType("text/plain"), "View"))
+                == ActivityManager.START_INTENT_NOT_RESOLVED, "A non-SEND target offered Windows Share");
+        // Recipients and URIs carried only in ClipData have no Windows form; they are not dropped.
+        for (String key : List.of(Intent.EXTRA_EMAIL, Intent.EXTRA_CC, Intent.EXTRA_BCC)) {
+            check(windowsShareRows(root, Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, "t").putExtra(key, new String[]{"someone@example.com"}), "Mail")) == 2,
+                    "Windows Share was offered without the target's " + key);
+            // An empty or blank list names no one, so nothing is dropped.
+            for (String[] nobody : List.of(new String[0], new String[]{"", " "})) {
+                check(windowsShareRows(root, Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, "t").putExtra(key, nobody), "Mail")) == 3,
+                        "An empty or blank " + key + " withheld Windows Share");
+            }
+            // A list is read like an array.
+            for (List<String> nobody : List.of(List.<String>of(), List.of("", " "))) {
+                check(windowsShareRows(root, Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, "t").putStringArrayListExtra(key, new ArrayList<>(nobody)),
+                        "Mail")) == 3, "An empty or blank " + key + " list withheld Windows Share");
+            }
+            check(windowsShareRows(root, Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, "t").putStringArrayListExtra(key,
+                            new ArrayList<>(List.of(" ", "someone@example.com"))), "Mail")) == 2,
+                    "Windows Share was offered without the target's " + key + " list");
+        }
+        // A text share's only ClipData URI is offered as its preview image only when its
+        // provider reports an image type (windowsSharePreview); anything else withholds it.
+        Uri clipOnly = Uri.parse("content://" + OWNER + ".files/clip-only");
+        for (String type : java.util.Arrays.asList("application/pdf", "text/plain", "image/*", null)) {
+            Intent clipped = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "t");
+            clipped.setClipData(ClipData.newRawUri(null, clipOnly));
+            Intent chooserClip = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, "t"), "Chooser clip");
+            chooserClip.setClipData(ClipData.newRawUri(null, clipOnly));
+            check(windowsShareRows(root, Intent.createChooser(clipped, "Clip"), type) == 2,
+                    "Windows Share was offered without the target's ClipData-only URI of type " + type);
+            check(windowsShareRows(root, chooserClip, type) == 2,
+                    "Windows Share was offered without the chooser's ClipData-only URI of type " + type);
+        }
+        Uri web = Uri.parse("https://example.com/preview.png");
+        Intent webClip = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "t");
+        webClip.setClipData(ClipData.newRawUri(null, web));
+        check(windowsShareRows(root, Intent.createChooser(webClip, "Web clip"), "image/png") == 2,
+                "A non-content ClipData URI was taken as a preview image");
+        Intent second = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "t");
+        ClipData secondItem = new ClipData("text", new String[]{"text/plain"}, new ClipData.Item("t"));
+        secondItem.addItem(new ClipData.Item(clipOnly));
+        second.setClipData(secondItem);
+        check(windowsShareRows(root, Intent.createChooser(second, "Second item"), "image/png") == 2,
+                "An image URI after the first ClipData item was taken as the preview image");
+        Intent withStream = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "t")
+                .putExtra(Intent.EXTRA_STREAM, uri);
+        withStream.setClipData(ClipData.newRawUri(null, clipOnly));
+        check(windowsShareRows(root, Intent.createChooser(withStream, "Stream and image"), "image/png") == 2,
+                "An image ClipData URI beside a stream was taken as a preview image");
+        // No fixture app handles SEND_MULTIPLE, so with Windows Share withheld nothing
+        // resolves; taken as a preview, the image would make Windows Share the only choice.
+        Intent multiple = new Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "t");
+        multiple.setClipData(ClipData.newRawUri(null, clipOnly));
+        Harness multipleHarness = new Harness(); Share multipleShare = new Share().install(multipleHarness, root);
+        try (MimeFixture provider = new MimeFixture(multipleHarness)) {
+            provider.answer = "image/png";
+            check(multipleHarness.start(Intent.createChooser(multiple, "Multiple")) == ActivityManager.START_INTENT_NOT_RESOLVED
+                    && provider.queries.get() == 0 && multipleShare.shown.isEmpty() && multipleShare.opened.get() == 0
+                    && multipleHarness.pending() == 0 && multipleHarness.ui.shown.getCount() == 1,
+                    "A SEND_MULTIPLE ClipData image was taken as a preview image");
+        }
+        Intent clipIsStream = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri);
+        clipIsStream.setClipData(ClipData.newRawUri(null, uri));
+        check(windowsShareRows(root, Intent.createChooser(clipIsStream, "Stream clip")) == 3,
+                "A ClipData URI that is the shared stream withheld Windows Share");
+        check(none.shown.isEmpty() && none.opened.get() == 0, "Unoffered content reached Windows");
+        Harness empty = new Harness(); Share nothing = new Share().install(empty, root);
+        empty.start(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain"), "Empty"));
+        empty.ui.displayed();
+        check(empty.ui.labels.length == 2, "A share without content offered Windows Share");
+        empty.ui.choose(-1); empty.settled();
+        check(nothing.shown.isEmpty(), "Empty content reached Windows");
+
+        Harness unavailable = new Harness(); Share off = new Share().install(unavailable, root); off.available = false;
+        unavailable.start(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "t"), "Off")); unavailable.ui.displayed();
+        check(unavailable.ui.labels.length == 2, "An unavailable Windows Share was offered");
+        unavailable.ui.choose(-1); unavailable.settled();
+
+        // With exactly one Android app, that app opens directly, as without Windows Share
+        // (maintainer decision, PR #875): no chooser, no Windows row, nothing read.
+        Intent oneApp = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "to one app"), "One app")
+                .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[]{new ComponentName(FIRST, FIRST + ".Share")});
+        Harness direct = new Harness(); Share skipped = new Share().install(direct, root);
+        check(direct.start(oneApp) == ActivityManager.START_SUCCESS && direct.launched(SECOND + ".Share") != null,
+                "The only Android target of a share was not opened directly");
+        check(direct.ui.shown.getCount() == 1 && skipped.shown.isEmpty() && skipped.opened.get() == 0,
+                "A share with one Android target showed a chooser or reached Windows");
+        direct.settled();
+        // A chooser that disables single-choice auto-launch still lists only that app.
+        Harness listed = new Harness(); Share unlisted = new Share().install(listed, root);
+        listed.start(new Intent(oneApp).putExtra(Intent.EXTRA_AUTO_LAUNCH_SINGLE_CHOICE, false)); listed.ui.displayed();
+        check(listed.ui.labels.length == 1 && listed.ui.labels[0].endsWith("(" + SECOND + ")"),
+                "Windows Share was added beside the only Android target");
+        listed.ui.choose(-1); listed.settled();
+        check(unlisted.shown.isEmpty(), "A canceled single-app chooser reached Windows");
+        // Initial intents are Android rows too: one of them alone also opens directly.
+        Intent oneInitial = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "to one initial"), "One initial")
+                .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[]{
+                        new ComponentName(FIRST, FIRST + ".Share"), new ComponentName(SECOND, SECOND + ".Share")})
+                .putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{
+                        new Intent("fixture.chooser.INITIAL").setType("text/plain").setPackage(FIRST)});
+        Harness initialOnly = new Harness(); Share initialSkipped = new Share().install(initialOnly, root);
+        check(initialOnly.start(oneInitial) == ActivityManager.START_SUCCESS
+                && initialOnly.launched(FIRST + ".Initial") != null && initialOnly.ui.shown.getCount() == 1
+                && initialSkipped.shown.isEmpty(), "A single initial Android choice did not open directly");
+        initialOnly.settled();
+
+        // As the only choice it opens without the chooser dialog, like any single choice.
+        Harness only = new Harness(); Share single = new Share().install(only, root);
+        Intent alone = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "only"), "Only")
+                .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[]{
+                        new ComponentName(FIRST, FIRST + ".Share"), new ComponentName(SECOND, SECOND + ".Share")});
+        check(only.start(alone) == ActivityManager.START_SUCCESS, "Windows Share as the only choice was not admitted");
+        only.settled();
+        check(only.ui.shown.getCount() == 1 && single.shown.size() == 1 && "Only".equals(single.shown.get(0)[0])
+                && "only".equals(single.shown.get(0)[1]) && single.files.isEmpty(),
+                "The single Windows Share choice did not open directly with the chooser title and text");
+        check(only.owner.results.size() == 1 && only.owner.results.get(0).mResultCode == Activity.RESULT_CANCELED,
+                "The single-choice share did not end the chooser as Android does");
+        single.release.countDown();
+        check(single.ended.await(3, TimeUnit.SECONDS), "The single-choice share was never released");
+        windowsSharePreview(root);
+        root.delete();
+    }
+
+    /**
+     * A text share with the image Android's sharesheet shows as its preview (Android 10+:
+     * EXTRA_TEXT, no EXTRA_STREAM, the image as the only ClipData URI, a read grant):
+     * Windows Share is offered, Windows receives the text with no file, and the image only
+     * as the package's thumbnail (which a target may read), read under the stream rules.
+     * A preview that cannot be read leaves the text share without it.
+     */
+    private static void windowsSharePreview(java.io.File root) throws Exception {
+        Uri image = Uri.parse("content://" + OWNER + ".files/preview.png");
+        Share shared = sharePreview(root, image, OWNER, true);
+        check(shared.preview != null && shared.preview.getName().equals("preview.png")
+                && "preview bytes".equals(shared.previewBytes) && shared.opened.get() == 1,
+                "Windows did not get the sender's image, read once, as the share's preview");
+        // createChooser's own form (the image as the target's data) reaches the row as
+        // the chooser's ClipData; its description names the share's type, the provider the image's.
+        Intent data = new Intent(Intent.ACTION_SEND).setDataAndType(image, "text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "t").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        check(windowsShareRows(root, Intent.createChooser(data, "Data preview"), "image/png") == 3,
+                "A preview image given as the target's data withheld Windows Share");
+        Share broken = sharePreview(root, Uri.parse("content://" + OWNER + ".files/broken.png"), OWNER, true);
+        check(broken.preview == null && broken.opened.get() == 1,
+                "An unreadable preview image stopped the text share or reached Windows");
+        Share oversized = sharePreview(root, Uri.parse("content://" + OWNER + ".files/oversized.png"), OWNER, true);
+        check(oversized.preview == null && oversized.opened.get() == 1,
+                "A preview image over the cap reached Windows or stopped the text share");
+        // The same delegation check as a stream: nothing is read that the sender could not grant.
+        Share foreign = sharePreview(root, Uri.parse("content://" + SECOND + ".files/preview.png"), SECOND, true);
+        check(foreign.preview == null && foreign.opened.get() == 0,
+                "A preview image the sender cannot delegate was read");
+        Share ungranted = sharePreview(root, image, OWNER, false);
+        check(ungranted.preview == null && ungranted.opened.get() == 0,
+                "A preview image without a read grant was read");
+    }
+
+    /** Chooses Windows Share for a text share whose only ClipData URI is `image`, served as image/png by `publisher`. */
+    private static Share sharePreview(java.io.File root, Uri image, String publisher, boolean grant) throws Exception {
+        Harness h = new Harness(); Share share = new Share().install(h, root);
+        try (MimeFixture provider = new MimeFixture(h, publisher)) {
+            provider.answer = "image/png";
+            Intent target = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "Shared link");
+            if (grant) target.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            target.setClipData(ClipData.newRawUri(null, image));
+            check(h.start(Intent.createChooser(target, "Preview")) == ActivityManager.START_SUCCESS,
+                    "Preview share chooser was not admitted");
+            h.ui.displayed();
+            check(h.ui.labels.length == 3, "A text share with a preview image did not offer Windows Share");
+            check(provider.queries.get() == 1 && provider.released(),
+                    "The preview's type was not looked up once through its provider");
+            check(share.shown.isEmpty() && share.opened.get() == 0, "The preview was read before the user chose Windows Share");
+            h.ui.choose(2); h.settled();
+            check(share.shown.size() == 1, "Choosing Windows Share for a text share with a preview did not open it once");
+            Object[] shown = share.shown.get(0);
+            check("Preview".equals(shown[0]) && "Shared link".equals(shown[1]) && shown[2] == null && share.files.isEmpty(),
+                    "Windows did not receive the text alone: the preview image became shared content");
+            // The publisher (target2 when it serves the image) reads its own provider's URI
+            // without a grant, as on Android, so for it check only that it holds no grant.
+            for (ApkPackage app : List.of(h.target1, h.target2)) {
+                boolean granted = !app.packageName.equals(publisher) ? h.access(app, image, 1)
+                        : (Boolean)invoke(invoke(h.tasks, "uriGrants", new Class<?>[0]), "hasAny",
+                                new Class<?>[]{ApkPackage.class, android.content.pm.ProviderInfo.class}, app,
+                                h.pm.getProviderInfo(new ComponentName(publisher, publisher + ".Provider"), 0, 0));
+                check(!granted, "Windows Share granted the preview image to an Android app");
+            }
+            check(h.owner.results.size() == 1 && h.owner.results.get(0).mResultCode == Activity.RESULT_CANCELED,
+                    "A text share with a preview did not end the chooser as canceled once");
+            check(share.preview == null || share.preview.exists(), "The preview copy was removed while Windows may still show it");
+            share.release.countDown();
+            check(share.ended.await(3, TimeUnit.SECONDS) && emptied(root), "Windows' release did not remove the preview copy");
+        }
+        return share;
+    }
+    /**
+     * windowsShareRows with the sender's provider published, reporting `type` for every
+     * URI through the chooser's real MIME lookup (null: the lookup fails).
+     */
+    private static int windowsShareRows(java.io.File root, Intent request, String type) throws Exception {
+        Harness h = new Harness(); Share share = new Share().install(h, root);
+        try (MimeFixture provider = new MimeFixture(h)) {
+            provider.answer = type; provider.failure = type == null;
+            check(h.start(request) == ActivityManager.START_SUCCESS, "Share chooser was not admitted");
+            h.ui.displayed();
+            int rows = h.ui.labels.length;
+            h.ui.choose(-1); h.settled();
+            check(share.shown.isEmpty() && share.opened.get() == 0, "A canceled chooser reached Windows");
+            check(provider.released(), "The chooser's MIME lookup retained its provider");
+            return rows;
+        }
+    }
+    /** The rows a fresh chooser shows for `request` with Windows Share available; then canceled. */
+    private static int windowsShareRows(java.io.File root, Intent request) throws Exception {
+        Harness h = new Harness(); Share share = new Share().install(h, root);
+        check(h.start(request) == ActivityManager.START_SUCCESS, "Share chooser was not admitted");
+        h.ui.displayed();
+        int rows = h.ui.labels.length;
+        h.ui.choose(-1); h.settled();
+        check(share.shown.isEmpty() && share.opened.get() == 0, "A canceled chooser reached Windows");
+        return rows;
+    }
+    /** Actual chooser call path: metadata and descriptor acquisition are bounded too. */
+    private static void windowsShareStalls() throws Exception {
+        for (String boundary : List.of("type", "displayName", "open", "read")) {
+            java.io.File root = java.nio.file.Files.createTempDirectory("gesher-share-stall-").toFile();
+            Harness h = new Harness(); Share share = new Share().install(h, root);
+            Object admission = make(type("WindowsShareWork"), new Class<?>[]{int.class, long.class}, 1, 200L);
+            set(h.tasks, "mShareWork", admission);
+            CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), finished = new CountDownLatch(1);
+            Class<?> streamsApi = type("WindowsShare$Streams");
+            Runnable stall = () -> {
+                entered.countDown();
+                boolean interrupted = false;
+                for (;;) {
+                    try { release.await(); break; }
+                    catch (InterruptedException ignored) { interrupted = true; }
+                }
+                finished.countDown();
+                if (interrupted) Thread.currentThread().interrupt();
+            };
+            set(h.tasks, "mShareStreams", Proxy.newProxyInstance(streamsApi.getClassLoader(),
+                    new Class<?>[]{streamsApi}, (p, m, args) -> {
+                        if (m.getDeclaringClass() == Object.class) return Share.object(p, m, args);
+                        if (m.getName().equals(boundary)) stall.run();
+                        if (m.getName().equals("open")) return new java.io.InputStream() {
+                            @Override public int read() { if (boundary.equals("read")) stall.run(); return -1; }
+                        };
+                        return m.getName().equals("displayName") ? "note.txt" : "text/plain";
+                    }));
+            Uri uri = Uri.parse("content://" + OWNER + ".files/stalled");
+            Intent request = Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Stalled");
+            try {
+                h.start(request); h.ui.displayed(); h.ui.choose(h.ui.labels.length - 1);
+                check(entered.await(3, TimeUnit.SECONDS), "Share did not reach provider " + boundary);
+                h.settled();
+                check(share.shown.isEmpty(), "Timed-out provider showed Windows UI: " + boundary);
+                check(h.owner.results.size() == 1 && h.owner.results.get(0).mResultCode == Activity.RESULT_CANCELED,
+                        "Provider timeout fabricated success or retained chooser: " + boundary);
+                // A second real chooser uses the same admission while the first provider
+                // still ignores cancellation; it must refuse without starting another read.
+                Harness next = new Harness(); Share refused = new Share().install(next, root);
+                set(next.tasks, "mShareWork", admission);
+                next.start(request); next.ui.displayed(); next.ui.choose(next.ui.labels.length - 1); next.settled();
+                check(refused.shown.isEmpty() && refused.opened.get() == 0,
+                        "Timed-out provider released its resource slot early: " + boundary);
+            } finally { release.countDown(); }
+            check(finished.await(3, TimeUnit.SECONDS) && emptied(root), "Provider timeout did not clean up: " + boundary);
+            root.delete();
+        }
+    }
     @SuppressWarnings("unchecked")
     private static void idleOwnership() throws Exception {
         for (String mode : List.of("cancel", "no-poll", "open-failure", "exception", "linkage", "process", "caller-code", "accept")) {
@@ -918,7 +1395,7 @@ public final class ChooserContractTest {
         realBinder = binder; checks = 0;
         idleOwnership(); detachedOverlap(); explicitTaskSelection();
         validation(); parcelledSharePreparation(); selectionAndGrants(); cancellation(); initialsAndSingle(); sharedUid(); selectors(); providerTypes();
-        retirement(); flagsAndSuspension(); callback();
+        retirement(); flagsAndSuspension(); callback(); windowsShare(); windowsShareStalls();
         return checks;
     }
     public static void main(String[] args) throws Exception {

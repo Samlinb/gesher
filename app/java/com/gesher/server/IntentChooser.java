@@ -72,8 +72,16 @@ final class IntentChooser {
          * goes to the host picker with the chooser caller's own result route.
          */
         final boolean documentPicker;
+        /**
+         * Windows' Share UI for a SEND/SEND_MULTIPLE target ({@link WindowsShare}). It has
+         * no Android component either: nothing is launched, no chosen-component callback
+         * is sent, and {@link #intent} is the target as an Android row would launch it
+         * (prepare: the framework's SEND migration and URI-grant flags).
+         */
+        final boolean windowsShare;
         Option(Intent intent, ResolveInfo resolved, ApkPackage code, CharSequence suppliedLabel) {
             this.documentPicker = false;
+            this.windowsShare = false;
             this.intent = intent;
             this.info = new ActivityInfo(resolved.activityInfo);
             this.component = new ComponentName(info.packageName, info.name);
@@ -85,20 +93,27 @@ final class IntentChooser {
             this.label = text(display, info.name, 1200) + " (" + info.packageName + ")"
                     + (suspended() ? " — suspended" : "");
         }
-        private Option(Intent documentIntent, String label) {
-            this.documentPicker = true;
-            this.intent = documentIntent;
+        private Option(Intent hostIntent, String label, boolean documentPicker, boolean windowsShare) {
+            this.documentPicker = documentPicker;
+            this.windowsShare = windowsShare;
+            this.intent = hostIntent;
             this.component = null;
             this.code = null;
             this.info = null;
             this.label = label;
+        }
+        static Option documentPicker(Intent target, String label) {
+            return new Option(target, label, true, false);
+        }
+        static Option windowsShare(Intent preparedTarget, String label) {
+            return new Option(preparedTarget, label, false, true);
         }
         boolean suspended() {
             return info != null && info.applicationInfo != null
                     && (info.applicationInfo.flags & ApplicationInfo.FLAG_SUSPENDED) != 0;
         }
         boolean current(PackageManagerService pm, String caller) {
-            if (documentPicker) return true;
+            if (documentPicker || windowsShare) return true;
             synchronized (pm) {
                 if (suspended() || code == null || pm.get(component.getPackageName()) != code
                         || pm.isRemovalPending(component.getPackageName())) return false;
@@ -129,6 +144,12 @@ final class IntentChooser {
     /** pickerAvailable: the host document dialog backend can open, so it may be offered. */
     IntentChooser(PackageManagerService pm, String caller, Intent incoming,
             android.content.ContentResolver resolver, boolean pickerAvailable) {
+        this(pm, caller, incoming, resolver, pickerAvailable, false);
+    }
+
+    /** shareAvailable: Windows' Share UI can open, so a SEND target may offer it. */
+    IntentChooser(PackageManagerService pm, String caller, Intent incoming,
+            android.content.ContentResolver resolver, boolean pickerAvailable, boolean shareAvailable) {
         this.resolver = resolver;
         chooser = snapshot(incoming);
         Object raw = chooser.getExtra(Intent.EXTRA_INTENT);
@@ -182,11 +203,54 @@ final class IntentChooser {
         // document request's choices, not only a fallback when no app resolves.
         if (pickerTarget != null) {
             if (options.size() == MAX_OPTIONS) throw new IllegalArgumentException("Too many chooser options");
-            options.add(new Option(pickerTarget, android.provider.MediaStore.ACTION_PICK_IMAGES
+            options.add(Option.documentPicker(pickerTarget, android.provider.MediaStore.ACTION_PICK_IMAGES
                     .equals(pickerTarget.getAction()) ? "Photos and videos (Windows file picker)"
                     : "Files (Windows file picker)"));
         }
+        // Windows' own share targets follow the Android ones, as the sharesheet's system
+        // actions do. A chosen-component callback does not withhold it: like the copy
+        // action, it simply has no component to report (ChooserActivity.maybeSendShareResult).
+        // The payload is checked again as the row would launch it, which also carries
+        // the chooser's ClipData. When exactly one Android app handles the share, that
+        // app opens directly, as without Windows Share (maintainer decision, PR #875):
+        // the row is not added, so the single choice keeps its auto-launch and
+        // EXTRA_AUTO_LAUNCH_SINGLE_CHOICE=false still shows only that app.
+        // A text share's preview candidate (WindowsShare.Payload.preview) is offered only
+        // when its provider reports an image type; any other ClipData-only URI withholds it.
+        if (shareAvailable && androidRows() != 1 && WindowsShare.payload(target) != null) {
+            Intent shared = prepare(target, chooser, callerInfo(pm, caller));
+            WindowsShare.Payload payload = WindowsShare.payload(shared);
+            if (payload != null && (payload.preview() == null || WindowsShare.previewType(providerType(payload.preview())))) {
+                if (options.size() == MAX_OPTIONS) throw new IllegalArgumentException("Too many chooser options");
+                options.add(Option.windowsShare(shared, WindowsShare.label()));
+            }
+        }
         autoLaunch = shouldAutoLaunch(chooser, options);
+    }
+
+    /**
+     * The provider's MIME type of {@code uri}, through the same privileged lookup as the
+     * targets' type resolution (metadata only: it grants and reads nothing), or null.
+     */
+    private String providerType(android.net.Uri uri) {
+        if (resolver == null) return null;
+        long identity = android.os.Binder.clearCallingIdentity();
+        try {
+            return resolver.getType(uri);
+        } catch (RuntimeException unavailable) {
+            return null;
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /** The rows that launch an Android component (not the system picker or Windows Share). */
+    private int androidRows() {
+        int rows = 0;
+        for (Option option : options) {
+            if (option.component != null) ++rows;
+        }
+        return rows;
     }
 
     static boolean shouldAutoLaunch(Intent chooser, List<Option> options) {
@@ -216,9 +280,7 @@ final class IntentChooser {
         ApkPackage code = pm.get(info.packageName);
         if (code == null) return false;
         if (options.size() == MAX_OPTIONS) throw new IllegalArgumentException("Too many chooser options");
-        ApplicationInfo callerInfo = pm.getApplicationInfo(caller == null ? "android" : caller, 0, 0);
-        if (callerInfo == null) throw new SecurityException("Chooser caller package was removed");
-        Intent launch = prepare(base, chooser, callerInfo);
+        Intent launch = prepare(base, chooser, callerInfo(pm, caller));
         Bundle replacements = chooser.getBundleExtra(Intent.EXTRA_REPLACEMENT_EXTRAS);
         if (replacements != null) {
             Bundle extras = replacements.getBundle(info.packageName);
@@ -227,6 +289,12 @@ final class IntentChooser {
         options.add(new Option(launch, ri, code, base instanceof LabeledIntent
                 ? ((LabeledIntent)base).getNonLocalizedLabel() : null));
         return true;
+    }
+
+    private static ApplicationInfo callerInfo(PackageManagerService pm, String caller) {
+        ApplicationInfo callerInfo = pm.getApplicationInfo(caller == null ? "android" : caller, 0, 0);
+        if (callerInfo == null) throw new SecurityException("Chooser caller package was removed");
+        return callerInfo;
     }
 
     static boolean eligible(PackageManagerService pm, String caller, ActivityInfo info) {
