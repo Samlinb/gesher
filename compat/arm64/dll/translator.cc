@@ -1200,6 +1200,16 @@ class Env final : public A64::UserCallbacks {
         g_host != nullptr && g_host->resolve != nullptr
             ? g_host->resolve("__gesher_arm64_set_thread_stack") : nullptr);
     if (publish_stack) publish_stack(stack_base_, kStackSize, kGuardSize);
+    // Bionic's TLS_SLOT_THREAD_ID holds pthread_self(), not the numeric tid.
+    // Native code also uses the descriptor directly (e.g. its cached pid).
+    // Populate the slot on every attachment, including pooled Env reuse.
+    using PthreadSelf = uintptr_t(GESHER_SYSV*)();
+    static auto self = reinterpret_cast<PthreadSelf>(
+        g_host && g_host->resolve ? g_host->resolve("pthread_self") : nullptr);
+    if (self) {
+      const uintptr_t descriptor = self();
+      std::memcpy(tls_block_ + sizeof(uintptr_t), &descriptor, sizeof(descriptor));
+    }
     if (ProfilePeriodMs() > 0) {
       // Publish only a live profiling handle: Detach removes exactly these
       // entries before closing the handle or returning the Env to the pool.
@@ -1734,12 +1744,46 @@ class Env final : public A64::UserCallbacks {
     return true;
   }
 
+  // Advanced SIMD SQRSHL (vector, 32-bit lanes), absent from this
+  // Dynarmic decoder. Read both operands before writing an aliased Vd.
+  bool EmulateSqrshl32(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    if ((insn & 0xbfe0fc00u) != 0x0ea05c00u) return false;
+    const auto n = jit->GetVector((insn >> 5) & 31);
+    const auto m = jit->GetVector((insn >> 16) & 31);
+    int32_t inputs[4], shifts[4], outputs[4]{};
+    std::memcpy(inputs, n.data(), sizeof(inputs));
+    std::memcpy(shifts, m.data(), sizeof(shifts));
+    bool saturated = false;
+    const int lanes = (insn & (1u << 30)) ? 4 : 2;
+    for (int i = 0; i < lanes; ++i) {
+      const int shift = static_cast<int8_t>(shifts[i]);
+      const int64_t value = inputs[i];
+      if (shift < 0) {
+        // Adding the rounding bit before an arithmetic right shift rounds
+        // ties towards positive infinity, even for negative input.
+        outputs[i] = shift <= -32 ? 0 : (value + (int64_t{1} << (-shift - 1))) >> -shift;
+      } else {
+        const int64_t wide = value * (int64_t{1} << std::min(shift, 32));
+        const int64_t clamped = std::clamp<int64_t>(wide, INT32_MIN, INT32_MAX);
+        saturated |= wide != clamped;
+        outputs[i] = static_cast<int32_t>(clamped);
+      }
+    }
+    A64::Vector result{};
+    std::memcpy(result.data(), outputs, sizeof(outputs));
+    jit->SetVector(insn & 31, result);
+    if (saturated) jit->SetFpsr(jit->GetFpsr() | (1u << 27));  // sticky FPSR.QC
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
     if (InGuestCode(pc)) {
       std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
       if (EmulateUserMrs(pc, insn, CurrentJit())) return;
       if (EmulateLse(pc, insn, CurrentJit())) return;
+      if (EmulateSqrshl32(pc, insn, CurrentJit())) return;
     }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
@@ -2023,8 +2067,46 @@ class Env final : public A64::UserCallbacks {
     jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
   }
 
+  // A signal handler may siglongjmp out of the interrupted syscall. Its
+  // nested Jit then executes the caller's continuation, all the way to the
+  // common return stub. AAPCS64 restores the entry SP at that stub, so we
+  // can identify the completed invocation without inspecting a jmp_buf.
+  struct GuestEntry {
+    uint64_t sp;
+    bool completed = false;
+    uint64_t x0 = 0, x1 = 0;
+    A64::Vector v0{}, v1{};
+  };
+  std::vector<GuestEntry> entries_;
+
   void RunGuest(A64::Jit* jit) {
+    const size_t index = depth_ - 1;
+    if (entries_.size() <= index) entries_.resize(depth_);
+    entries_[index] = GuestEntry{jit->GetSP()};
+    RunGuestLoop(jit);
+    // A nested entry can reallocate entries_. Only take references now.
+    const GuestEntry& entry = entries_[index];
+    if (entry.completed) {
+      jit->SetRegister(0, entry.x0);
+      jit->SetRegister(1, entry.x1);
+      jit->SetVector(0, entry.v0);
+      jit->SetVector(1, entry.v1);
+      return;
+    }
+    if (jit->GetSP() == entry.sp || jit->GetPC() != g_return_stub + 4) return;
+    for (size_t i = index; i > 0; --i) {
+      if (entries_[i - 1].sp != jit->GetSP()) continue;
+      for (size_t j = i - 1; j < index; ++j) {
+        entries_[j] = GuestEntry{entries_[j].sp, true, jit->GetRegister(0), jit->GetRegister(1),
+                                 jit->GetVector(0), jit->GetVector(1)};
+      }
+      break;
+    }
+  }
+
+  void RunGuestLoop(A64::Jit* jit) {
     for (;;) {
+      if (entries_[depth_ - 1].completed) return;
       // A host call can abort a nested load while this outer Jit is paused.
       // Nested Jit creation may grow the vector: keep no reference across Run.
       // The ptrace guard halts the Jit published here (kExternalWritesHalt)
@@ -2075,6 +2157,7 @@ class Env final : public A64::UserCallbacks {
       if (Dynarmic::Has(halt, kSignalHalt)) {
         jit->ClearHalt(kSignalHalt);
         if (signal_interrupt_.exchange(false, std::memory_order_seq_cst)) TakeSignals(jit);
+        if (entries_[depth_ - 1].completed) return;
         pending_call_ = pending;
         // Stopped only for the signal: carry on with the guest code.
         if (halt == kSignalHalt && pending.fn == nullptr && !pending.syscall) continue;
@@ -2086,8 +2169,13 @@ class Env final : public A64::UserCallbacks {
         counters_.syscalls.Bump();
         last_syscall_.store(jit->GetRegister(8), std::memory_order_relaxed);
         const uint64_t nr = jit->GetRegister(8);
-        EnsureStackCommitted(jit->GetSP());
+        // A raw SVC can synchronously invoke a guest handler, just like a
+        // libc call. Place it below the interrupted frames, not at stack top.
+        const uint64_t saved_stack_cur = stack_cur_;
+        stack_cur_ = jit->GetSP();
+        EnsureStackCommitted(stack_cur_);
         int64_t result = GuestRawSyscall(nr, args);
+        stack_cur_ = saved_stack_cur;
         jit->SetRegister(0, static_cast<uint64_t>(result));
         // A fork-like clone's child starts on the stack it was given, if any.
         if (nr == 220 && result == 0 && args[1] != 0) jit->SetSP(args[1]);

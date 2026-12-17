@@ -74,8 +74,14 @@ static void check(const char* what, int ok) {
 static __thread int tl_value = 5;
 static __thread char tl_buf[64] = "initial";
 
+static int tls_has_current_thread(void) {
+  uintptr_t* slots;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(slots));
+  return slots[1] != 0 && slots[1] == (uintptr_t)pthread_self();
+}
+
 static void* tls_thread(void* arg) {
-  int ok = tl_value == 5 && strcmp(tl_buf, "initial") == 0;
+  int ok = tls_has_current_thread() && tl_value == 5 && strcmp(tl_buf, "initial") == 0;
   tl_value = (int)(intptr_t)arg;
   strcpy(tl_buf, "thread");
   ok = ok && tl_value == (int)(intptr_t)arg;
@@ -83,6 +89,7 @@ static void* tls_thread(void* arg) {
 }
 
 static void test_tls(void) {
+  check("TLS_SLOT_THREAD_ID matches pthread_self", tls_has_current_thread());
   check("__thread initial value", tl_value == 5 && strcmp(tl_buf, "initial") == 0);
   tl_value = 99;
   pthread_t t[3];
@@ -199,6 +206,40 @@ static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) 
 }
 
 #include "raw_file_syscall_contract.inc"
+
+// A direct tgkill can re-enter this same guest through a signal callback.
+// Its stack must not overlap the interrupted frame. When the handler jumps
+// out, returning to the host must not resume the abandoned syscall.
+static sigjmp_buf signal_return;
+static volatile sig_atomic_t signal_stage;
+static uintptr_t interrupted_sp;
+
+static void nested_signal(int sig) {
+  uintptr_t sp;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  if (sig != SIGUSR1 || sp >= interrupted_sp) return;
+  if (++signal_stage == 2) siglongjmp(signal_return, 1);
+}
+
+static void test_signal_return(void) {
+  struct sigaction act = {.sa_handler = nested_signal}, previous;
+  if (sigaction(SIGUSR1, &act, &previous) != 0) {
+    check("install nested signal handler", 0);
+    return;
+  }
+  signal_stage = 0;
+  const int pid = getpid(), tid = gettid();
+  __asm__ volatile("mov %0, sp" : "=r"(interrupted_sp));
+  raw6(SYS_tgkill, pid, tid, SIGUSR1, 0, 0, 0);
+  check("raw signal runs below interrupted frame", signal_stage == 1);
+  if (sigsetjmp(signal_return, 1) == 0) {
+    raw6(SYS_tgkill, pid, tid, SIGUSR1, 0, 0, 0);
+    check("abandoned signal syscall must not resume", 0);
+  } else {
+    check("signal jumped to interrupted guest exactly once", signal_stage == 2);
+  }
+  sigaction(SIGUSR1, &previous, NULL);
+}
 
 static void test_syscall_auxv(void) {
   check("main thread gettid() == getpid()", gettid() == getpid());
@@ -1534,11 +1575,38 @@ static int __attribute__((noinline)) protected_frame(const char* s) {
   return (int)strlen(buf);
 }
 
+static void test_sqrshl(void) {
+  const int32_t values[] = {-3, 5, INT32_MIN, 0, 1, -2, INT32_MAX, -1};
+  const int32_t shifts[] = {255, -1, -32, 127, 32, 31, 1, 31};
+  const int32_t expected[] = {-1, 3, 0, 0, INT32_MAX, INT32_MIN, INT32_MAX, INT32_MIN};
+  int32_t result[8];
+  uint64_t saved, first, second, sticky;
+  __asm__ volatile(
+      "mrs %0, fpsr\n"
+      "msr fpsr, xzr\n"
+      "ldp q2, q3, [%4]\n"
+      "ldp q1, q4, [%5]\n"
+      "sqrshl v2.4s, v2.4s, v1.4s\n"
+      "mrs %1, fpsr\n"
+      "sqrshl v4.4s, v3.4s, v4.4s\n"
+      "mrs %2, fpsr\n"
+      "stp q2, q4, [%6]\n"
+      "sqrshl v2.2s, v2.2s, v1.2s\n"
+      "mrs %3, fpsr\n"
+      "msr fpsr, %0\n"
+      : "=&r"(saved), "=&r"(first), "=&r"(second), "=&r"(sticky)
+      : "r"(values), "r"(shifts), "r"(result)
+      : "v1", "v2", "v3", "v4", "memory");
+  check("SQRSHL rounding, signed low byte and saturation", !memcmp(result, expected, sizeof(result)));
+  check("SQRSHL cumulative saturation", !first && second == (1u << 27) && sticky == second);
+}
+
 int gesher_selftest(const char* dir);
 int gesher_selftest(const char* dir) {
   crash_mode();
   failures = 0;
   printf("arm64_abi_test:\n");
+  test_sqrshl();
   check("stack protector frames return", protected_frame("guarded") == 7);
   test_tls();
   test_setjmp();
@@ -1566,6 +1634,7 @@ int gesher_selftest(const char* dir) {
   test_partly_unmapped_code();
   failures += Arm64FpcrContracts();
   failures += Arm64FpsrContracts();
+  test_signal_return();
   printf(failures == 0 ? "arm64_abi_test: all passed\n" : "arm64_abi_test: %d failed\n", failures);
   fflush(stdout);
   return failures;
