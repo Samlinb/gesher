@@ -26,7 +26,8 @@ namespace {
 constexpr size_t kChunk = 2048, kQueue = 65536;
 constexpr DWORD kConnectMs = 5000;
 constexpr DWORD kPollMs = 10;
-constexpr unsigned kMaxSessions = 2 * (kNetworkEndpointLimit + kLocalEndpointLimit);
+// Shared by every installation, so keep it several times one installation's budget.
+constexpr unsigned kMaxSessions = 4 * (kNetworkEndpointLimit + kLocalEndpointLimit);
 constexpr uint32_t kVersion = 1;
 std::atomic<unsigned> worker_count{0}, client_count{0};
 std::atomic<unsigned> datagram_worker_count{0}, datagram_client_count{0};
