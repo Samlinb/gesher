@@ -20,6 +20,15 @@ namespace gesher::loopback_relay {
 inline constexpr unsigned kLocalEndpointLimit = 64;
 // Applications pool connections, and a slot is freed only by the last close.
 inline constexpr unsigned kNetworkEndpointLimit = 64;
+// The loopback limits that can refuse a socket. ReportFull logs a refusal with
+// the limit's use and size, at most once a minute for each limit (#877).
+enum class Full : uint32_t {
+  kLocalSessions, kNetworkSessions,    // one installation's relay sessions in binderd
+  kLocalEndpoints, kNetworkEndpoints,  // one installation's registered endpoints
+  kEndpoints, kSessions,               // all installations together
+  kCount
+};
+void ReportFull(Full limit, size_t used, size_t allowed);
 
 // A closed set of TCP controls. Neither a native level/name nor a handle is
 // accepted from the application. Values and failures come from the real socket.
