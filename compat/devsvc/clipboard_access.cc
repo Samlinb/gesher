@@ -23,16 +23,23 @@ bool DeviceAdminServer() {
   return system_server;
 }
 
-bool ForegroundProcess(uint32_t* pid, uint64_t* created) {
+bool ForegroundProcess(uint32_t* pid, uint64_t* created, const char** stage, unsigned long* error) {
   *pid = 0;
   *created = 0;
+  const auto fail = [&](const char* step, DWORD code) {
+    if (stage != nullptr) *stage = step;
+    if (error != nullptr) *error = code;
+    return false;
+  };
   HWND window = GetForegroundWindow();
-  if (window == nullptr) return false;
+  if (window == nullptr) return fail("no-foreground-window", GetLastError());
   DWORD owner = 0;
   DWORD thread = GetWindowThreadProcessId(window, &owner);
-  if (thread == 0 || owner == 0) return false;
+  if (thread == 0 || owner == 0) return fail("window-owner", GetLastError());
+  // An AppContainer caller (the protected system server) may not open another
+  // container's process: this step then fails with ERROR_ACCESS_DENIED.
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
-  if (process == nullptr) return false;
+  if (process == nullptr) return fail("open-owner-process", GetLastError());
   FILETIME start{}, exit{}, kernel{}, user{};
   DWORD current_owner = 0;
   // A PID alone is insufficient: an exited application's PID can be reused by
@@ -42,9 +49,11 @@ bool ForegroundProcess(uint32_t* pid, uint64_t* created) {
       && WaitForSingleObject(process, 0) == WAIT_TIMEOUT
       && GetWindowThreadProcessId(window, &current_owner) == thread
       && current_owner == owner && GetForegroundWindow() == window;
+  const DWORD sample_error = GetLastError();
   CloseHandle(process);
   uint64_t creation = (static_cast<uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
-  if (!valid || creation == 0) return false;
+  if (!valid) return fail("sample-changed", sample_error);
+  if (creation == 0) return fail("creation-time", ERROR_INVALID_DATA);
   *pid = owner;
   *created = creation;
   return true;

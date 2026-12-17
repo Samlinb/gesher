@@ -300,6 +300,117 @@ namespace Gesher {
       CloseProcess();
     }
   }
+
+  // The PC's smart-card readers for the Control Center's NFC reader section and offer
+  // (gesher-panel-nfc.ps1; docs/devices.md, "NFC reader mode"). Read-only: the readers'
+  // names and, for a card already in a reader, the ATR the Smart Card service reports in
+  // the reader's state (SCardGetStatusChange without waiting). Nothing connects to a
+  // card, powers it or sends it anything.
+  public sealed class PanelSmartCardReader {
+    public string Name { get; set; }
+    public byte[] Atr { get; set; }
+  }
+
+  public sealed class PanelSmartCardObservation {
+    // 0, or the PC/SC error that kept the readers from being listed.
+    public int Status { get; set; }
+    public PanelSmartCardReader[] Readers { get; set; }
+  }
+
+  public static class PanelSmartCardReaders {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct ReaderState {
+      public IntPtr Reader;
+      public IntPtr UserData;
+      public uint CurrentState;
+      public uint EventState;
+      public uint AtrLength;
+      [MarshalAs(UnmanagedType.ByValArray, SizeConst=36)] public byte[] Atr;
+    }
+    [DllImport("winscard.dll")]
+    static extern int SCardEstablishContext(uint scope, IntPtr reserved1, IntPtr reserved2, out IntPtr context);
+    [DllImport("winscard.dll")]
+    static extern int SCardReleaseContext(IntPtr context);
+    [DllImport("winscard.dll", EntryPoint="SCardListReadersW", CharSet=CharSet.Unicode)]
+    static extern int SCardListReaders(IntPtr context, string groups, [Out] char[] readers, ref uint length);
+    [DllImport("winscard.dll", EntryPoint="SCardGetStatusChangeW", CharSet=CharSet.Unicode)]
+    static extern int SCardGetStatusChange(IntPtr context, uint timeout, [In, Out] ReaderState[] states, uint count);
+
+    const uint ScopeUser = 0;      // SCARD_SCOPE_USER
+    const uint StatePresent = 0x20;  // SCARD_STATE_PRESENT
+    const int InsufficientBuffer = unchecked((int)0x80100008);  // SCARD_E_INSUFFICIENT_BUFFER
+
+    // Windows stops the Smart Card service while the PC has no reader, so a
+    // service that is not running means no reader, as in compat/devices/nfc.
+    static bool NoReaders(int status) {
+      return status == unchecked((int)0x8010002E) ||  // SCARD_E_NO_READERS_AVAILABLE
+             status == unchecked((int)0x8010001D) ||  // SCARD_E_NO_SERVICE
+             status == unchecked((int)0x8010001E);    // SCARD_E_SERVICE_STOPPED
+    }
+
+    public static PanelSmartCardObservation Observe() {
+      PanelSmartCardObservation result = new PanelSmartCardObservation();
+      result.Readers = new PanelSmartCardReader[0];
+      IntPtr context;
+      int status = SCardEstablishContext(ScopeUser, IntPtr.Zero, IntPtr.Zero, out context);
+      if (status != 0) { result.Status = NoReaders(status) ? 0 : status; return result; }
+      try {
+        uint length = 0;
+        char[] buffer = null;
+        // A reader added between the two calls makes the list longer than the buffer:
+        // the length is asked once more.
+        for (int attempt = 0; attempt < 2; attempt++) {
+          length = 0;
+          buffer = null;
+          status = SCardListReaders(context, null, null, ref length);
+          if (status != 0 || length == 0) break;
+          buffer = new char[length];
+          status = SCardListReaders(context, null, buffer, ref length);
+          if (status != InsufficientBuffer) break;
+        }
+        if (status != 0) { result.Status = NoReaders(status) ? 0 : status; return result; }
+        if (buffer == null) return result;
+        List<string> names = new List<string>();
+        int end = (int)Math.Min(length, (uint)buffer.Length);
+        int start = 0;
+        for (int i = 0; i < end; i++) {
+          if (buffer[i] != '\0') continue;
+          if (i > start) names.Add(new string(buffer, start, i - start));
+          start = i + 1;
+        }
+        ReaderState[] states = new ReaderState[names.Count];
+        try {
+          for (int i = 0; i < states.Length; i++) {
+            states[i].Atr = new byte[36];
+            states[i].Reader = Marshal.StringToHGlobalUni(names[i]);
+          }
+          // SCARD_STATE_UNAWARE: the current state comes back at once.
+          int read = states.Length == 0 ? 0 : SCardGetStatusChange(context, 0, states, (uint)states.Length);
+          PanelSmartCardReader[] readers = new PanelSmartCardReader[states.Length];
+          for (int i = 0; i < states.Length; i++) {
+            PanelSmartCardReader reader = new PanelSmartCardReader();
+            reader.Name = names[i];
+            reader.Atr = new byte[0];
+            // Without the state, the names alone still list the readers.
+            if (read == 0 && (states[i].EventState & StatePresent) != 0 &&
+                states[i].Atr != null && states[i].AtrLength <= (uint)states[i].Atr.Length) {
+              reader.Atr = new byte[states[i].AtrLength];
+              Array.Copy(states[i].Atr, reader.Atr, (int)states[i].AtrLength);
+            }
+            readers[i] = reader;
+          }
+          result.Readers = readers;
+        } finally {
+          for (int i = 0; i < states.Length; i++) {
+            if (states[i].Reader != IntPtr.Zero) Marshal.FreeHGlobal(states[i].Reader);
+          }
+        }
+      } finally {
+        SCardReleaseContext(context);
+      }
+      return result;
+    }
+  }
 }
 '@
     $loaded = $false

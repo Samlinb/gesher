@@ -81,6 +81,9 @@ function Show-ModernConfirmDialog {
         [string] $SpecialAccessPackage = $null,
         # App details can host settings controls without offering an approving action.
         [switch] $CloseOnly,
+        # A second answer beside the confirmation (Settings > Device > NFC reader: "Not NFC").
+        # With it, the result is 'confirm', 'alternative' or $null (cancelled or closed).
+        [string] $AlternativeText = $null,
         [System.Windows.Window] $OwnerWindow = $null
     )
 
@@ -236,6 +239,18 @@ function Show-ModernConfirmDialog {
     $btnConfirm = $dialog.FindName('BtnConfirm')
     $iconContainer = $dialog.FindName('IconContainer')
     $appIconImage = $dialog.FindName('AppIconImage')
+    $choice = @{ Alternative = $false }
+    if ($AlternativeText) {
+        $btnAlternative = $dialog.FindName('BtnAlternative')
+        $btnAlternative.Content = $AlternativeText
+        $btnAlternative.Visibility = 'Visible'
+        $dialog.FindName('AlternativeSpacing').Visibility = 'Visible'
+        $btnAlternative.Add_Click({
+            $choice.Alternative = $true
+            $dialog.DialogResult = $true
+            $dialog.Close()
+        })
+    }
 
     if ($IconImage) {
         $appIconImage.Source = $IconImage
@@ -269,6 +284,10 @@ function Show-ModernConfirmDialog {
     }
 
     $confirmed = $dialog.ShowDialog() -eq $true
+    if ($AlternativeText) {
+        if (-not $confirmed) { return $null }
+        return $(if ($choice.Alternative) { 'alternative' } else { 'confirm' })
+    }
     return (-not $CloseOnly -and $confirmed)
 }
 

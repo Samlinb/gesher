@@ -174,16 +174,9 @@ public final class NdefDataContractTest {
                 "Data support must not advertise NFC hardware");
         expect(IllegalArgumentException.class, () -> NfcAdapter.getDefaultAdapter(null), "Null NFC context");
         expect(NullPointerException.class, () -> CardEmulation.getInstance(null), "Card emulation requires an adapter");
-        // The fixture alone constructs the otherwise unreachable no-hardware
-        // adapter to verify that a non-null value cannot advertise card emulation.
-        java.lang.reflect.Constructor<NfcAdapter> adapterConstructor = NfcAdapter.class.getDeclaredConstructor();
-        adapterConstructor.setAccessible(true);
-        NfcAdapter unavailable = adapterConstructor.newInstance();
-        expect(UnsupportedOperationException.class, () -> CardEmulation.getInstance(unavailable),
-                "Non-null unsupported adapter must not fabricate card emulation");
+        // A non-null (reader-mode) adapter cannot advertise card emulation either:
+        // NfcReaderModeContractTest checks it over its own reader backend.
         check(Tag.class.getConstructors().length == 0, "No public constructor fabricates an empty tag");
-        expect(UnsupportedOperationException.class, () -> Tag.CREATOR.createFromParcel(null),
-                "Unsupported tag parcel must not return a fabricated empty tag");
         check(Tag.CREATOR.newArray(2).length == 2, "Tag callback/parcel array linkage remains available");
         java.lang.reflect.Constructor<NfcEvent> eventConstructor =
                 NfcEvent.class.getDeclaredConstructor(NfcAdapter.class, byte.class);

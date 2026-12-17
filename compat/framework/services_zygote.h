@@ -108,8 +108,10 @@ struct CohostSpec {
 uint32_t RunPinnedCohost(const std::u16string& command, const AppContainerSpec& spec,
                         uint64_t pin, uint32_t uid, const CohostSpec& services, uint32_t* exit_code);
 bool HasProtectedLaunchAuthority(bool scoped = false);
+// On failure `stage` names the step and `error` its Windows error, for the log.
 bool RegisterProtectedCapturePolicy(
-    std::function<bool(const capture_policy::Request&)> allowed);
+    std::function<bool(const capture_policy::Request&)> allowed,
+    const char** stage = nullptr, DWORD* error = nullptr);
 bool PrepareProtectedOperator(int broker_pid, uint64_t birth);
 
 // The container's profile for this Windows user, created if it does not exist.

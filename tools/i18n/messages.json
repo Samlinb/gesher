@@ -1205,6 +1205,114 @@
       "en": "Could not save the camera setting: {0}",
       "he": "שמירת הגדרת המצלמה נכשלה: {0}"
     },
+    "cp_nfc_title": {
+      "en": "NFC reader",
+      "he": "קורא NFC"
+    },
+    "cp_nfc_section_note": {
+      "en": "Android apps see NFC on this PC only through a contactless smart-card reader you mark here. Changes take effect the next time the device starts.",
+      "he": "יישומי Android רואים NFC במחשב זה רק דרך קורא כרטיסים ללא מגע שסימנת כאן. שינויים חלים בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_no_readers": {
+      "en": "Windows lists no smart-card readers.",
+      "he": "Windows אינו מציג קוראי כרטיסים חכמים."
+    },
+    "cp_nfc_list_failed": {
+      "en": "The smart-card readers could not be listed ({0}).",
+      "he": "לא ניתן להציג את קוראי הכרטיסים החכמים ({0})."
+    },
+    "cp_nfc_list_unavailable": {
+      "en": "The smart-card readers cannot be listed: a Control Center component did not load or failed.",
+      "he": "לא ניתן להציג את קוראי הכרטיסים החכמים: רכיב של לוח הבקרה לא נטען או נכשל."
+    },
+    "cp_nfc_file_unreadable": {
+      "en": "The nfc-readers file in the Gesher folder cannot be read reliably: it is larger than 4096 bytes (a character such as an emoji counts as 6 bytes), is not valid UTF-8 text, contains a control character such as a tab, is a link or a folder, or could not be opened. Parts of Gesher may read it differently, so which readers count as NFC is unknown. Fix or delete the file to mark a reader here.",
+      "he": "לא ניתן לקרוא באופן אמין את הקובץ nfc-readers בתיקיית גשר: הוא גדול מ-4096 בתים (תו כמו אמוג'י נספר כ-6 בתים), אינו טקסט UTF-8 תקין, מכיל תו בקרה כמו טאב, הוא קישור או תיקייה, או שלא ניתן היה לפתוח אותו. חלקים שונים של גשר עשויים לקרוא אותו בצורה שונה, ולכן לא ידוע אילו קוראים נחשבים NFC. תקן או מחק את הקובץ כדי לסמן כאן קורא."
+    },
+    "cp_nfc_state_nfc": {
+      "en": "The PC's NFC reader",
+      "he": "קורא ה-NFC של המחשב"
+    },
+    "cp_nfc_state_not_nfc": {
+      "en": "Not NFC",
+      "he": "לא NFC"
+    },
+    "cp_nfc_state_unmarked": {
+      "en": "Not marked: not used for NFC",
+      "he": "לא מסומן: אינו משמש ל-NFC"
+    },
+    "cp_nfc_state_unknown": {
+      "en": "Unknown: the nfc-readers file cannot be read reliably",
+      "he": "לא ידוע: לא ניתן לקרוא באופן אמין את הקובץ nfc-readers"
+    },
+    "cp_nfc_state_looks_contactless": {
+      "en": "{0} (looks contactless)",
+      "he": "{0} (נראה כקורא ללא מגע)"
+    },
+    "cp_nfc_btn_change": {
+      "en": "Change",
+      "he": "שינוי"
+    },
+    "cp_nfc_offer_hint": {
+      "en": "Windows lists a smart-card reader that looks contactless, judging by its name or the card on it. This is only a guess: you decide.",
+      "he": "Windows מציג קורא כרטיסים חכמים שנראה כקורא ללא מגע, לפי שמו או לפי הכרטיס שעליו. זו רק הערכה: ההחלטה שלך."
+    },
+    "cp_nfc_question": {
+      "en": "Android apps that read contactless cards, such as a transit card, can use the PC's contactless reader as the phone's NFC. Use this reader as the PC's NFC reader?",
+      "he": "יישומי Android שקוראים כרטיסים ללא מגע, כמו כרטיס תחבורה ציבורית, יכולים להשתמש בקורא ללא מגע של המחשב כ-NFC של הטלפון. להשתמש בקורא זה כקורא ה-NFC של המחשב?"
+    },
+    "cp_nfc_detail": {
+      "en": "Choose \"Use as NFC reader\" only for a contactless reader: a USB contactless reader, or the laptop's NFC area that a card is held against. Do not choose it for a contact reader, into which a chip card or ID card is inserted. \"Not NFC\" keeps this reader out of NFC and it is not offered again. Your choice is saved in the nfc-readers file in the Gesher folder and takes effect the next time the device starts.",
+      "he": "בחר \"שימוש כקורא NFC\" רק עבור קורא ללא מגע: קורא USB ללא מגע, או אזור ה-NFC של המחשב הנייד שאליו מצמידים כרטיס. אל תבחר בו עבור קורא מגע, שמכניסים אליו כרטיס עם שבב או תעודה מזהה. \"לא NFC\" משאיר קורא זה מחוץ ל-NFC והוא לא יוצע שוב. הבחירה נשמרת בקובץ nfc-readers בתיקיית גשר וחלה בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_current": {
+      "en": "Now: {0}",
+      "he": "כעת: {0}"
+    },
+    "cp_nfc_use": {
+      "en": "Use as NFC reader",
+      "he": "שימוש כקורא NFC"
+    },
+    "cp_nfc_not_nfc": {
+      "en": "Not NFC",
+      "he": "לא NFC"
+    },
+    "cp_nfc_not_now": {
+      "en": "Not now",
+      "he": "לא עכשיו"
+    },
+    "cp_nfc_saved_nfc": {
+      "en": "{0} is marked as the PC's NFC reader. It takes effect the next time the device starts.",
+      "he": "\u202a{0}\u202c סומן כקורא ה-NFC של המחשב. הסימון חל בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_saved_not_nfc": {
+      "en": "{0} is marked as not NFC. It takes effect the next time the device starts.",
+      "he": "\u202a{0}\u202c סומן כלא NFC. הסימון חל בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_failed": {
+      "en": "The NFC reader marking was not saved: {0}",
+      "he": "סימון קורא ה-NFC לא נשמר: {0}"
+    },
+    "cp_nfc_error_name": {
+      "en": "this reader's name cannot be written exactly in the nfc-readers file: it contains a '|', a control character or a character such as an emoji, or it ends with a space or a tab.",
+      "he": "לא ניתן לכתוב את שם הקורא במדויק בקובץ nfc-readers: הוא מכיל '|', תו בקרה או תו כמו אמוג'י, או שהוא מסתיים ברווח או בטאב."
+    },
+    "cp_nfc_error_unreadable": {
+      "en": "the nfc-readers file in the Gesher folder cannot be read reliably, and parts of Gesher may read it differently. It must be valid UTF-8 text of at most 4096 bytes (a character such as an emoji counts as 6 bytes), without control characters such as tabs, and not a link. Fix or delete the file first.",
+      "he": "לא ניתן לקרוא באופן אמין את הקובץ nfc-readers בתיקיית גשר, וחלקים שונים של גשר עשויים לקרוא אותו בצורה שונה. עליו להיות טקסט UTF-8 תקין של 4096 בתים לכל היותר (תו כמו אמוג'י נספר כ-6 בתים), ללא תווי בקרה כמו טאב, ולא קישור. תקן או מחק את הקובץ תחילה."
+    },
+    "cp_nfc_error_full": {
+      "en": "the nfc-readers file would pass its limit of 16 entries or 4096 bytes (a character such as an emoji counts as 6 bytes). Remove entries you no longer need first.",
+      "he": "הקובץ nfc-readers יחרוג ממגבלת 16 רשומות או 4096 בתים (תו כמו אמוג'י נספר כ-6 בתים). הסר תחילה רשומות שאינן נחוצות."
+    },
+    "cp_nfc_error_others": {
+      "en": "it would also change another reader's marking, because only the first 16 entries in the nfc-readers file count. Remove entries you no longer need first.",
+      "he": "השינוי ישנה גם את הסימון של קורא אחר, כי רק 16 הרשומות הראשונות בקובץ nfc-readers נחשבות. הסר תחילה רשומות שאינן נחוצות."
+    },
+    "cp_nfc_error_verify": {
+      "en": "the nfc-readers file did not read back with the change.",
+      "he": "הקובץ nfc-readers לא נקרא בחזרה עם השינוי."
+    },
     "cp_pc_storage_title": {
       "en": "PC Storage",
       "he": "אחסון במחשב"
@@ -1357,7 +1465,7 @@
     "android_about": {"en": "About Gesher", "he": "מידע על גשר"},
     "android_search": {"en": "Search settings", "he": "חיפוש בהגדרות"},
     "android_apps_summary": {"en": "Installed apps, app settings and permissions", "he": "אפליקציות מותקנות, הגדרות והרשאות"},
-    "android_device_summary": {"en": "Android runtime and device status", "he": "סביבת Android ומצב המכשיר"},
+    "android_device_summary": {"en": "Android runtime, device status and NFC reader", "he": "סביבת Android, מצב המכשיר וקורא NFC"},
     "android_google_summary": {"en": "microG, sign-in and accounts", "he": "microG, התחברות וניהול חשבונות"},
     "android_store_summary": {"en": "Aurora Store and app downloads", "he": "Aurora Store והורדת אפליקציות"},
     "android_camera_summary": {"en": "Camera and media preferences", "he": "העדפות מצלמה ומדיה"},

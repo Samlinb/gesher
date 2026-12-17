@@ -331,10 +331,21 @@ public final class PackageServiceQueriesTest {
                 PackageManager.FEATURE_CAMERA_EXTERNAL,
                 PackageManager.FEATURE_CAMERA_FLASH,
                 PackageManager.FEATURE_USB_HOST,
-                PackageManager.FEATURE_NFC,
+                PackageManager.FEATURE_NFC_HOST_CARD_EMULATION,
                 PackageManager.FEATURE_VERIFIED_BOOT}) {
             require(!service.hasSystemFeature(absent, 0), "Unimplemented feature claimed: " + absent);
         }
+        // NFC: android.hardware.nfc only while a reader the user marked as the PC's NFC
+        // reader is present; CI runners have none
+        // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+        int nfcReaders;
+        try {
+            nfcReaders = com.gesher.server.WindowsNfc.readerCount();
+        } catch (LinkageError e) {
+            nfcReaders = -1;
+        }
+        require(service.hasSystemFeature(PackageManager.FEATURE_NFC, 0) == (nfcReaders > 0),
+                "NFC feature disagrees with the readers counted as NFC (" + nfcReaders + ")");
         // Cameras: FEATURE_CAMERA for one configured as rear, FEATURE_CAMERA_FRONT for the
         // others (a PC's camera faces the user, CONTRIBUTING.md); none without natives.
         // While the Control Center's image setting is on, the selected-image camera

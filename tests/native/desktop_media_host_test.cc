@@ -11,7 +11,7 @@ namespace {
 void Check(bool okay, const char* message) {
   if (!okay) { std::fprintf(stderr, "%s (%lu)\n", message, GetLastError()); std::exit(1); }
 }
-void Refuse(const std::wstring& executable, unsigned kind, unsigned response) {
+void Refuse(const std::wstring& executable, unsigned kind, unsigned info, unsigned response) {
   namespace launch = gesher::binder_launch;
   namespace media = gesher::binder::desktop_media_wire;
   using gesher::binder_peer::OwnedHandle;
@@ -35,7 +35,10 @@ void Refuse(const std::wstring& executable, unsigned kind, unsigned response) {
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.StartupInfo.hStdInput = inherited[0]; startup.StartupInfo.hStdOutput = inherited[1];
   startup.StartupInfo.hStdError = inherited[2]; startup.lpAttributeList = attributes;
-  std::wstring command = L"\"" + executable + L"\" " + std::to_wstring(kind) + L" 1 0 \"\"";
+  // An NFC session names the requesting process (owner); everything else names none.
+  const DWORD owner = kind == 8 && info == 0 ? GetCurrentProcessId() : 0;
+  std::wstring command = L"\"" + executable + L"\" " + std::to_wstring(kind) + L" " +
+      std::to_wstring(info) + L" " + std::to_wstring(owner) + L" \"\"";
   PROCESS_INFORMATION child{};
   const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child);
@@ -59,8 +62,11 @@ void Refuse(const std::wstring& executable, unsigned kind, unsigned response) {
 }
 int wmain(int argc, wchar_t** argv) {
   if (argc != 2) return ERROR_INVALID_PARAMETER;
-  for (unsigned kind = 1; kind <= 3; ++kind)
-    for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], kind, answer);
-  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render");
+  for (unsigned kind : {1u, 2u, 3u})
+    for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], kind, 1, answer);
+  // NFC: the app session (info 0) and the system server's reader count (info 1).
+  for (unsigned info : {0u, 1u})
+    for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 8, info, answer);
+  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc");
   return 0;
 }

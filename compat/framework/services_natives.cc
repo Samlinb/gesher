@@ -570,6 +570,8 @@ static jboolean Zygote_attachCapturePermissionPolicy(JNIEnv* env, jclass, jobjec
     if (method == nullptr) return JNI_FALSE;
     const jobject policy = env->NewGlobalRef(predicate);
     if (policy == nullptr) return JNI_FALSE;
+    const char* stage = nullptr;
+    DWORD error = ERROR_SUCCESS;
     const bool started = gesher::zygote::RegisterProtectedCapturePolicy(
         [vm, policy, method](const gesher::capture_policy::Request& request) {
             JNIEnv* thread = nullptr;
@@ -587,7 +589,15 @@ static jboolean Zygote_attachCapturePermissionPolicy(JNIEnv* env, jclass, jobjec
             if (failed) thread->ExceptionClear();
             vm->DetachCurrentThread();
             return allowed && !failed;
-        });
+        }, &stage, &error);
+    // The camera, microphone and NFC sessions of a protected app all depend on
+    // this channel: say which step failed (no handle values or peer data).
+    if (started) {
+        ALOGI("capture-policy: the protected capture permission channel is attached");
+    } else {
+        ALOGW("capture-policy: attaching the protected capture permission channel failed at %s: %lu",
+              stage != nullptr ? stage : "unknown", static_cast<unsigned long>(error));
+    }
     if (!started) env->DeleteGlobalRef(policy);
     return started ? JNI_TRUE : JNI_FALSE;
 }

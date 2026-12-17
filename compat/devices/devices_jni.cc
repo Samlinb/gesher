@@ -10,6 +10,8 @@
 //   CameraMetadataNative (camera_metadata_jni.cc); ImageReader, SurfaceUtils
 //   and com.gesher.server.CameraFrames (camera_frames.cc).
 // - com.gesher.server.WindowsCaptions: Windows' caption style (caption_jni.cc).
+// - com.gesher.server.WindowsNfc: NFC reader mode over the PC's contactless
+//   PC/SC reader (nfc/nfc_jni.cc).
 // - com.gesher.server.WindowsShare: Windows' Share UI for the chooser
 //   (share_jni.cc over share_win.cc).
 
@@ -266,6 +268,7 @@ int register_gesher_speech(JNIEnv* env);  // speech_jni.cc
 int register_gesher_captions(JNIEnv* env);  // caption_jni.cc
 int register_gesher_speech_recognition(JNIEnv* env);  // speech_recognition_jni.cc
 int register_gesher_hello(JNIEnv* env);  // hello_jni.cc
+int register_gesher_nfc(JNIEnv* env);  // nfc/nfc_jni.cc
 int register_gesher_share(JNIEnv* env);  // share_jni.cc
 
 int register_gesher_devices(JNIEnv* env) {
@@ -279,6 +282,7 @@ int register_gesher_devices(JNIEnv* env) {
   register_gesher_captions(env);
   register_gesher_speech_recognition(env);
   register_gesher_hello(env);
+  register_gesher_nfc(env);
   register_gesher_share(env);
   RegisterGesherNatives(env, "com/gesher/server/WindowsCamera", gWindowsCameraMethods,
                         NELEM(gWindowsCameraMethods));

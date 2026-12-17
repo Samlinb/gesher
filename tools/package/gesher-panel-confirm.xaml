@@ -64,6 +64,8 @@
             <WrapPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button Name="BtnCancel" IsCancel="True" MinWidth="96"/>
                 <Border Width="10"/>
+                <Button Name="BtnAlternative" MinWidth="96" Visibility="Collapsed"/>
+                <Border Name="AlternativeSpacing" Width="10" Visibility="Collapsed"/>
                 <Button Name="BtnConfirm" Style="{DynamicResource PanelConfirmStyle}" IsDefault="True" MinWidth="96"/>
             </WrapPanel>
         </Grid>

@@ -65,13 +65,27 @@ target_compile_definitions(binderd PRIVATE GESHER_AUDIO_RENDER_BROKER=1)
 add_executable(gesher-media-host
   ${CMAKE_SOURCE_DIR}/compat/binder/desktop_media_host.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/brokered_camera.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc)
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc
+  # NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md): the
+  # desktop user's PC/SC reader, for the session binderd relays.
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
 target_include_directories(gesher-media-host PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices ${_media}/audio)
 target_compile_definitions(gesher-media-host PRIVATE GESHER_CAMERA_BROKER_HOST=1)
 target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode)
 target_link_options(gesher-media-host PRIVATE -municode)
-target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid)
+target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard)
+
+# The private system server's capture-policy channel: binderd's pipe offered to
+# one process (compat/binder/capture_policy_channel.h), with an AppContainer part.
+add_executable(capture_policy_channel_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/capture_policy_channel_test.cc)
+target_compile_options(capture_policy_channel_test PRIVATE -Wall -Wextra -Werror -municode)
+target_link_options(capture_policy_channel_test PRIVATE -municode)
+target_link_libraries(capture_policy_channel_test PRIVATE advapi32)
 
 add_executable(desktop_media_host_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_media_host_test.cc)

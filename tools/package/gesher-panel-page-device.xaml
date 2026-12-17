@@ -15,5 +15,14 @@
             </Border>
             <Button Name="BtnToggleDevice" Style="{StaticResource AndroidCommandRow}" Content="{DynamicResource Text_cp_btn_start}"/>
         </StackPanel>
+        <!-- The PC's NFC reader: the user's markings (gesher-panel-nfc.ps1; docs/devices.md). -->
+        <Border Name="NfcReadersCard" Background="{StaticResource SurfaceContainerLowBrush}" CornerRadius="24" Padding="14" Margin="0,16,0,0">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource Text_cp_nfc_title}" FontSize="16" FontWeight="Bold" Foreground="{StaticResource OnSurfaceBrush}"/>
+                <TextBlock Text="{DynamicResource Text_cp_nfc_section_note}" FontSize="13" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                <TextBlock Name="NfcReadersNote" FontSize="13" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,9,0,0" Visibility="Collapsed"/>
+                <StackPanel Name="NfcReadersList"/>
+            </StackPanel>
+        </Border>
     </StackPanel>
 </Border>

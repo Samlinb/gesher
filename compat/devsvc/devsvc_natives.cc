@@ -4,11 +4,16 @@
 // is devsvc_win32.cc and devsvc_toast.c.
 
 #include <jni.h>
+#include <log/log.h>
 #include <nativehelper/JNIHelp.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <chrono>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
 #include <gesher/revocable_file.h>
 #include <gesher/egl_angle.h>
@@ -259,7 +264,31 @@ jint WindowsHost_clipboardSequence(JNIEnv*, jclass) {
 jlongArray WindowsHost_foregroundProcess(JNIEnv* env, jclass) {
   uint32_t pid = 0;
   uint64_t created = 0;
-  if (!dev::ForegroundProcess(&pid, &created)) return nullptr;
+  const char* stage = nullptr;
+  unsigned long error = 0;
+  if (!dev::ForegroundProcess(&pid, &created, &stage, &error)) {
+    // Why the foreground owner is unknown (clipboard reads, BiometricPrompt and
+    // NFC depend on it): once per step a minute, no window or process names.
+    static std::mutex lock;
+    static std::map<std::string, uint64_t> logged;
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+    bool log = false;
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      uint64_t& last = logged[stage != nullptr ? stage : "unknown"];
+      if (last == 0 || now - last >= 60000) {
+        last = now;
+        log = true;
+      }
+    }
+    if (log) {
+      ALOGW("devsvc: the foreground process is unknown at %s: %lu",
+            stage != nullptr ? stage : "unknown", error);
+    }
+    return nullptr;
+  }
   jlongArray result = env->NewLongArray(2);
   if (result != nullptr) {
     jlong values[] = {static_cast<jlong>(pid), static_cast<jlong>(created)};

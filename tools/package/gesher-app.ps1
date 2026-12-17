@@ -378,6 +378,10 @@ function Invoke-Dalvikvm {
 $previousMicrogSpoof = $env:GESHER_MICROG_SPOOF
 $previousRearCamera = $env:GESHER_CAMERA_REAR_ID
 $rearCameraFile = if ($root) { Join-Path $root 'camera-rear' } else { $null }
+# The user's NFC reader markings (docs/decisions/0099-nfc-reader-mode-over-pcsc.md):
+# "+NAME" / "-NAME" lines, passed as one value with '|' between entries.
+$previousNfcReaders = $env:GESHER_NFC_READERS
+$nfcReadersFile = if ($root) { Join-Path $root 'nfc-readers' } else { $null }
 # The Windows environment is Unicode, but the VM's narrow CRT environment is not.
 # Pass the caller-owned diagnostic path through wide argv instead, after the main
 # class so it is not inherited with the device's VM options.
@@ -389,6 +393,13 @@ try {
   if ($enableMicrogForProfile) { $env:GESHER_MICROG_SPOOF = '1' }
   if (-not $previousRearCamera -and $rearCameraFile) {
     try { $env:GESHER_CAMERA_REAR_ID = ([IO.File]::ReadAllText($rearCameraFile)).Trim() }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
+  }
+  if (-not $previousNfcReaders -and $nfcReadersFile) {
+    try {
+      $markings = ([IO.File]::ReadAllText($nfcReadersFile)) -replace "`r", '' -replace "`n", '|'
+      if ($markings.Length -le 4096 -and $markings.Trim('|', ' ')) { $env:GESHER_NFC_READERS = $markings }
+    }
     catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
   }
   if ($command -eq 'cameras') {
@@ -473,6 +484,8 @@ try {
   $env:GESHER_MICROG_SPOOF = $previousMicrogSpoof
   if ($null -eq $previousRearCamera) { Remove-Item Env:GESHER_CAMERA_REAR_ID -ErrorAction SilentlyContinue }
   else { $env:GESHER_CAMERA_REAR_ID = $previousRearCamera }
+  if ($null -eq $previousNfcReaders) { Remove-Item Env:GESHER_NFC_READERS -ErrorAction SilentlyContinue }
+  else { $env:GESHER_NFC_READERS = $previousNfcReaders }
   if ($null -eq $previousLaunchError) { Remove-Item Env:GESHER_LAUNCH_ERROR_FILE -ErrorAction SilentlyContinue }
   else { $env:GESHER_LAUNCH_ERROR_FILE = $previousLaunchError }
 }

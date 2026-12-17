@@ -8,7 +8,11 @@
 namespace gesher::capture_policy {
 
 enum class Kind : uint32_t {
-  kMicrophone = 1, kCameraStart, kCameraCheck, kCameraFinish, kCameraReset
+  kMicrophone = 1, kCameraStart, kCameraCheck, kCameraFinish, kCameraReset,
+  // NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md): start,
+  // the periodic check while a session lasts, and its end. kCameraReset (sent
+  // when the policy channel closes) ends NFC sessions too.
+  kNfcStart, kNfcCheck, kNfcFinish
 };
 
 struct Attribution {

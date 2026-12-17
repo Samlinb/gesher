@@ -184,6 +184,7 @@ Not reported:
 | `android.hardware.location`, `.location.network` | always | LocationManagerService, Windows location (legacy IP fallback only outside the protected runtime) |
 | `android.hardware.location.gps` | Windows has a GNSS receiver (`WindowsLocation.hasGnssReceiver`) | the gps provider gets its fixes |
 | `android.hardware.bluetooth`, `.bluetooth_le` | Windows radio / LE support | docs/bluetooth.md |
+| `android.hardware.nfc` | a PC/SC reader the user marked as the PC's contactless reader (a "+NAME" line in the `nfc-readers` file, docs/devices.md) is present when the system server starts; the marking is the user's explicit approval, so no reader name counts a reader, an unmarked reader is not counted whatever card lies on it, and a contact-only reader must not be marked ([ADR 0099](decisions/0099-nfc-reader-mode-over-pcsc.md), CONTRIBUTING.md) | NfcAdapter reader mode and foreground dispatch with `IsoDep` over PC/SC (docs/devices.md, "NFC reader mode"); no card emulation, Beam or other tag technologies |
 | `android.hardware.camera.any` | a Windows camera, or the selected-image camera while the Control Center's "Allow choosing an image from the PC instead of taking a photo" setting is on at the device's start (CONTRIBUTING.md, PR #487) | CameraService (docs/devices.md) |
 | `android.hardware.camera` | a camera explicitly configured as rear-mounted (`GESHER_CAMERA_REAR_ID`), or the selected-image camera ("Gesher Image Picker", a rear camera without autofocus) while that setting is on | as above; Camera2 and the legacy API report it `LENS_FACING_BACK` |
 | `android.hardware.camera.front` | a camera not configured as rear: a PC's camera faces the user (maintainer-approved desktop default, CONTRIBUTING.md) | as above; Camera2 and the legacy API report it `LENS_FACING_FRONT` (`CAMERA_FACING_FRONT`) |
@@ -225,7 +226,7 @@ promises. Absent (c): nothing implements it.
 | `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; a TPM-backed KeyMint would be needed |
 | `android.hardware.fingerprint`, `.biometrics.face`, `.biometrics.iris` | c | BiometricPrompt over Windows Hello |
 | `android.hardware.usb.host`, `.usb.accessory` | c | UsbService has no host or device manager (docs/devices.md) |
-| `android.hardware.nfc*`, `.se.omapi.*` | c | no NFC service; Windows proximity / smart-card APIs could back parts |
+| `android.hardware.nfc.hce`, `.nfc.hcef`, `.nfc.uicc`, `.nfc.ese`, `.nfc.beam`, `.se.omapi.*` | c | reader mode is the only NFC operation (ADR 0099): no host or off-host card emulation, no Beam, no secure element; `android.hardware.nfc` itself is under "Reported" |
 | `android.hardware.consumerir`, `.uwb`, `.thread_network`, `.bluetooth_le.channel_sounding` | c | no service |
 | `android.hardware.gamepad` | c | no game controller input (XInput / GameInput to `SOURCE_GAMEPAD`) |
 | `android.hardware.faketouch.multitouch.*` | c | precision touchpad contacts are not delivered as separate pointers |
@@ -253,7 +254,9 @@ promises. Absent (c): nothing implements it.
   declared one; a known version kept). Where the boot probe ran, it must have
   answered within its bound (fields `sGlProbeTimedOut`, `sGlProbeMillis`). The helpers claim
   nothing for unknown or absent hardware, and the unimplemented features above
-  are absent.
+  are absent. `android.hardware.nfc` must match the readers `WindowsNfc` counts as NFC in
+  the same process (none on CI runners); `NfcReaderModeContractTest` checks that
+  `addNfcFeatures` adds it only for a counted reader and never a card-emulation feature.
 - `tests/native/egl_gles_version_test.cc` (in `tools/test_hwui_renderer_policy.py`):
   the probe (hardware ES 3.0 → 0x30000; capped WARP → 0x20000; a software or
   unidentified display offering ES 3.0 refused), the processes of a boot that

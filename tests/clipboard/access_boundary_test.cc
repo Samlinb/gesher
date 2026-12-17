@@ -39,11 +39,14 @@ void reset() {
 }
 void focus(bool expected, const char* what) {
   uint32_t pid = 99; uint64_t born = 99;
-  check(gesher::devsvc::ForegroundProcess(&pid, &born) == expected, what);
+  const char* stage = nullptr; unsigned long error = 0;
+  check(gesher::devsvc::ForegroundProcess(&pid, &born, &stage, &error) == expected, what);
   check(expected ? pid == owner_pid && born == creation : pid == 0 && born == 0, "Unknown focus never returns a stale owner");
+  check(expected ? stage == nullptr : stage != nullptr && *stage != '\0', "A failed foreground query names its step");
   check(open_handles == 0, "Foreground query closes the process handle");
 }
 }
+DWORD GetLastError() { return ERROR_ACCESS_DENIED; }
 HWND GetForegroundWindow() { return foreground_calls++ == 0 ? foreground : second_foreground; }
 DWORD GetWindowThreadProcessId(HWND window, DWORD* pid) {
   check(window == foreground, "Only the observed window is queried");

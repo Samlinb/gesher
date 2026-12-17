@@ -10,6 +10,8 @@ enum class Kind : uint32_t {
   kCamera = 1, kCapture = 2, kRender = 3, kNetworkEndpoint = 4,
   kFilesystem = 5, kRedeemFilesystemHandle = 6,
   kInspectFileSeals = 7,
+  // NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+  kNfc = 8,
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion;
@@ -28,7 +30,8 @@ struct Reply {
   uint32_t magic = kMagic, version = kVersion, status = 0, reserved = 0;
   uint64_t process_handle = 0;
 };
-enum class Check : uint32_t { kLive = 1, kMicrophone, kCameraStart, kCameraCheck, kCameraFinish, kSessionVolume };
+enum class Check : uint32_t { kLive = 1, kMicrophone, kCameraStart, kCameraCheck, kCameraFinish, kSessionVolume,
+  kNfcStart, kNfcCheck, kNfcFinish };
 struct Policy {
   uint32_t magic = kMagic;
   Check check{};

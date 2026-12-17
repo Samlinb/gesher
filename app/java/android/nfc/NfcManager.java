@@ -6,10 +6,16 @@ package android.nfc;
 
 import android.content.Context;
 
+/** {@code Context.NFC_SERVICE}: the device's {@link NfcAdapter}, null without NFC. */
 public final class NfcManager {
-    public NfcManager(Context context) {}
+    private final Context mContext;
+
+    public NfcManager(Context context) {
+        mContext = context;
+    }
 
     public NfcAdapter getDefaultAdapter() {
-        return NfcAdapter.getDefaultAdapter();
+        return mContext == null ? NfcAdapter.getDefaultAdapter()
+                : NfcAdapter.getDefaultAdapter(mContext);
     }
 }

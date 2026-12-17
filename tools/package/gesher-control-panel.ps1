@@ -349,6 +349,8 @@ $settingsSearch.Add_TextChanged({ Update-AndroidSettingsSearch })
 
 # Notification, battery percentage and Bluetooth settings.
 . (Join-Path $here 'gesher-panel-device-settings.ps1')
+# Settings > Device > NFC reader: the user's reader markings and the offer to mark one.
+. (Join-Path $here 'gesher-panel-nfc.ps1')
 
 $window.Add_PreviewKeyDown({
     param($sender,$e)

@@ -131,7 +131,7 @@ $actionBody = [scriptblock]::Create(($statements[$actionStart..($statements.Coun
     ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine)
 foreach ($CloseOnly in $true, $false) {
     foreach ($modalResult in $true, $false) {
-        $CancelIsDefault = $false
+        $CancelIsDefault = $false; $AlternativeText = $null
         $btnConfirm = [pscustomobject]@{ Visibility = 'Visible'; IsEnabled = $true; IsDefault = $true; Handler = $null }
         $btnConfirm | Add-Member ScriptMethod Add_Click { param($handler) $this.Handler = $handler }
         $btnCancel = [pscustomobject]@{ IsDefault = $false; FocusCount = 0 }

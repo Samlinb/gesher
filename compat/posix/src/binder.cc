@@ -50,6 +50,7 @@
 #include "internal.h"
 #include "native_fence_internal.h"
 #include "../../binder/loopback_relay.h"
+#include "../../binder/capture_policy_channel.h"
 #include "record_lock_descriptors.h"
 
 namespace gesher {
@@ -995,8 +996,8 @@ HANDLE binder_endpoint::OpenAudioRender(const std::u16string& label) {
   return connected;
 }
 
-static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
-  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
+// One request on a fresh record connection; the caller decides who may ask.
+static HANDLE ConnectRecordRequest(uint32_t op, bool info_only) {
   const std::wstring name = RecordPipeName();
   if (name.empty()) return INVALID_HANDLE_VALUE;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1012,19 +1013,60 @@ static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
   return connected;
 }
 
-bool binder_endpoint::AttachCapturePolicy(HANDLE source_pipe) {
-  if (!usb_storage::ProtectedRuntimeIsSystemServer() || !ProtectedBinderEndpoint() ||
-      !source_pipe || source_pipe == INVALID_HANDLE_VALUE || GetFileType(source_pipe) != FILE_TYPE_PIPE) return false;
-  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
+  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(op, info_only);
+}
+
+bool binder_endpoint::OpenCapturePolicy(HANDLE* server, const char** stage, DWORD* error) {
+  // Diagnostics only: the failed step and its Windows error (binderd's status
+  // for "broker-refused" and "broker-commit"); nothing about the pipe's peer.
+  const auto fail = [&](const char* step, DWORD code) {
+    if (stage) *stage = step;
+    if (error) *error = code;
+    return false;
+  };
+  if (!server) return fail("no-output", ERROR_INVALID_PARAMETER);
+  *server = nullptr;
+  if (!usb_storage::ProtectedRuntimeIsSystemServer()) return fail("not-private-system-server", ERROR_ACCESS_DENIED);
+  if (!ProtectedBinderEndpoint()) return fail("no-protected-endpoint", ERROR_NOT_FOUND);
+  const std::wstring name = RecordPipeName(); if (name.empty()) return fail("no-record-pipe", ERROR_NOT_FOUND);
   RecordPipe pipe{ConnectPipe(name)};
+  if (pipe.handle == INVALID_HANDLE_VALUE) return fail("connect-broker", GetLastError());
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
-  Message request; request.Put<uint32_t>(wire::kAttachCapturePolicy); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
-  request.Put<uint64_t>(reinterpret_cast<uintptr_t>(source_pipe));
-  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
-  const auto deadline = GetTickCount64() + 5000; uint32_t reply[2]{};
-  return binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
-      binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline) && reply[0] == 4 && reply[1] == ERROR_SUCCESS && Current().VerifyPipe(pipe.handle);
+  if (!SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return fail("broker-nowait", GetLastError());
+  const ULONGLONG deadline = GetTickCount64() + 5000;
+  struct Request { uint32_t length, op, magic, version; } request{12, wire::kOpenCapturePolicy, wire::kMagic, wire::kVersion};
+  static_assert(sizeof(Request) == 16);
+  struct Header { uint32_t length; int32_t status; } offer{};
+  if (!binder_bootstrap::Transfer(pipe.handle, &request, sizeof(request), true, deadline))
+    return fail("send-request", GetLastError());
+  // No reply: binderd did not route the request (not the system-server role, or
+  // an older broker without this operation) or closed it.
+  if (!binder_bootstrap::Transfer(pipe.handle, &offer, sizeof(offer), false, deadline))
+    return fail("receive-offer", GetLastError());
+  if (offer.status != 0) {
+    return offer.length == sizeof(offer.status) ? fail("broker-refused", static_cast<DWORD>(offer.status))
+                                                : fail("malformed-offer", ERROR_INVALID_DATA);
+  }
+  uint64_t offered = 0;
+  if (offer.length != sizeof(offer.status) + sizeof(offered) ||
+      !binder_bootstrap::Transfer(pipe.handle, &offered, sizeof(offered), false, deadline))
+    return fail("malformed-offer", ERROR_INVALID_DATA);
+  if (!offered || offered > UINTPTR_MAX || !Current().VerifyPipe(pipe.handle))
+    return fail("verify-broker", ERROR_ACCESS_DENIED);
+  // Not acknowledged, the broker takes the handle back: leave it untouched.
+  const HANDLE candidate = binder_bootstrap::DecodeHandle(offered);
+  if (!capture_policy_channel::IsServerEnd(candidate)) return fail("not-server-end", ERROR_INVALID_HANDLE);
+  uint32_t acknowledge[] = {sizeof(uint32_t), 1};
+  Header commit{};
+  if (!binder_bootstrap::Transfer(pipe.handle, acknowledge, sizeof(acknowledge), true, deadline) ||
+      !binder_bootstrap::Transfer(pipe.handle, &commit, sizeof(commit), false, deadline))
+    return fail("receive-commit", GetLastError());
+  if (commit.length != sizeof(commit.status) || commit.status != 0)
+    return fail("broker-commit", commit.status != 0 ? static_cast<DWORD>(commit.status) : ERROR_INVALID_DATA);
+  *server = candidate;
+  return true;
 }
 
 HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
@@ -1033,6 +1075,28 @@ HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
 
 HANDLE binder_endpoint::OpenCamera(bool info_only) {
   return OpenRecordDevice(wire::kCamera, info_only);
+}
+
+bool binder_endpoint::UsesBrokeredNfcSessions() {
+  // A developer device's guests carry a Startup record (IsGuest); installed
+  // private applications have the authority's sealed bootstrap instead, which
+  // IsGuest() does not see. Neither may use the Smart Card service itself.
+  return Current().IsGuest() || IsInstalledApplication();
+}
+
+HANDLE binder_endpoint::OpenNfc() {
+  if (!UsesBrokeredNfcSessions()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kNfc, false);
+}
+
+bool binder_endpoint::UsesBrokeredNfcReaders() {
+  return usb_storage::ProtectedRuntimeIsSystemServer() && ProtectedBinderEndpoint() != nullptr;
+}
+
+HANDLE binder_endpoint::OpenNfcReaderQuery() {
+  if (!UsesBrokeredNfcReaders()) return INVALID_HANDLE_VALUE;
+  // kNfc with the info flag: the reader count, not a session.
+  return ConnectRecordRequest(wire::kNfc, true);
 }
 
 HANDLE binder_endpoint::OpenDropWorker() {

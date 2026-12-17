@@ -61,3 +61,6 @@ try {
         Remove-Item -LiteralPath $resolvedTemp -Recurse -Force
     }
 }
+
+# The Settings > Device NFC reader markings, the other real-hardware choice the panel saves.
+& (Join-Path $PSScriptRoot 'NfcReaderMarkingChecks.ps1') -PanelPath $PanelPath

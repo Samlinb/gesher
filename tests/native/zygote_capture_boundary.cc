@@ -7,7 +7,7 @@
 #include <cstdlib>
 
 namespace gesher::binder_endpoint {
-bool AttachCapturePolicy(HANDLE) {
+bool OpenCapturePolicy(HANDLE*, const char**, DWORD*) {
   std::fputs("FAIL: standalone fixture entered protected capture-policy admission\n", stderr);
   std::abort();
 }

@@ -56,6 +56,10 @@ public final class Zygote {
         int CAMERA_CHECK = 3;
         int CAMERA_FINISH = 4;
         int CAMERA_RESET = 5;
+        // NFC reader mode (ProtectedNfcPolicy); capture_policy.h's kNfc* kinds.
+        int NFC_START = 6;
+        int NFC_CHECK = 7;
+        int NFC_FINISH = 8;
         boolean allowed(int uid, int kind, long installationHigh, long installationLow, long session,
                 String attributionTag);
     }

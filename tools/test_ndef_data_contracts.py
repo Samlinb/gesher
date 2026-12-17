@@ -52,7 +52,7 @@ def main() -> None:
                        check=True)
         sources = []
         for name in ('NdefMessage', 'NdefRecord', 'FormatException', 'NfcAdapter', 'NfcEvent',
-                     'Tag', 'cardemulation/CardEmulation'):
+                     'Tag', 'NfcHost', 'tech/TagTechnology', 'cardemulation/CardEmulation'):
             relative = 'app/java/android/nfc/' + name + '.java'
             source = ROOT / relative
             if args.source_ref and name in ('NdefMessage', 'NdefRecord'):
@@ -61,6 +61,8 @@ def main() -> None:
                 source = work / (name + '.java')
                 source.write_bytes(old.stdout)
             sources.append(str(source))
+        # NfcAdapter's production reader-mode backend (natives absent on the host).
+        sources.append(str(ROOT / 'app/java/com/gesher/server/WindowsNfc.java'))
         subprocess.run([javac, '-J-XX:-UsePerfData', '-encoding', 'UTF-8',
                         '-cp', classpath, '-d', str(classes), *sources], check=True)
         subprocess.run([java, '-XX:-UsePerfData', '-XX:+UnlockDiagnosticVMOptions',

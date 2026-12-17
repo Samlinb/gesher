@@ -29,6 +29,10 @@ namespace {
 
 constexpr wchar_t kMicrogEnv[] = L"GESHER_MICROG_SPOOF";
 constexpr wchar_t kCameraRearEnv[] = L"GESHER_CAMERA_REAR_ID";
+// The user's NFC reader markings, from the nfc-readers file in the desktop
+// Gesher directory, which the user writes by hand
+// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md, compat/devices/nfc/nfc_session.h).
+constexpr wchar_t kNfcReadersEnv[] = L"GESHER_NFC_READERS";
 constexpr wchar_t kLaunchErrorEnv[] = L"GESHER_LAUNCH_ERROR_FILE";
 constexpr wchar_t kProfileEnv[] = L"GESHER_PROFILE";
 constexpr wchar_t kPortableEnv[] = L"GESHER_PORTABLE";
@@ -1043,6 +1047,19 @@ int wmain(int argc, wchar_t* argv[]) {
       if (raw_cam.compare(0, 3, "\xEF\xBB\xBF") == 0) raw_cam.erase(0, 3);
       std::wstring cam = Trim(Utf8ToWide(raw_cam));
       if (!cam.empty()) SetEnvironmentVariableW(kCameraRearEnv, cam.c_str());
+    }
+  }
+  // "+NAME" / "-NAME" lines; one environment value with '|' between entries.
+  if (Env(kNfcReadersEnv).empty()) {
+    std::string raw_nfc;
+    if (ReadTextFile(JoinPath(root, L"nfc-readers"), 4096, &raw_nfc)) {
+      if (raw_nfc.compare(0, 3, "\xEF\xBB\xBF") == 0) raw_nfc.erase(0, 3);
+      std::wstring markings;
+      for (wchar_t c : Utf8ToWide(raw_nfc)) {
+        if (c == L'\r') continue;
+        markings.push_back(c == L'\n' ? L'|' : c);
+      }
+      if (!Trim(markings).empty()) SetEnvironmentVariableW(kNfcReadersEnv, markings.c_str());
     }
   }
 

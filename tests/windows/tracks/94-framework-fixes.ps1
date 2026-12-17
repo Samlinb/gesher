@@ -724,6 +724,7 @@ foreach ($fixture in @(
   @('AppLinksContractTest', 'verified App Links resolution, user choices, signer change and uninstall revocation'),
   @('GmsSetupContractTest', 'GMS foreground idle accounting and reserved account visibility policy'),
   @('NdefDataContractTest', 'NDEF bytes, helpers, malformed input and native Parcel round trips'),
+  @('NfcReaderModeContractTest', 'NFC reader mode: permission, resumed-only polling, IsoDep transceive and lost tags over a test backend'),
   @('PowerWakeLockCallbackTest', 'wake lock listener callbacks, real held state and token lifetime'),
   @('PackageManifestFlagsTest', 'complete parsed manifest flags preserve installed application state'),
   @('AppStorageContextTest', 'distinct CE/DE contexts, files, preferences, databases and data migration'),

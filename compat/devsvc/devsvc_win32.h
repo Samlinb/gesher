@@ -54,7 +54,9 @@ bool SetClipboard(const std::u16string& text, const std::u16string& html,
 // GetClipboardSequenceNumber.
 uint32_t ClipboardSequence();
 // Stable foreground process identity (native creation FILETIME), false if unknown.
-bool ForegroundProcess(uint32_t* pid, uint64_t* created);
+// On failure `stage` names the step and `error` its Windows error, for diagnostics.
+bool ForegroundProcess(uint32_t* pid, uint64_t* created, const char** stage = nullptr,
+                       unsigned long* error = nullptr);
 // The server's Windows session: 0 unlocked, 1 locked, -1 unknown. Windows 10+.
 int SessionLockState();
 // True only after Windows reports this session locked, never just request submission.

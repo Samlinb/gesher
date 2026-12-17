@@ -141,3 +141,4 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 | 0098 † | App Widgets, with Gesher Widgets as the desktop's widget host | accepted | [0098-app-widgets-gesher-widgets-host.md](0098-app-widgets-gesher-widgets-host.md) |
 | 0098 † | The ART symbol layer: libart.so for ART-hooking frameworks | accepted | [0098-art-symbol-layer.md](0098-art-symbol-layer.md) |
 | 0098 † | Battery optimization exemptions, decided in the Control Center | proposed | [0098-battery-optimization-exemption.md](0098-battery-optimization-exemption.md) |
+| 0099 | NFC reader mode over the PC's contactless smart-card reader (PC/SC) | proposed | [0099-nfc-reader-mode-over-pcsc.md](0099-nfc-reader-mode-over-pcsc.md) |

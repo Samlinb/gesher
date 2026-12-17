@@ -135,12 +135,20 @@ public final class Services {
         sLast = created;
         if (SystemServer.isProtectedDevice()) {
             ProtectedCameraPolicy camera = new ProtectedCameraPolicy(pm);
-            if (!Zygote.nativeAttachCapturePermissionPolicy((uid, kind, high, low, session, tag) ->
-                    kind == Zygote.CapturePolicy.MICROPHONE
-                        ? pm.checkUidPermission(android.Manifest.permission.RECORD_AUDIO, uid)
-                            == android.content.pm.PackageManager.PERMISSION_GRANTED
-                        : camera.installed(uid, kind, high, low, session, tag, am))) {
+            ProtectedNfcPolicy nfc = new ProtectedNfcPolicy(pm, atm);
+            if (!Zygote.nativeAttachCapturePermissionPolicy((uid, kind, high, low, session, tag) -> {
+                if (kind == Zygote.CapturePolicy.MICROPHONE) {
+                    return pm.checkUidPermission(android.Manifest.permission.RECORD_AUDIO, uid)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                }
+                if (ProtectedNfcPolicy.handles(kind)) return nfc.allowed(uid, kind, high, low, session);
+                if (kind == Zygote.CapturePolicy.CAMERA_RESET) nfc.reset();
+                return camera.installed(uid, kind, high, low, session, tag, am);
+            })) {
                 SystemServer.log("The protected capture permission channel is unavailable");
+                // Also in logcat: without it camera, microphone and NFC sessions are refused.
+                android.util.Log.w("CapturePolicy",
+                        "The protected capture permission channel is unavailable");
             }
         }
         services.put("uri_grants", StandIn.of(android.app.IUriGrantsManager.class,

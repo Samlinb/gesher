@@ -13,6 +13,8 @@ struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
 constexpr BOOL FALSE = 0;
 constexpr DWORD PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, SYNCHRONIZE = 0x100000;
 constexpr DWORD WAIT_TIMEOUT = 258, WAIT_OBJECT_0 = 0, WAIT_FAILED = 0xffffffff;
+constexpr DWORD ERROR_ACCESS_DENIED = 5, ERROR_INVALID_DATA = 13;
+DWORD GetLastError();
 HWND GetForegroundWindow();
 DWORD GetWindowThreadProcessId(HWND, DWORD*);
 HANDLE OpenProcess(DWORD, BOOL, DWORD);

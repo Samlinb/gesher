@@ -184,6 +184,22 @@ enum Op : uint32_t {
   kRawDns = 38,
   // Exact directory prefix of the installed data root, metadata reply only.
   kDataAncestor = 39,
+  // NFC over the desktop user's PC/SC reader
+  // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The payload is
+  // {version, info}. info 0, applications only: one reader-mode session, then
+  // brokered_nfc.h's protocol; the broker asks the capture policy
+  // (android.permission.NFC, foreground). info 1, the private system server
+  // only: how many readers the user's markings count as NFC (a bounded count).
+  kNfc = 40,
+  // Private SystemServer only (capture_policy_channel.h). Its AppContainer may
+  // not create a named pipe, so the broker creates the private duplex pipe,
+  // keeps the end it writes to, and duplicates the overlapped server end into
+  // that exact authenticated process.
+  // -> {magic, version}; <- {status:i32[, handle:u64]}; the caller acknowledges
+  // {4, 1}; <- {status:i32} commit. An unacknowledged handle is closed in the
+  // caller. kAttachCapturePolicy (34) stays for a system server that creates
+  // its pipe itself.
+  kOpenCapturePolicy = 41,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,

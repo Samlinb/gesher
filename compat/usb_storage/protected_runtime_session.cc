@@ -3090,6 +3090,37 @@ DWORD Session::OpenControlPanel() try {
   return status;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
+// The user's NFC reader markings ("+NAME"/"-NAME" lines; nfc_session.h) from
+// the desktop resources snapshot the private system server reads for
+// android.hardware.nfc, joined with '|' into the NFC host's one argument
+// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). No snapshot, no file or
+// anything unreadable: no markings, so no reader counts as NFC.
+static std::wstring NfcReaderMarkings(const std::wstring& directory) {
+  constexpr DWORD kMaxBytes = 4096;  // nfc_session.h's kMaxMarkingsText
+  if (directory.empty()) return {};
+  const HANDLE file = CreateFileW((directory + L"\\nfc-readers").c_str(), GENERIC_READ,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  std::string bytes(kMaxBytes + 1, '\0');
+  DWORD read = 0;
+  const BOOL ok = GetFileType(file) == FILE_TYPE_DISK &&
+      ReadFile(file, bytes.data(), kMaxBytes + 1, &read, nullptr);
+  CloseHandle(file);
+  if (!ok || read == 0 || read > kMaxBytes) return {};
+  const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(read), nullptr, 0);
+  if (chars <= 0) return {};
+  std::wstring text(static_cast<size_t>(chars), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(read), text.data(), chars);
+  std::wstring label;
+  for (wchar_t ch : text) {
+    if (ch == L'\r' || ch == 0xFEFF) continue;
+    if (ch == L'\n') ch = L'|';
+    if (ch < 32 || ch == 127) return {};
+    label.push_back(ch);
+  }
+  return label;
+}
+
 DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& request, HANDLE broker, HANDLE* process) try {
   namespace media = binder::desktop_media_wire;
   if (request.kind == media::Kind::kRedeemFilesystemHandle) {
@@ -3135,10 +3166,20 @@ DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& req
   }
   if (!process || *process || request.info_only > 1 || request.label_chars > request.label.size() ||
       (request.kind != media::Kind::kCamera && request.kind != media::Kind::kCapture && request.kind != media::Kind::kRender &&
-       request.kind != media::Kind::kFilesystem) ||
+       request.kind != media::Kind::kFilesystem && request.kind != media::Kind::kNfc) ||
       !request.data_handle || !request.policy_handle)
     return ERROR_INVALID_PARAMETER;
   std::wstring label;
+  if (request.kind == media::Kind::kNfc) {
+    // The NFC host serves only the user's marked readers; the broker names
+    // none, and no volume controls apply. info_only is the system server's
+    // reader count, answered with a number only. A session's owner is the
+    // process binderd authenticated, whose window must be in the foreground.
+    if ((request.info_only ? request.owner != 0 : request.owner == 0) ||
+        request.label_chars || request.controls_handle)
+      return ERROR_INVALID_PARAMETER;
+    label = NfcReaderMarkings(desktop_resources_ ? desktop_resources_->directory() : std::wstring());
+  }
   for (size_t i = 0; i < request.label_chars; ++i) {
     const auto ch = request.label[i];
     if (ch < 32 || ch == 127) return ERROR_INVALID_PARAMETER;

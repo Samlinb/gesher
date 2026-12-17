@@ -212,24 +212,44 @@ class CapturePolicyServer {
     if (thread_) WaitForSingleObject(thread_.get(), INFINITE);
   }
 
+  // On failure `stage` names the step and `error` its Windows error, for the
+  // system server's log (no handle values or peer data).
   bool Start(HANDLE authority, HANDLE broker,
-             std::function<bool(const capture_policy::Request&)> allowed) {
+             std::function<bool(const capture_policy::Request&)> allowed,
+             const char** stage = nullptr, DWORD* error = nullptr) {
+    const auto fail = [&](const char* step, DWORD code) {
+      if (stage) *stage = step;
+      if (error) *error = code;
+      return false;
+    };
+    const bool private_server = usb_storage::ProtectedRuntimeIsSystemServer();
     peer::OwnedHandle writer;
-    if (!launch::PrivatePipe(&pipe_, &writer, true)) return false;
+    if (private_server) {
+      // Its AppContainer may not create the named pipe: binderd creates it and
+      // hands this process the server end; binderd keeps the end it writes to.
+      HANDLE server = nullptr;
+      if (!binder_endpoint::OpenCapturePolicy(&server, stage, error)) return false;
+      pipe_.reset(server);
+    } else {
+      launch::PrivatePipeFailure pipe_failure;
+      if (!launch::PrivatePipe(&pipe_, &writer, true, &pipe_failure)) {
+        return fail(pipe_failure.stage ? pipe_failure.stage : "private-pipe", pipe_failure.error);
+      }
+    }
     stop_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ready_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!stop_ || !ready_) return false;
+    if (!stop_ || !ready_) return fail("events", GetLastError());
     allowed_ = std::move(allowed);
     thread_.reset(CreateThread(nullptr, 0, Serve, this, 0, nullptr));
-    if (!thread_) return false;
-    if (usb_storage::ProtectedRuntimeIsSystemServer()) return binder_endpoint::AttachCapturePolicy(writer.get());
+    if (!thread_) return fail("thread", GetLastError());
+    if (private_server) return true;
     HANDLE remote = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), writer.get(), broker, &remote,
-                         0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) return fail("duplicate-to-broker", GetLastError());
     launch::Request attach;
     attach.action = launch::Action::kAttachCaptureSessions;
     attach.process = launch::EncodeHandle(remote);
-    return SubmitLaunchRequest(authority, attach);
+    return SubmitLaunchRequest(authority, attach) || fail("submit-to-authority", ERROR_BROKEN_PIPE);
   }
 
  private:
@@ -255,9 +275,10 @@ class CapturePolicyServer {
     auto& server = *static_cast<CapturePolicyServer*>(self);
     capture_policy::Request request{};
     while (server.Exchange(&request, sizeof(request), false)) {
+      using Kind = capture_policy::Kind;
       uint32_t allowed = request.uid >= 10000 && request.uid <= 19999 &&
-          request.kind >= capture_policy::Kind::kMicrophone &&
-          request.kind <= capture_policy::Kind::kCameraFinish &&
+          ((request.kind >= Kind::kMicrophone && request.kind <= Kind::kCameraFinish) ||
+           (request.kind >= Kind::kNfcStart && request.kind <= Kind::kNfcFinish)) &&
           request.attribution.valid() && server.allowed_(request);
       if (!server.Exchange(&allowed, sizeof(allowed), true)) break;
     }
@@ -1034,12 +1055,16 @@ bool RetireNativeNetworkInstallation(Writer& authority, const std::array<uint8_t
 }  // namespace
 
 bool RegisterProtectedCapturePolicy(
-    std::function<bool(const capture_policy::Request&)> allowed) {
+    std::function<bool(const capture_policy::Request&)> allowed, const char** stage, DWORD* error) {
   std::lock_guard<std::mutex> lock(g_bootstrap_lock);
   auto& owner = Authority();
-  if ((!owner.channel && !usb_storage::ProtectedRuntimeIsSystemServer()) || !allowed) return false;
+  if ((!owner.channel && !usb_storage::ProtectedRuntimeIsSystemServer()) || !allowed) {
+    if (stage) *stage = "no-launch-authority";
+    if (error) *error = ERROR_ACCESS_DENIED;
+    return false;
+  }
   auto service = std::make_unique<CapturePolicyServer>();
-  if (!service->Start(owner.channel.get(), owner.broker.get(), std::move(allowed))) return false;
+  if (!service->Start(owner.channel.get(), owner.broker.get(), std::move(allowed), stage, error)) return false;
   // This private policy endpoint lives with the protected SystemServer.
   (void)service.release();
   return true;
