@@ -3252,7 +3252,9 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
   if (!close) {
     locks::LinuxFlock result{};
     int error = locks::BrokerDescriptorFcntl(file.get(), caller, command, input, &result);
-    if (error) locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerEngine, error);
+    // A conflict (EAGAIN) is an answer, not a failure: protected waits poll
+    // with nonblocking requests and must not exhaust the bounded receipts.
+    if (error && error != EAGAIN) locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerEngine, error);
     file.reset();
     return complete(error, command == 5 || command == 36 ? &result : nullptr);
   }
