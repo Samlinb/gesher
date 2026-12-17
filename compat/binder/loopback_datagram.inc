@@ -890,13 +890,26 @@ bool ValidSocketPlaceholder(HANDLE identity, uint32_t, bool) {
   return name.length == sizeof(afd) - sizeof(wchar_t) && text >= begin + sizeof(Name) &&
       text <= begin + storage.size() - name.length && !std::memcmp(name.buffer, afd, name.length);
 }
+// Registered endpoints in one installation's local or network lane. Call with
+// udp_hosts_mutex held.
+size_t InstallationEndpoints(const std::array<uint8_t, 16>& installation, bool local) {
+  return static_cast<size_t>(std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
+    return static_cast<bool>(host->local) == local && host->installation == installation;
+  }));
+}
 int PublishAcceptedDatagramHost(HANDLE identity, SOCKET accepted, const DatagramHost& listener) {
   PipeOwner identity_owner{identity}; SocketOwner accepted_owner{accepted};
   std::lock_guard registry_lock(udp_hosts_mutex);
-  if (udp_hosts.size() >= kMaxSessions) return WSAENOBUFS;
+  if (udp_hosts.size() >= kMaxSessions) {
+    ReportFull(Full::kEndpoints, udp_hosts.size(), kMaxSessions);
+    return WSAENOBUFS;
+  }
   if (std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
         return !host->local && host->installation == listener.installation;
-      }) >= kNetworkEndpointLimit) return WSAENOBUFS;
+      }) >= kNetworkEndpointLimit) {
+    ReportFull(Full::kNetworkEndpoints, InstallationEndpoints(listener.installation, false), kNetworkEndpointLimit);
+    return WSAENOBUFS;
+  }
   for (const auto& host : udp_hosts) if (SameObject(identity, host->identity)) return WSAEINVAL;
   if (!ValidSocketPlaceholder(identity, listener.family, true)) return WSAENOTSOCK;
   auto host = std::make_shared<DatagramHost>();
@@ -930,10 +943,16 @@ std::shared_ptr<DatagramHost> OpenDatagramHost(HANDLE identity, uint32_t family,
           (!host->local && host->family == family && host->stream == stream ? host : nullptr);
     }
     if (local) { *failure = WSAENOTSOCK; return {}; }
-    if (udp_hosts.size() >= kMaxSessions) return {};
+    if (udp_hosts.size() >= kMaxSessions) {
+      ReportFull(Full::kEndpoints, udp_hosts.size(), kMaxSessions);
+      return {};
+    }
     if (std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
           return !host->local && host->installation == installation;
-        }) >= kNetworkEndpointLimit) return {};
+        }) >= kNetworkEndpointLimit) {
+      ReportFull(Full::kNetworkEndpoints, InstallationEndpoints(installation, false), kNetworkEndpointLimit);
+      return {};
+    }
     WSADATA data{};
     if (const int error = WSAStartup(MAKEWORD(2, 2), &data)) { *failure = error; return {}; }
     struct WsaScope { ~WsaScope() { WSACleanup(); } } wsa;
@@ -1013,9 +1032,16 @@ int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind, LocalCredentials
   left->installation = right->installation = installation;
   pair->end[0].identity = left->identity_owner; pair->end[1].identity = right->identity_owner;
   std::lock_guard lock(udp_hosts_mutex);
-  if (udp_hosts.size() + 2 > kMaxSessions || std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
+  if (udp_hosts.size() + 2 > kMaxSessions) {
+    ReportFull(Full::kEndpoints, udp_hosts.size(), kMaxSessions);
+    return WSAENOBUFS;
+  }
+  if (std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
         return host->local && host->installation == installation;
-      }) + 2 > kLocalEndpointLimit) return WSAENOBUFS;
+      }) + 2 > kLocalEndpointLimit) {
+    ReportFull(Full::kLocalEndpoints, InstallationEndpoints(installation, true), kLocalEndpointLimit);
+    return WSAENOBUFS;
+  }
   for (const auto& host : udp_hosts) if (SameObject(first, host->identity) || SameObject(second, host->identity)) return WSAEINVAL;
   udp_hosts.reserve(udp_hosts.size() + 2);
   udp_hosts.push_back(left); udp_hosts.push_back(right);
@@ -1440,7 +1466,11 @@ void ServeDatagram(HANDLE pipe, const Request& request, const std::function<bool
     const std::function<void(const Endpoint&, bool)>& observe_receiving) {
   PipeOwner identity_owner{owned_identity};
   if (!Prepare(pipe)) return;
-  if (server_sessions.fetch_add(1) >= kMaxSessions) { server_sessions.fetch_sub(1); return; }
+  if (const unsigned sessions = server_sessions.fetch_add(1); sessions >= kMaxSessions) {
+    server_sessions.fetch_sub(1);
+    ReportFull(Full::kSessions, sessions, kMaxSessions);
+    return;
+  }
   struct Slot { ~Slot() { server_sessions.fetch_sub(1); } } slot;
   auto channel = std::make_unique<UdpChannel>(pipe);
   TransactionWait wait;
