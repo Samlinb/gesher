@@ -226,6 +226,17 @@ ptrdiff_t DatagramIoOwned(Socket socket, Buffer* buffers, size_t count, int flag
   if (writing && !stream && requested > payload_limit) return errno = EMSGSIZE, -1;
   auto client = Datagram(description);
   if (!client) return errno = ENOTSOCK, -1;
+  // Both pooled connection peeks and the final nonblocking read of a
+  // drained connection can avoid a synchronous broker transaction.
+  // Use the same snapshot as poll; a later arrival wakes the poller. Never
+  // short-circuit data, EOF, errors or a zero-length read.
+  if (!writing && stream && !local && requested) {
+    const auto state = client->State();
+    if ((dont_wait || state.nonblocking) && state.connected && !state.connecting &&
+        !state.error && !state.read_eof && !state.packets && !state.readable) {
+      return errno = EAGAIN, -1;
+    }
+  }
   std::vector<std::byte> bytes(std::min(requested, payload_limit));
   if (writing) {
     size_t offset = 0;

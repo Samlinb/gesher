@@ -108,6 +108,12 @@ add_executable(retained_socket_fork_test EXCLUDE_FROM_ALL
 target_compile_options(retained_socket_fork_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(retained_socket_fork_test PRIVATE gesher_posix ws2_32)
 
+add_executable(relay_epoll_edges_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/relay_epoll_edges_test.cc)
+target_compile_options(relay_epoll_edges_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(relay_epoll_edges_test PRIVATE -municode)
+target_link_libraries(relay_epoll_edges_test PRIVATE gesher_posix ws2_32)
+
 add_executable(loopback_relay_frames_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/loopback_relay_frames_test.cc)
 set_target_properties(loopback_relay_frames_test PROPERTIES LINK_LIBRARIES "ws2_32")

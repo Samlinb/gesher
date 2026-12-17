@@ -42,6 +42,25 @@ bool UdpHeaderValid(const UdpHeader& h) {
         !h.error && !h.pending_error && !h.readable && !h.packets && !h.status && (h.operation == static_cast<uint32_t>(DatagramOperation::kSend) || !h.size);
   return h.kind == kUdpAck || !h.size;
 }
+// A transaction can require several pipe-buffer turns. A normal Sleep(1)
+// may take a full Windows timer tick on every turn. Poll briefly at higher
+// resolution after progress, without changing the system timer resolution.
+struct TransactionWait {
+  PipeOwner timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE)};
+  unsigned remaining = 0;
+  void Active() { remaining = 8; }
+  void Pause() {
+    if (remaining && timer.value) {
+      --remaining;
+      LARGE_INTEGER due{};
+      due.QuadPart = -10000;  // 1 ms
+      if (SetWaitableTimer(timer.value, &due, 0, nullptr, nullptr, FALSE) &&
+          WaitForSingleObject(timer.value, kPollMs) != WAIT_FAILED) return;
+    }
+    Sleep(kPollMs);
+  }
+};
 struct UdpChannel {
   explicit UdpChannel(HANDLE p) : pipe(p) {}
   HANDLE pipe;
@@ -363,7 +382,7 @@ struct DatagramHost {
     if (!error && Net().setsockopt(socket.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
         reinterpret_cast<const char*>(&exclusive), sizeof(exclusive))) error = WSAGetLastError();
   }
-  void Pump() {
+  void Pump(bool command = false) {
     if (retired || error) return;
     if (!owner_live || !owner_live()) { Retire(); return; }
     if (local) { LocalPump(*this); return; }
@@ -378,8 +397,18 @@ struct DatagramHost {
           else if (Name(socket.value, true).family) connecting = false;
         }
       }
-      if (listening || connecting || peer_eof || read_shutdown || !Name(socket.value, true).family || bytes >= kUdpBytes) return;
+      if (listening || connecting || peer_eof || read_shutdown || bytes >= kUdpBytes) return;
+      // Empty polling turns need no route or interface queries. Keep the
+      // full checks before every command, receive, EOF or socket error.
+      if (!command) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(socket.value, &readable);
+        timeval immediate{};
+        if (Net().select(0, &readable, nullptr, nullptr, &immediate) == 0) return;
+      }
       const auto peer = Name(socket.value, true), local = Name(socket.value, false);
+      if (!peer.family) return;
       if (!PeerAllowed(peer) || !authorize(local, true)) { Retire(); return; }
       std::array<std::byte, kUdpPayload> payload;
       while (packets.size() < kUdpPackets && bytes < kUdpBytes) {
@@ -866,8 +895,8 @@ int PublishAcceptedDatagramHost(HANDLE identity, SOCKET accepted, const Datagram
   std::lock_guard registry_lock(udp_hosts_mutex);
   if (udp_hosts.size() >= kMaxSessions) return WSAENOBUFS;
   if (std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
-        return host->installation == listener.installation;
-      }) >= 32) return WSAENOBUFS;
+        return !host->local && host->installation == listener.installation;
+      }) >= kNetworkEndpointLimit) return WSAENOBUFS;
   for (const auto& host : udp_hosts) if (SameObject(identity, host->identity)) return WSAEINVAL;
   if (!ValidSocketPlaceholder(identity, listener.family, true)) return WSAENOTSOCK;
   auto host = std::make_shared<DatagramHost>();
@@ -903,8 +932,8 @@ std::shared_ptr<DatagramHost> OpenDatagramHost(HANDLE identity, uint32_t family,
     if (local) { *failure = WSAENOTSOCK; return {}; }
     if (udp_hosts.size() >= kMaxSessions) return {};
     if (std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
-          return host->installation == installation;
-        }) >= 32) return {};
+          return !host->local && host->installation == installation;
+        }) >= kNetworkEndpointLimit) return {};
     WSADATA data{};
     if (const int error = WSAStartup(MAKEWORD(2, 2), &data)) { *failure = error; return {}; }
     struct WsaScope { ~WsaScope() { WSACleanup(); } } wsa;
@@ -985,8 +1014,8 @@ int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind, LocalCredentials
   pair->end[0].identity = left->identity_owner; pair->end[1].identity = right->identity_owner;
   std::lock_guard lock(udp_hosts_mutex);
   if (udp_hosts.size() + 2 > kMaxSessions || std::count_if(udp_hosts.begin(), udp_hosts.end(), [&](const auto& host) {
-        return host->installation == installation;
-      }) + 2 > 32) return WSAENOBUFS;
+        return host->local && host->installation == installation;
+      }) + 2 > kLocalEndpointLimit) return WSAENOBUFS;
   for (const auto& host : udp_hosts) if (SameObject(first, host->identity) || SameObject(second, host->identity)) return WSAEINVAL;
   udp_hosts.reserve(udp_hosts.size() + 2);
   udp_hosts.push_back(left); udp_hosts.push_back(right);
@@ -1132,6 +1161,8 @@ struct DatagramClient::Session : std::enable_shared_from_this<DatagramClient::Se
     if (!pipe.value || pipe.value == INVALID_HANDLE_VALUE || !Prepare(pipe.value)) { Fail(WSAEACCES); return; }
     pipe_handle = pipe.value;
     channel = std::make_unique<UdpChannel>(pipe.value);
+    TransactionWait wait;
+    wait.Active();  // Ready also arrives over the pipe, not via changed.
     const auto deadline = GetTickCount64() + 5000;
     for (;;) {
       if (!cycle.owns_lock()) cycle.lock();
@@ -1173,7 +1204,20 @@ struct DatagramClient::Session : std::enable_shared_from_this<DatagramClient::Se
       }
       if (notify) Notify();
       cycle.unlock();
-      if (!progress) Sleep(kPollMs);
+      if (progress) {
+        wait.Active();
+      } else {
+        // Command() already notifies changed. Do not charge an idle poll
+        // interval to every new send or receive, including nonblocking I/O.
+        std::unique_lock lock(mutex);
+        if (!started || (pending && sent && !done)) {
+          lock.unlock();
+          wait.Pause();
+        } else {
+          changed.wait_for(lock, std::chrono::milliseconds(kPollMs),
+                           [&] { return closed || (started && pending && !sent); });
+        }
+      }
     }
   }
 };
@@ -1399,6 +1443,7 @@ void ServeDatagram(HANDLE pipe, const Request& request, const std::function<bool
   if (server_sessions.fetch_add(1) >= kMaxSessions) { server_sessions.fetch_sub(1); return; }
   struct Slot { ~Slot() { server_sessions.fetch_sub(1); } } slot;
   auto channel = std::make_unique<UdpChannel>(pipe);
+  TransactionWait wait;
   UdpHeader ready; ready.kind = kUdpReady;
   std::shared_ptr<DatagramHost> host;
   struct LaneLease {
@@ -1443,7 +1488,7 @@ void ServeDatagram(HANDLE pipe, const Request& request, const std::function<bool
       if (h.kind != kUdpCommand || sequence == UINT32_MAX || h.sequence != sequence + 1) return;
       sequence = h.sequence;
       std::lock_guard lock(host->mutex);
-      host->Pump(); if (host->retired || host->error) return;
+      host->Pump(true); if (host->retired || host->error) return;
       if (!host->Execute(channel->incoming, &channel->outgoing, duplicate_placeholder, sender, rights)) return;
       if (!live()) return;
       // The ACK also publishes queue state. A new packet can restore the
@@ -1463,6 +1508,7 @@ void ServeDatagram(HANDLE pipe, const Request& request, const std::function<bool
         channel->Offer(status); last_status = status; progress = true;
       }
     }
-    if (!progress) Sleep(kPollMs);
+    if (progress) wait.Active();
+    else wait.Pause();
   }
 }

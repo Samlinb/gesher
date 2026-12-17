@@ -57,7 +57,10 @@ void SampleEdgeProgress(int fd, EdgeProgress* progress) {
     // In-process netlink answers count reads only (no queue length).
     int listening = 0, type = -1;
     if (!description.netlink) {
-      if (ws::GetOption(socket.socket, ws::Option::kAcceptConn, &listening) < 0) listening = 0;
+      // A brokered stream's native placeholder has neither its connection
+      // state nor its receive queue. Sample the retained relay's cached state.
+      if (ws::HasLoopbackRelay(socket.description)) listening = ws::RelayListening(socket.description);
+      else if (ws::GetOption(socket.socket, ws::Option::kAcceptConn, &listening) < 0) listening = 0;
       if (ws::GetOption(socket.socket, ws::Option::kType, &type) < 0) type = -1;
     }
     // A listener counts accepted connections; the queue length is unknown.
@@ -71,7 +74,7 @@ void SampleEdgeProgress(int fd, EdgeProgress* progress) {
                    [&](uint64_t* bytes) {
                      if (listening != 0 || description.netlink) return true;
                      int available = 0;
-                     if (ws::Available(socket.socket, &available) != 0) return false;
+                     if (ws::Available(socket.socket, &available, socket.description) != 0) return false;
                      *bytes = available > 0 ? static_cast<uint64_t>(available) : 0;
                      return true;
                    },

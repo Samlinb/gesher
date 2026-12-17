@@ -1135,11 +1135,11 @@ bool binder_endpoint::UsesProtectedRecordLocks() {
   // The broker still validates the exact enrolled role and held file per call.
   return UsesProtectedIpc();
 }
-bool binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind) {
-  if (!UsesProtectedIpc() || !first || !second || kind < 1 || kind > 3) return false;
-  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+int binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind) {
+  if (!UsesProtectedIpc() || !first || !second || kind < 1 || kind > 3) return EACCES;
+  const std::wstring name = RecordPipeName(); if (name.empty()) return EACCES;
   RecordPipe pipe{ConnectPipe(name)}; DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return EACCES;
   Message request; request.Put<uint32_t>(wire::kCreateLocalPair); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
   request.Put<uint32_t>(kind); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(first)); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(second));
   const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
@@ -1151,11 +1151,12 @@ bool binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind
       !binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false,
                                   deadline) ||
       reply[0] != 4 || !Current().VerifyPipe(pipe.handle))
-    return false;
+    return EACCES;
   uint32_t acknowledgment[]{sizeof(uint32_t), 1};
-  return binder_bootstrap::Transfer(pipe.handle, acknowledgment,
-                                    sizeof(acknowledgment), true, deadline) &&
-         !reply[1];
+  if (!binder_bootstrap::Transfer(pipe.handle, acknowledgment,
+                                  sizeof(acknowledgment), true, deadline)) return EACCES;
+  if (reply[1] == WSAENOBUFS) return ENOBUFS;
+  return reply[1] ? EACCES : 0;
 }
 
 HANDLE binder_endpoint::OpenLoopbackRelay(const loopback_relay::Request& operation) {

@@ -164,7 +164,8 @@ bool UsesProtectedNetwork();
 bool IsInstalledApplication();
 bool UsesProtectedIpc();
 bool UsesProtectedRecordLocks();
-bool CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);
+// Returns zero or a POSIX error number.
+int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);
 
 bool EnrollChild(HANDLE process);
 audio_state::Activity* OpenAudioPlaybackActivity();

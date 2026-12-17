@@ -514,10 +514,13 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
   const bool protected_pair = domain == AF_UNIX && gesher::binder_endpoint::UsesProtectedIpc();
   if (protected_pair) {
     a = ws::Open(ws::Family::kInet, ws_type, 0, false);
+    if (a == ws::kInvalidSocket) return fail();
     b = ws::Open(ws::Family::kInet, ws_type, 0, false);
-    if (a == ws::kInvalidSocket || b == ws::kInvalidSocket ||
-        !gesher::binder_endpoint::CreateLocalPair(reinterpret_cast<HANDLE>(a), reinterpret_cast<HANDLE>(b),
-            seqpacket ? 3u : ws_type == ws::Type::kStream ? 1u : 2u)) { errno = EACCES; return fail(); }
+    if (b == ws::kInvalidSocket) return fail();
+    const int error = gesher::binder_endpoint::CreateLocalPair(
+        reinterpret_cast<HANDLE>(a), reinterpret_cast<HANDLE>(b),
+        seqpacket ? 3u : ws_type == ws::Type::kStream ? 1u : 2u);
+    if (error) { errno = error; return fail(); }
   } else if (ws_type == ws::Type::kStream) {
     listener = ws::Open(ws::Family::kInet, ws::Type::kStream, 0, false);
     ws::Address listen_name;
