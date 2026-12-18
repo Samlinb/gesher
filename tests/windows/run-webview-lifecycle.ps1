@@ -129,7 +129,13 @@ foreach($case in $cases){
                 throw "Expected eager-provider baseline failure was not reproduced: $script:caseDir"
             }
         }else{
-            if($all.Contains('viewlife: FAIL')){throw "WebView lifecycle fixture failed: $script:caseDir"}
+            if($all.Contains('viewlife: FAIL')){
+                # Name the failing check: the fixture's FAIL line and its stack trace stay in the job log.
+                $lines=@($all -split "`r?`n")
+                $at=[Array]::FindIndex([string[]]$lines,[Predicate[string]]{param($l)$l.Contains('viewlife: FAIL')})
+                $detail=($lines[$at..[Math]::Min($lines.Count-1,$at+15)]|ForEach-Object{$_.TrimEnd()})-join "`n"
+                throw "WebView lifecycle fixture failed: $script:caseDir`n$($markers -join "`n")`n$detail"
+            }
             foreach($marker in $case.Markers){if(-not $all.Contains("viewlife: PASS $marker")){throw "Missing lifecycle result: $marker"}}
             if($case.Name -eq 'suffix-isolation'){
                 $dirs=@(Get-ChildItem -LiteralPath (Join-Path $script:profile 'data') -Directory -Recurse -Filter 'app_webview*')
